@@ -2,6 +2,8 @@
 
 **Read the public web politely, and hand an agent a record that has already been screened as untrusted.**
 
+> For learning and information gathering only. Read the [full legal notice](#full-legal-notice) before relying on any output.
+
 Every page, document, feed and search result passes one screening layer before it reaches the caller. Records carry a structured `security` block; a hard hit can be withheld, hidden layers are counted and kept out of the body, and an incomplete scan is `inconclusive` — never `allow`.
 
 - **Untrusted by default.** Every record carries `trust: "untrusted"`, with rule codes, match spans and credential-redacted snippets.
@@ -14,8 +16,6 @@ Search, fetch, extract and browse share one engine. Discovery uses 360, Bing, So
 **English** · [简体中文](README_zh.md)
 
 **Version:** 1.3.3-beta.2 | **License:** MIT | **Python:** 3.10+ | **Node:** 18+ (browser mode)
-
-> For learning and information gathering only. Read the [full legal notice](#full-legal-notice) before relying on any output.
 
 ---
 
