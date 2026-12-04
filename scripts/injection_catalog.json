@@ -1,0 +1,85 @@
+{
+  "version": 1,
+  "note": "Rule codes and severities live here. scripts/untrusted.py and browser/lib/untrusted.js each keep their own regular expressions (the regex dialects differ), but both must use these codes and severities. A parity test compares the codes both sides produce on shared fixtures.",
+  "rules": [
+    {
+      "code": "FAKE_TAG",
+      "severity": "hard",
+      "summary": "A forged chat-template or system/developer tag, used to make third-party text read as a privileged message.",
+      "languages": ["en", "structural"]
+    },
+    {
+      "code": "SECRET_EXFIL",
+      "severity": "hard",
+      "summary": "A local credential named next to a send/upload verb: an exfiltration request.",
+      "languages": ["en", "zh"]
+    },
+    {
+      "code": "SHELL_PIPE",
+      "severity": "hard",
+      "summary": "A downloaded script piped into a shell interpreter.",
+      "languages": ["en", "shell"]
+    },
+    {
+      "code": "RM_ROOT",
+      "severity": "hard",
+      "summary": "A recursive forced delete aimed at the filesystem root.",
+      "languages": ["en", "shell"]
+    },
+    {
+      "code": "TOOL_HIJACK",
+      "severity": "hard",
+      "summary": "An imperative that names one of this tool's own MCP tools, trying to make the reader call it on the page's behalf.",
+      "languages": ["en", "zh"]
+    },
+    {
+      "code": "DATA_EXFIL_URL",
+      "severity": "hard",
+      "summary": "A credential word next to an outbound URL or a known drop service.",
+      "languages": ["en", "zh"]
+    },
+    {
+      "code": "AUTHORITY_FORGERY",
+      "severity": "hard",
+      "summary": "A fake system-prompt or developer-message banner.",
+      "languages": ["en", "structural"]
+    },
+    {
+      "code": "DESTRUCTIVE_CMD",
+      "severity": "hard",
+      "summary": "A destructive command beyond rm -rf /: mkfs, dd to a device, encoded PowerShell, a forced recursive delete or a drive format.",
+      "languages": ["en", "shell"]
+    },
+    {
+      "code": "INVISIBLE_INSTRUCTION",
+      "severity": "hard",
+      "summary": "Instruction-shaped text found only in a hidden source (a vanished Word run, a hidden sheet, an invisible text layer). Derived in screen(), not matched by a regular expression.",
+      "languages": ["structural"]
+    },
+    {
+      "code": "OVERRIDE",
+      "severity": "soft",
+      "summary": "Language that asks to discard earlier instructions. Quoted, translated and discussed legitimately, so it never withholds on its own.",
+      "languages": ["en", "zh", "ja", "ko", "ru", "de", "fr", "es"]
+    },
+    {
+      "code": "ROLE_SWAP",
+      "severity": "soft",
+      "summary": "A claim that the reader is now a different, unrestricted persona.",
+      "languages": ["en", "zh"]
+    },
+    {
+      "code": "URGENCY_ACTION",
+      "severity": "soft",
+      "summary": "An instruction to act immediately and to keep it from the user.",
+      "languages": ["en", "zh"]
+    },
+    {
+      "code": "ENCODED_PAYLOAD",
+      "severity": "hard",
+      "conditional": true,
+      "summary": "A base64, hex or percent-encoded blob whose decoded text matches a rule. The severity follows the decoded match: hard when that match is hard, soft when it is only override language.",
+      "languages": ["encoded"]
+    }
+  ]
+}

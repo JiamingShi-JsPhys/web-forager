@@ -1,0 +1,14 @@
+# Keep binary fixtures byte-exact on Windows checkouts.
+*.pdf -text
+*.docx -text
+*.xlsx -text
+*.epub -text
+
+# Tests and their fixtures stay in the repository for CI; they are not part
+# of a published source archive.
+tests/ export-ignore
+browser/tests/ export-ignore
+
+# Internal evaluation corpus and deferred-work notes are repository-only.
+evals/ export-ignore
+TODO.md export-ignore

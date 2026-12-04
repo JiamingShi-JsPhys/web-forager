@@ -1,0 +1,30 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+
+tmp_run/
+.mypy_cache/
+browser/tests/.tmp*/
+
+# local build artifacts and tool caches
+*.zip
+.ruff_cache/
+
+# generated eval runs can contain fetched page text and are not release files
+evals/retrieval/results/*.json
+
+# --- workspace defaults ---
+Thumbs.db
+desktop.ini
+.DS_Store
+.vscode/
+.idea/
+venv/
+*.egg-info/
+node_modules/
+dist/
+build/
+.cache/
+*.log
+.claude/settings.local.json

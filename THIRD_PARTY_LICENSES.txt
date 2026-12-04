@@ -1,0 +1,40 @@
+web-forager bundles or depends on the following third-party packages.
+No GPL or AGPL licensed dependency is used.
+
+requests
+  License: Apache License 2.0
+  Copyright: Kenneth Reitz and contributors
+
+certifi
+  License: Mozilla Public License 2.0
+  Copyright: Kenneth Reitz and contributors
+
+beautifulsoup4
+  License: MIT
+  Copyright: Leonard Richardson
+  (transitive dependency: soupsieve - MIT, Isaac Muse)
+
+trafilatura
+  License: Apache License 2.0
+  Copyright: Adrien Barbaresi
+  (transitive dependencies: lxml - BSD, courlan - Apache-2.0,
+   htmldate - Apache-2.0, jusText - MIT, charset-normalizer - MIT)
+
+playwright (optional)
+  License: Apache License 2.0
+  Copyright: Microsoft Corporation
+
+pypdf (optional)
+  License: BSD 3-Clause
+  Copyright: Mathieu Fenniak and contributors
+
+defusedxml (optional, used only if already installed)
+  License: PSF License 2.0
+  Copyright: Christian Heimes and contributors
+  Not a required dependency; without it the plugin still rejects DOCTYPE
+  internal subsets and all ENTITY declarations before parsing.
+
+The search-result and robots.txt parsers, the Markdown converter, the
+metadata extractor and the CLI in this plugin are original code written for
+this project. They are not derived from Crawlee, Scrapy, or any other
+crawling framework.
