@@ -1,8 +1,15 @@
 # web-forager
 
-**Read the public web politely, and hand an agent one clean record it can trust.**
+**Read the public web politely, and hand an agent a record that has already been screened as untrusted.**
 
-Search, fetch, extract and browse share one engine. Discovery uses 360, Bing, Sogou and Sogou WeChat; reading covers HTML, PDF, Office, EPUB, CSV, feeds and sitemaps; a real browser handles pages that need scripts or a login. The tool refuses targets it should not touch, and every record says what was skipped and why.
+Every page, document, feed and search result passes one screening layer before it reaches the caller. Records carry a structured `security` block; a hard hit can be withheld, hidden layers are counted and kept out of the body, and an incomplete scan is `inconclusive` — never `allow`.
+
+- **Untrusted by default.** Every record carries `trust: "untrusted"`, with rule codes, match spans and credential-redacted snippets.
+- **Known-shaped attacks are blocked.** Forged system tags, secret exfiltration, `curl … | sh`, `rm -rf /`, tool hijacking and multilingual overrides; encoded payloads are decoded and re-scanned.
+- **Hidden text stays hidden.** CSS-hidden HTML, DOCX `w:vanish`, hidden XLSX sheets, rows and columns, and PDF `3 Tr` text are labelled and kept out of Markdown and tables.
+- **The operator, not the model, chooses the gate.** `off | mark | strict | paranoid`, fixed by `WEB_FORAGER_INPUT_GATE` for both MCP servers.
+
+Search, fetch, extract and browse share one engine. Discovery uses 360, Bing, Sogou and Sogou WeChat; reading covers HTML, PDF, Office, EPUB, CSV, feeds and sitemaps; a real browser handles pages that need scripts or a login.
 
 **English** · [简体中文](README_zh.md)
 
@@ -47,6 +54,8 @@ Search, fetch, extract and browse share one engine. Discovery uses 360, Bing, So
 ## Why web-forager
 
 Search APIs return links. Scrapers read pages but ignore the rules. An agent needs discovery, reading and a record it can verify, without an API key or a hosted index in between. This repository puts all three in one engine.
+
+Above all, it treats fetched text as hostile input. Before a record is returned, every text-bearing field — body, title, metadata, tables, links, hidden text, OCR — is screened in one pass. A hard hit can withhold the body and clear the fields derived from it; hidden layers are labelled instead of delivered; a scan that could not finish says so. `disposition` is never `allow` on an incomplete scan.
 
 HTML, PDF, DOCX, XLSX, EPUB, CSV, RSS/Atom, sitemaps, Bilibili and rendered pages all return the same four fields: `metadata`, `markdown`, `tables` and `warnings`. A caller does not branch on the source.
 
