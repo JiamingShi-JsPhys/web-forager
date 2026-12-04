@@ -18,6 +18,7 @@ const {
   recordTextFields,
   warning: untrustedWarning,
   withheld,
+  redactedFindings,
   CATALOG_DIGEST,
   CATALOG_MISMATCHES,
 } = require("./lib/untrusted");
@@ -193,9 +194,9 @@ async function main() {
   // filter, so an explicit --allow-private must reach it as an environment
   // variable too.
   if (options.allowPrivate) process.env.WEB_FORAGER_ALLOW_PRIVATE = "1";
-  if (!["off", "mark", "strict"].includes(options.inputGate || "mark")) {
+  if (!["off", "mark", "strict", "paranoid"].includes(options.inputGate || "mark")) {
     return fail(
-      new ActorError("argument", `--input-gate must be off, mark or strict (got ${options.inputGate})`),
+      new ActorError("argument", `--input-gate must be off, mark, strict or paranoid (got ${options.inputGate})`),
       options.agent,
     );
   }
@@ -322,11 +323,21 @@ async function main() {
       rule_catalog: screened.rule_catalog,
     };
     if (screened.withhold) {
+      // Clearing the Markdown alone would leave the same payload in tables,
+      // metadata and the interaction trace. Clear every text-bearing field and
+      // redact the findings so a warning cannot re-deliver it either.
+      const safe = redactedFindings(screened.findings);
       record.markdown = "";
+      record.tables = [];
+      record.metadata = {};
+      record.title = "";
+      record.interaction_trace = [];
       record.trust = "rejected";
+      record.injection_findings = safe;
+      record.security.findings = safe;
       record.security.trust = "rejected";
       record.security.disposition = "block";
-      record.warnings.unshift(withheld(screened.hard, screened.findings));
+      record.warnings.unshift(withheld(screened.hard));
     } else if (screened.findings.length) {
       record.warnings.unshift(untrustedWarning(screened.flags, screened.findings));
     }

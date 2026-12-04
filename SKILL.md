@@ -1,6 +1,6 @@
 ---
 name: web-forager
-version: 1.3.3-beta
+version: 1.3.3-beta.2
 description: >
   Polite, robots-aware web information gathering with two modes. HTTP mode
   searches 360/Bing/Sogou/WeChat, reads HTML/PDF/DOCX/XLSX/EPUB/CSV and RSS/Atom,
@@ -16,7 +16,7 @@ description: >
   arXiv/Crossref/PubMed/DOI. Ships a CLI, an OpenCLI-style --agent envelope and
   two stdio MCP servers.
 metadata:
-  version: 1.3.3-beta
+  version: 1.3.3-beta.2
   author: Jiaming Shi
   license: MIT
   entry_point: python run.py

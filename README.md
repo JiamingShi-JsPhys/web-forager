@@ -6,7 +6,7 @@ Search, fetch, extract and browse share one engine. Discovery uses 360, Bing, So
 
 **English** · [简体中文](README_zh.md)
 
-**Version:** 1.3.3-beta | **License:** MIT | **Python:** 3.10+ | **Node:** 18+ (browser mode)
+**Version:** 1.3.3-beta.2 | **License:** MIT | **Python:** 3.10+ | **Node:** 18+ (browser mode)
 
 > For learning and information gathering only. Read the [full legal notice](#full-legal-notice) before relying on any output.
 
@@ -86,7 +86,7 @@ Each host below has its own plugin marketplace. Register this repository's Git U
 https://github.com/JiamingShi-JsPhys/web-forager
 ```
 
-Append `#v1.3.3-beta` to pin the install to this release. Drop it to follow the default branch.
+Append `#v1.3.3-beta.2` to pin the install to this release. Drop it to follow the default branch.
 
 ## Method 3: install with commands
 
@@ -385,9 +385,9 @@ The tool makes the requests a prompt or an agent asks for, so the boundaries are
   }
   ```
 
-  `findings` names the code, severity, character span and a short snippet (truncated to 120 characters, credentials replaced with `[redacted]`). `coverage` says which fields were scanned and which were not: `true` means checked, `"not_checked"` means the layer could not be inspected (PDF invisible text without a readable content stream), `"unavailable"` means the optional backend is missing (OCR). Any `not_checked` makes `scan_status: "partial"`. `provenance` names text that came from a hidden run, hidden sheet, invisible PDF layer, comment or OCR pass. `disposition` is decided by the rules, not by the score: any hard hit on `--input-gate strict` is `block`, a hard hit or any soft/encoded/hidden/semantic signal is `review`, a clean complete scan is `allow`, and incomplete coverage is `inconclusive` — never `allow`. The top-level `trust` / `injection_flags` / `injection_findings` keys remain as deprecated aliases.
+  `findings` names the code, severity, character span and a short snippet (truncated to 120 characters, credentials replaced with `[redacted]`). `coverage` says which fields were scanned and which were not: `true` means checked, `"not_checked"` means the layer could not be inspected (PDF invisible text without a readable content stream, an encoded-payload budget that ran out), `"unavailable"` means the optional backend is missing (OCR), and a hidden-HTML report whose element budget was reached carries `checked: false` and `truncated: true`. Any of those makes `scan_status: "partial"`. `provenance` names text that came from a hidden run, hidden sheet, hidden row or column, invisible PDF layer, comment or OCR pass. `disposition` is decided by the rules, not by the score: any hard hit on `--input-gate strict` is `block`; under `paranoid` any finding, hidden provenance or incomplete layer withholds the body (`block`, or `inconclusive` when only coverage was incomplete); a clean complete scan is `allow`; and incomplete coverage is `inconclusive` — never `allow`. A blocked record is cleared atomically: `markdown`, `tables`, `metadata`, `links` and per-finding snippets no longer carry the payload. The top-level `trust` / `injection_flags` / `injection_findings` keys remain as deprecated aliases.
 
-- **Hidden content is counted, not delivered.** HTML nodes hidden with `display:none`, `visibility:hidden`, `font-size:0`, `opacity:0`, the `hidden` attribute or `aria-hidden` are dropped before extraction, and `coverage.hidden_html` reports how many nodes and characters were excluded. A DOCX `w:vanish` run, a hidden XLSX sheet and PDF `3 Tr` text are scanned with their provenance label, so an instruction that only exists in a hidden layer produces `INVISIBLE_INSTRUCTION`. Images are not scanned unless `--ocr` is passed and a backend is installed. `aria-hidden` is treated as hidden even when the node is visually present (icon fonts, decorative pricing glyphs); that is a deliberate trade-off, and the exclusion count is reported rather than hidden.
+- **Hidden content is counted, not delivered.** HTML nodes hidden with `display:none`, `visibility:hidden`, `font-size:0`, `opacity:0`, `color:transparent`, off-screen positioning, `clip`/`clip-path`, `transform:scale(0)`, the `hidden` attribute or `aria-hidden` are dropped before extraction; `<style>` rules with tag, class, id or descendant selectors are applied too, and `coverage.hidden_html` reports how many nodes and characters were excluded (external stylesheets are counted, not claimed as read). A DOCX `w:vanish` run (including inside a table, header or footer), a hidden XLSX sheet or row/column and PDF `3 Tr` text are scanned with their provenance label and never delivered in the body, so an instruction that only exists in a hidden layer produces `INVISIBLE_INSTRUCTION`.
 
 - **The semantic classifier is optional and cannot withhold.** `--semantic-model PATH` (local ONNX) or `WEB_FORAGER_SEMANTIC_URL` (HTTP, two-second timeout) adds a soft `SEMANTIC_INJECTION` finding that can raise a record to `review`. It is an operator setting, never an MCP parameter, and a failing backend is reported as `not_checked`, not as a clean scan.
 

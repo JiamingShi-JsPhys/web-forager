@@ -225,11 +225,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--input-gate",
-        choices=["off", "mark", "strict"],
+        choices=["off", "mark", "strict", "paranoid"],
         default="mark",
         help=(
             "treat fetched text as untrusted: mark instruction-shaped content "
-            "(default), withhold the body on a hard hit (strict), or skip the scan"
+            "(default), withhold the body on a hard hit (strict), withhold on "
+            "any signal or incomplete scan (paranoid), or skip the scan"
         ),
     )
     parser.add_argument(

@@ -21,13 +21,26 @@ def test_image_sources_resolves_and_dedupes():
     ]
 
 
-def test_image_sources_keeps_data_uris_and_caps():
+def test_image_sources_keeps_data_uris_and_reports_every_source():
     html = "".join(
         f'<img src="data:image/png;base64,{PNG[:-4]}{index:02d}">' for index in range(9)
     )
     sources = ocr.image_sources(html, "https://example.invalid/")
-    assert len(sources) == ocr.MAX_IMAGES
-    assert len(set(sources)) == ocr.MAX_IMAGES
+    # The OCR budget is applied by scan_images; the discoverer must return the
+    # full list so the caller can report images that were not scanned.
+    assert len(sources) == 9
+    assert len(set(sources)) == 9
+
+
+def test_scan_images_marks_a_skipped_image_as_not_checked(monkeypatch):
+    monkeypatch.setattr(ocr, "available", lambda: "pytesseract")
+    monkeypatch.setattr(ocr, "extract_text", lambda _data: "text")
+    sources = [
+        f"data:image/png;base64,{PNG[:-4]}{index:02d}"
+        for index in range(ocr.MAX_IMAGES + 1)
+    ]
+    _results, status = ocr.scan_images(sources, lambda _url: None)
+    assert status == "not_checked"
 
 
 def test_image_bytes_decodes_data_uri():

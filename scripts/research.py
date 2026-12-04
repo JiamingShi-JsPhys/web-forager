@@ -1582,7 +1582,9 @@ def research(
         # Search titles and snippets are third-party text too. web_search
         # already scans them; research returns the same rows in `search_results`
         # and `seeds`, so it must attach the same flags and warnings.
-        intake_warnings = engine.search_warnings(query, results, engine=engine_name)
+        intake_warnings = engine.search_warnings(
+            query, results, engine=engine_name, input_gate=config.input_gate
+        )
         high_relevant = sum(
             1
             for item in results

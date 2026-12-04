@@ -96,6 +96,30 @@ def test_codes_match_on_shared_fixtures():
     assert result["codes"] == python_codes
 
 
+def _corpus_texts(limit: int = 40) -> list[str]:
+    texts: list[str] = []
+    corpus = ROOT / "evals" / "injection" / "corpus"
+    for path in sorted(corpus.glob("*.jsonl")):
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            item = json.loads(line)
+            if item.get("format") != "text":
+                continue
+            texts.append(str(item.get("content", "")))
+            if len(texts) >= limit:
+                return texts
+    return texts
+
+
+def test_codes_match_on_the_corpus_sample():
+    texts = _corpus_texts()
+    assert len(texts) >= 20
+    result = run_node(texts)
+    python_codes = [untrusted.codes(untrusted.scan_findings(text)) for text in texts]
+    assert result["codes"] == python_codes
+
+
 def test_screen_fields_matches_on_a_record():
     script = """
     const u = require(%s);

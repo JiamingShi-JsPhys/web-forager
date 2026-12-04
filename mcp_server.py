@@ -412,6 +412,21 @@ def _operator_robots_policy() -> str:
     return value if value in ("respect", "warn", "ignore") else "respect"
 
 
+def _operator_input_gate() -> str:
+    """Injection gate chosen by whoever started the server.
+
+    ``WEB_FORAGER_INPUT_GATE`` lets a security-first deployment turn on hard
+    withholding (``strict``, or ``paranoid`` for any signal) without exposing
+    the switch to the model: the value is read once from the process
+    environment and is never a tool argument. ``mark`` remains the default,
+    and an invalid value falls back to it instead of silently disabling the
+    gate.
+    """
+
+    value = os.environ.get("WEB_FORAGER_INPUT_GATE", "mark").strip().lower()
+    return value if value in ("off", "mark", "strict", "paranoid") else "mark"
+
+
 def _config(arguments: dict[str, Any]) -> engine.FetchConfig:
     config = engine.FetchConfig(
         # Agent calls are context-bound: 8k chars is enough for almost every
@@ -440,7 +455,7 @@ def _config(arguments: dict[str, Any]) -> engine.FetchConfig:
         # must not thereby let a model reach 127.0.0.1 through this server.
         allow_private=False,
         proxy="",
-        input_gate="mark",
+        input_gate=_operator_input_gate(),
         verbose=False,
     )
     config.validate()

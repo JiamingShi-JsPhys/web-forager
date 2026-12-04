@@ -19,6 +19,7 @@ from typing import Any
 from urllib.parse import urljoin
 
 MAX_IMAGES = 5
+MAX_IMAGE_SOURCES = 200
 MAX_IMAGE_BYTES = 2 * 1024 * 1024
 MAX_TEXT_CHARS = 20_000
 MAX_HTML_CHARS = 2_000_000
@@ -48,8 +49,26 @@ def available() -> str | None:
         return None
 
 
+def _resolve_image(raw: str, base_url: str) -> str:
+    raw = str(raw or "").strip()
+    if not raw:
+        return ""
+    if raw.startswith("data:"):
+        return raw if _DATA_URI.match(raw) else ""
+    if not base_url:
+        return ""
+    absolute = urljoin(base_url, raw)
+    return absolute if re.match(r"^https?://", absolute) else ""
+
+
 def image_sources(html: str, base_url: str = "") -> list[str]:
-    """Absolute image URLs in document order, bounded."""
+    """Every image URL the page names, bounded by ``MAX_IMAGE_SOURCES``.
+
+    ``<img src>``, ``srcset``, ``<source>`` and inline ``background-image``
+    are included.  The list is deliberately not cut at ``MAX_IMAGES``: the
+    caller needs to see how many were skipped before it can report an
+    incomplete OCR pass.
+    """
 
     if not html or len(html) > MAX_HTML_CHARS:
         return []
@@ -58,24 +77,31 @@ def image_sources(html: str, base_url: str = "") -> list[str]:
     except ImportError:  # pragma: no cover - bs4 is a core dependency
         return []
     soup = BeautifulSoup(html, "html.parser")
+    raw_candidates: list[str] = []
+    for tag in soup.find_all(["img", "source"]):
+        for name in ("src", "data-src"):
+            value = str(tag.get(name) or "").strip()
+            if value:
+                raw_candidates.append(value)
+        for name in ("srcset", "data-srcset"):
+            value = str(tag.get(name) or "")
+            for part in value.split(","):
+                candidate = part.strip().split(" ")[0]
+                if candidate:
+                    raw_candidates.append(candidate)
+    for tag in soup.find_all(style=True):
+        style = str(tag.get("style") or "")
+        for match in re.finditer(r"url\(\s*['\"]?([^'\")]+)['\"]?\s*\)", style):
+            raw_candidates.append(match.group(1))
     sources: list[str] = []
     seen: set[str] = set()
-    for tag in soup.find_all("img"):
-        raw = str(tag.get("src") or tag.get("data-src") or "").strip()
-        if not raw:
-            continue
-        if raw.startswith("data:"):
-            resolved = raw if _DATA_URI.match(raw) else ""
-        elif base_url:
-            absolute = urljoin(base_url, raw)
-            resolved = absolute if re.match(r"^https?://", absolute) else ""
-        else:
-            resolved = ""
+    for raw in raw_candidates:
+        resolved = _resolve_image(raw, base_url)
         if not resolved or resolved in seen:
             continue
         seen.add(resolved)
         sources.append(resolved)
-        if len(sources) >= MAX_IMAGES:
+        if len(sources) >= MAX_IMAGE_SOURCES:
             break
     return sources
 
@@ -127,26 +153,32 @@ def scan_images(
     """OCR up to ``MAX_IMAGES`` sources.
 
     ``fetch(url)`` returns an object with ``content`` bytes.  Returns
-    ``([{url, text}], status)`` where status is ``True``, ``"unavailable"``,
-    ``"not_checked"`` (the backend exists but nothing could be read) or
-    ``False`` (not attempted).
+    ``([{url, text}], status)`` where status is ``True``, ``"unavailable"``
+    (no backend), ``"not_checked"`` (the backend exists but the pass was
+    incomplete: too many images, a fetch or decode failure, or nothing could
+    be read) or ``False`` (not attempted).
     """
 
     backend = available()
     if backend is None:
         return [], "unavailable"
+    if not sources:
+        return [], True
     results: list[dict[str, str]] = []
     attempted = 0
     failed = 0
-    for source in sources[:MAX_IMAGES]:
+    considered = sources[:MAX_IMAGES]
+    for source in considered:
         data = image_bytes(source)
         if data is None:
             try:
                 response = fetch(source)
             except Exception:
+                failed += 1
                 continue
             data = getattr(response, "content", b"") or b""
         if not data or len(data) > MAX_IMAGE_BYTES:
+            failed += 1
             continue
         attempted += 1
         try:
@@ -156,10 +188,13 @@ def scan_images(
             continue
         if text:
             results.append({"url": source[:500], "text": text})
-    if not sources:
-        return [], True
-    if not results and (failed or not attempted):
-        # Images were offered but none could be read: the layer was not
-        # inspected, so say so instead of reporting a clean pass.
-        return [], "not_checked"
+    complete = (
+        len(sources) <= MAX_IMAGES
+        and failed == 0
+        and attempted == len(considered)
+    )
+    if not complete:
+        # Skipped, unreadable or unfetched images mean the layer was not fully
+        # inspected; "checked" would turn that into a clean pass.
+        return results, "not_checked"
     return results, True

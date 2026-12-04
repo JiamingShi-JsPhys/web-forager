@@ -102,6 +102,16 @@ function runPlaybook(args) {
     // CLI directly.
     argv.push("--strict-robots");
 
+    // The injection gate is an operator decision, not a tool argument. Read
+    // it from the server process so a security-first deployment can run the
+    // browser scanner in strict mode without exposing the switch to a model.
+    const gate = String(process.env.WEB_FORAGER_INPUT_GATE || "")
+      .trim()
+      .toLowerCase();
+    if (["off", "mark", "strict", "paranoid"].includes(gate)) {
+      argv.push("--input-gate", gate);
+    }
+
     // Clear the private-address opt-in inherited from the operator's shell:
     // MCP runs never reach loopback or the LAN, even when the same person set
     // WEB_FORAGER_ALLOW_PRIVATE for a CLI run.

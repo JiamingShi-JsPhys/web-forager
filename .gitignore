@@ -28,3 +28,6 @@ build/
 .cache/
 *.log
 .claude/settings.local.json
+
+# local security-scanner state
+.wrasse/

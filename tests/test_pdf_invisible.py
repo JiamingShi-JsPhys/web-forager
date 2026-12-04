@@ -77,9 +77,23 @@ def test_no_content_stream_is_reported_as_not_checked():
 
 
 def test_engine_reports_not_checked_when_no_stream_could_be_read(monkeypatch):
-    monkeypatch.setattr(pdf, "_invisible_text", lambda reader, deadline: ([], False))
+    monkeypatch.setattr(
+        pdf,
+        "_invisible_text",
+        lambda reader, deadline: (
+            [],
+            {
+                "checked": False,
+                "pages_total": 1,
+                "pages_read": 0,
+                "timed_out": False,
+                "char_limit_hit": False,
+            },
+        ),
+    )
     document = pdf.extract(build_pdf(b"BT /F1 12 Tf 72 720 Td (x) Tj ET"))
     assert document["invisible_checked"] is False
+    assert document["invisible_coverage"]["checked"] is False
 
 
 def test_extract_still_reports_metadata_and_pages():

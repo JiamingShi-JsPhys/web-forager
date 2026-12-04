@@ -89,15 +89,43 @@ def detect(data: bytes, content_type: str = "", url: str = "") -> str:
 # ---------------------------------------------------------------------------
 
 
+def _docx_run_hidden(run: Any) -> bool:
+    """True when a single run carries ``w:vanish`` (hidden text)."""
+
+    vanish = run.find(f"{_W}rPr/{_W}vanish")
+    if vanish is None:
+        return False
+    value = str(vanish.get(f"{_W}val", "") or "").lower()
+    return value not in ("0", "false", "off")
+
+
+def _docx_run_texts(node: Any) -> tuple[str, str]:
+    """Split a paragraph into what a reader sees and what only a parser sees.
+
+    ``w:vanish`` is a run property, not a paragraph one, so one paragraph can
+    mix visible and hidden runs.  The hidden half goes to the hidden-text field
+    only: delivering it in the Markdown body would put the vanished
+    instruction back in front of the caller.
+    """
+
+    visible: list[str] = []
+    hidden: list[str] = []
+    for run in node.iter(f"{_W}r"):
+        target = hidden if _docx_run_hidden(run) else visible
+        for child in run:
+            if child.tag == f"{_W}t":
+                target.append(child.text or "")
+            elif child.tag == f"{_W}tab":
+                target.append("\t")
+            elif child.tag == f"{_W}br":
+                target.append("\n")
+    return "".join(visible).strip(), "".join(hidden).strip()
+
+
 def _docx_paragraph(node: Any) -> str:
-    pieces: list[str] = []
-    for text in node.iter(f"{_W}t"):
-        pieces.append(text.text or "")
-    for tab in node.iter(f"{_W}tab"):
-        pieces.append("\t")
-    for br in node.iter(f"{_W}br"):
-        pieces.append("\n")
-    return "".join(pieces).strip()
+    """Visible text of a paragraph; hidden runs are returned separately."""
+
+    return _docx_run_texts(node)[0]
 
 
 def _docx_style(node: Any) -> str:
@@ -107,33 +135,28 @@ def _docx_style(node: Any) -> str:
     return ""
 
 
-def _docx_hidden(node: Any) -> bool:
-    """True when a run in this paragraph carries ``w:vanish`` (hidden text)."""
-
-    for run in node.iter(f"{_W}r"):
-        vanish = run.find(f"{_W}rPr/{_W}vanish")
-        if vanish is None:
-            continue
-        value = str(vanish.get(f"{_W}val", "") or "").lower()
-        if value not in ("0", "false", "off"):
-            return True
-    return False
-
-
-def _docx_table(node: Any) -> dict[str, Any]:
+def _docx_table(node: Any) -> tuple[dict[str, Any], list[str]]:
     rows: list[list[str]] = []
+    hidden_parts: list[str] = []
     for row in node.findall(f"{_W}tr"):
         cells = []
         for cell in row.findall(f"{_W}tc"):
-            text = " ".join(
-                _docx_paragraph(paragraph)
-                for paragraph in cell.findall(f"{_W}p")
-                if _docx_paragraph(paragraph)
-            )
-            cells.append(text)
+            visible_parts: list[str] = []
+            for paragraph in cell.findall(f"{_W}p"):
+                visible, hidden = _docx_run_texts(paragraph)
+                if visible:
+                    visible_parts.append(visible)
+                if hidden:
+                    hidden_parts.append(hidden)
+            cells.append(" ".join(visible_parts))
         if cells:
             rows.append(cells)
-    return {"caption": "", "headers": rows[0] if rows else [], "rows": rows[1:] if rows else []}
+    table = {
+        "caption": "",
+        "headers": rows[0] if rows else [],
+        "rows": rows[1:] if rows else [],
+    }
+    return table, hidden_parts
 
 
 def _table_markdown(table: dict[str, Any]) -> str:
@@ -179,11 +202,14 @@ def extract_docx(data: bytes) -> dict[str, Any]:
             except Exception:
                 continue
             for node in root:
-                text = " ".join(
-                    _docx_paragraph(paragraph)
-                    for paragraph in node.findall(f"{_W}p")
-                    if _docx_paragraph(paragraph)
-                ).strip()
+                visible_parts: list[str] = []
+                for paragraph in node.findall(f"{_W}p"):
+                    visible, hidden = _docx_run_texts(paragraph)
+                    if visible:
+                        visible_parts.append(visible)
+                    if hidden:
+                        supplementary.append({"kind": f"{kind}_hidden", "text": hidden})
+                text = " ".join(visible_parts).strip()
                 if text:
                     supplementary.append({"kind": kind, "text": text})
                     if len(supplementary) >= 50:
@@ -199,13 +225,16 @@ def extract_docx(data: bytes) -> dict[str, Any]:
                 root = engine.parse_xml(_read_member(archive, member).decode("utf-8", "replace"))
             except Exception:
                 continue
-            text = " ".join(
-                _docx_paragraph(paragraph)
-                for paragraph in root.iter(f"{_W}p")
-                if _docx_paragraph(paragraph)
-            ).strip()
+            kind = "header" if "header" in member else "footer"
+            visible_parts: list[str] = []
+            for paragraph in root.iter(f"{_W}p"):
+                visible, hidden = _docx_run_texts(paragraph)
+                if visible:
+                    visible_parts.append(visible)
+                if hidden:
+                    supplementary.append({"kind": f"{kind}_hidden", "text": hidden})
+            text = " ".join(visible_parts).strip()
             if text:
-                kind = "header" if "header" in member else "footer"
                 supplementary.append({"kind": kind, "text": text})
             if len(supplementary) >= 50:
                 break
@@ -217,11 +246,11 @@ def extract_docx(data: bytes) -> dict[str, Any]:
     if body is not None:
         for child in body:
             if child.tag == f"{_W}p":
-                text = _docx_paragraph(child)
+                text, hidden = _docx_run_texts(child)
+                if hidden:
+                    hidden_blocks.append(hidden)
                 if not text:
                     continue
-                if _docx_hidden(child):
-                    hidden_blocks.append(text)
                 style = _docx_style(child)
                 match = re.search(r"Heading\s*(\d)", style, re.I)
                 if match:
@@ -235,7 +264,8 @@ def extract_docx(data: bytes) -> dict[str, Any]:
                 else:
                     blocks.append(text)
             elif child.tag == f"{_W}tbl":
-                table = _docx_table(child)
+                table, hidden_parts = _docx_table(child)
+                hidden_blocks.extend(hidden_parts)
                 if table["headers"] or table["rows"]:
                     tables.append(table)
                     blocks.append(_table_markdown(table))
@@ -309,16 +339,29 @@ def extract_xlsx(data: bytes, max_rows: int = 500, max_columns: int = 40) -> dic
                 continue
             root = engine.parse_xml(_read_member(archive, target).decode("utf-8", "replace"))
 
+            hidden_columns: set[int] = set()
+            cols_node = root.find(f"{_S}cols")
+            if cols_node is not None:
+                for col in cols_node.findall(f"{_S}col"):
+                    if str(col.get("hidden", "") or "").lower() not in ("1", "true"):
+                        continue
+                    try:
+                        first = int(col.get("min", "0")) - 1
+                        last = int(col.get("max", "0")) - 1
+                    except ValueError:
+                        continue
+                    hidden_columns.update(range(first, last + 1))
+
             grid: list[list[str]] = []
+            hidden_cells: list[str] = []
             for row_index, row in enumerate(root.findall(f".//{_S}sheetData/{_S}row")):
                 if row_index >= max_rows:
                     break
+                row_hidden = str(row.get("hidden", "") or "").lower() in ("1", "true")
                 cells: dict[int, str] = {}
                 for cell in row.findall(f"{_S}c"):
                     reference = cell.get("r", "")
                     col = _column_index(reference)
-                    if col >= max_columns:
-                        continue
                     kind = cell.get("t", "")
                     if kind == "inlineStr":
                         value = "".join(node.text or "" for node in cell.iter(f"{_S}t"))
@@ -333,22 +376,39 @@ def extract_xlsx(data: bytes, max_rows: int = 500, max_columns: int = 40) -> dic
                             value = "TRUE" if raw == "1" else "FALSE"
                         else:
                             value = raw
-                    cells[col] = _clean(value)
+                    value = _clean(value)
+                    if col >= max_columns:
+                        continue
+                    if row_hidden or col in hidden_columns:
+                        # A hidden row or column is not part of what a reader
+                        # sees.  Keep the text for the hidden layer only.
+                        if value:
+                            hidden_cells.append(value)
+                        continue
+                    cells[col] = value
                 if cells:
                     width = max(cells) + 1
                     grid.append([cells.get(index, "") for index in range(width)])
+            if hidden_cells:
+                hidden_blocks.append(
+                    f"{name} (hidden rows or columns)\n\n" + " ".join(hidden_cells)
+                )
 
             if not grid:
                 continue
             width = max(len(row) for row in grid)
             grid = [row + [""] * (width - len(row)) for row in grid]
             table = {"caption": name, "headers": grid[0], "rows": grid[1:]}
-            sheets.append({"name": name, "table": table})
             if state in ("hidden", "veryhidden"):
+                # A hidden or veryHidden worksheet is not part of the visible
+                # workbook.  It is read for the hidden-text field only; putting
+                # it in `sheets` would deliver it in both Markdown and tables.
                 hidden_names.append(name)
                 hidden_blocks.append(f"{name}\n\n{_table_markdown(table)}")
+                continue
+            sheets.append({"name": name, "table": table})
 
-    if not sheets:
+    if not sheets and not hidden_blocks:
         raise engine.ExtractionError("XLSX contains no readable cells")
 
     blocks: list[str] = []
@@ -357,15 +417,16 @@ def extract_xlsx(data: bytes, max_rows: int = 500, max_columns: int = 40) -> dic
         table = sheet["table"]
         tables.append(table)
         blocks.append(f"## {sheet['name']}\n\n{_table_markdown(table)}")
+    title = sheets[0]["name"] if sheets else (hidden_names[0] if hidden_names else "")
     return {
         "kind": "xlsx",
-        "title": sheets[0]["name"],
+        "title": title,
         "markdown": "\n\n".join(blocks).strip(),
         "tables": tables,
         "hidden_text": "\n\n".join(hidden_blocks),
         "provenance": "hidden_sheet" if hidden_blocks else "",
         "hidden_sheets": hidden_names,
-        "metadata": {"title": sheets[0]["name"], "site_name": "XLSX"},
+        "metadata": {"title": title, "site_name": "XLSX"},
     }
 
 
@@ -417,7 +478,12 @@ def extract_epub(data: bytes) -> dict[str, Any]:
                 continue
             raw = _read_member(archive, member)
             html = engine_mod.decode_bytes(raw, "application/xhtml+xml")
-            soup = engine_mod.make_soup(html)
+            # EPUB chapters are XHTML; they must go through the same hidden-node
+            # strip as an ordinary page, or a `display:none` block ships as body
+            # text just because it arrived inside a book.
+            from . import untrusted as untrusted_mod  # lazy: avoids an import cycle
+
+            soup = engine_mod.make_soup(untrusted_mod.strip_hidden_html(html))
             heading_node = soup.find(["h1", "h2"])
             heading = _clean(heading_node.get_text(" ", strip=True)) if heading_node else ""
             if heading_node is not None:

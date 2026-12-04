@@ -109,19 +109,24 @@ def _strings_in(segment: bytes) -> list[str]:
     return values
 
 
-def _invisible_text(reader: Any, deadline: float) -> tuple[list[str], bool]:
-    """Text drawn with ``3 Tr``; ``(texts, checked)``.
+def _invisible_text(reader: Any, deadline: float) -> tuple[list[str], dict[str, Any]]:
+    """Text drawn with ``3 Tr`` plus how much of the document was checked.
 
-    ``checked`` is false only when no content stream could be read at all, so
-    the caller can report ``pdf_invisible_text: not_checked`` instead of
-    implying the layer was inspected.
+    A boolean cannot tell "every page's content stream was read" from "one
+    page was read and the rest timed out".  The coverage object makes the
+    difference explicit, so the record can say ``not_checked`` instead of
+    implying the whole layer was inspected.
     """
 
     texts: list[str] = []
-    checked = False
     total = 0
+    total_pages = len(reader.pages)
+    pages_read = 0
+    timed_out = False
+    char_limit_hit = False
     for page in reader.pages:
         if time.monotonic() > deadline:
+            timed_out = True
             break
         try:
             contents = page.get_contents()
@@ -130,7 +135,7 @@ def _invisible_text(reader: Any, deadline: float) -> tuple[list[str], bool]:
             continue
         if not data:
             continue
-        checked = True
+        pages_read += 1
         modes = [(match.start(), int(match.group(1))) for match in _TR_SET.finditer(data)]
         if not modes:
             continue
@@ -151,8 +156,20 @@ def _invisible_text(reader: Any, deadline: float) -> tuple[list[str], bool]:
                 texts.append(item)
                 total += len(item)
                 if total >= MAX_INVISIBLE_CHARS:
-                    return texts, checked
-    return texts, checked
+                    char_limit_hit = True
+                    break
+            if char_limit_hit:
+                break
+        if char_limit_hit:
+            break
+    complete = not timed_out and not char_limit_hit and pages_read == total_pages
+    return texts, {
+        "checked": complete,
+        "pages_total": total_pages,
+        "pages_read": pages_read,
+        "timed_out": timed_out,
+        "char_limit_hit": char_limit_hit,
+    }
 
 
 def extract(data: bytes) -> dict[str, Any]:
@@ -198,7 +215,7 @@ def extract(data: bytes) -> dict[str, Any]:
             f"PDF extraction stopped at {len(pages)} page(s) "
             f"(limit: {MAX_PAGES} pages / {MAX_SECONDS:g} s)"
         )
-    invisible_texts, invisible_checked = _invisible_text(reader, deadline)
+    invisible_texts, invisible_coverage = _invisible_text(reader, deadline)
     invisible = "\n".join(invisible_texts)[:MAX_INVISIBLE_CHARS].strip()
     if invisible:
         warnings.append(
@@ -214,7 +231,8 @@ def extract(data: bytes) -> dict[str, Any]:
         "text": "\n\n".join(pages).strip(),
         "invisible_text": invisible,
         "provenance": "invisible_text" if invisible else "",
-        "invisible_checked": invisible_checked,
+        "invisible_checked": bool(invisible_coverage["checked"]),
+        "invisible_coverage": invisible_coverage,
         "metadata": {
             "title": _meta_value(metadata, "/Title"),
             "author": _meta_value(metadata, "/Author"),

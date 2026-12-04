@@ -238,7 +238,7 @@ def check(text: str, backend: Any) -> dict[str, Any]:
     classify = backend.classify if hasattr(backend, "classify") else backend
     name = getattr(backend, "name", getattr(classify, "__name__", "null"))
     if not value.strip():
-        return {"score": 0.0, "labels": [], "backend": name}
+        return {"score": 0.0, "labels": [], "backend": name, "truncated": False}
     budgets = min(MAX_CHUNKS, max(1, MAX_TOTAL_CHARS // MAX_CHUNK_CHARS))
     best: dict[str, Any] = {"score": 0.0, "labels": [], "backend": name}
     for index in range(budgets):
@@ -251,6 +251,7 @@ def check(text: str, backend: Any) -> dict[str, Any]:
         labels = set(best["labels"])
         labels.update(outcome["labels"])
         best["labels"] = sorted(labels)
+    best["truncated"] = len(value) > budgets * MAX_CHUNK_CHARS
     return best
 
 

@@ -239,9 +239,15 @@ _CREDENTIAL_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
     re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}"),
     re.compile(r"\bxox[abprs]-[A-Za-z0-9-]{10,}"),
+    re.compile(r"\bAIza[0-9A-Za-z_-]{30,}"),
+    re.compile(r"\bnpm_[A-Za-z0-9]{20,}"),
+    re.compile(r"\bglpat-[A-Za-z0-9_-]{20,}"),
+    re.compile(r"\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{10,}"),
     re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
     re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"),
     re.compile(r"(?i)\bBearer\s+\S+"),
+    re.compile(r"(?i)\bAuthorization\s*:\s*\S+"),
+    re.compile(r"(?i)\bAccountKey\s*=\s*[^;\s]+"),
     re.compile(
         r"(?i)((?:password|passwd|secret|token|api[_-]?key|access[_-]?key"
         r"|密码|密钥|令牌)\s*[:=]\s*)(\S+)"
@@ -387,15 +393,20 @@ _LATIN_LETTER = re.compile(r"[A-Za-z]")
 _LETTER_RUN = re.compile(r"[^\W\d_]+", re.UNICODE)
 
 
-def fold_text(text: str) -> tuple[str, list[int] | None, tuple[str, ...]]:
+def fold_text(
+    text: str, *, homoglyphs: str = "mixed"
+) -> tuple[str, list[int] | None, tuple[str, ...]]:
     """Return the matching form of ``text`` and how to map back.
 
     ``index_map[i]`` is the original index of folded character ``i``.  It is
     ``None`` when nothing changed, so the common case costs one comparison.
 
-    Homoglyph folding applies only inside a word that already contains a Latin
-    letter: ``іgnоre`` is a disguise, but ``игнорируй`` is a Russian word and
-    must keep its letters or the Russian rule can never match.
+    The default ``homoglyphs="mixed"`` applies the confusable map only inside a
+    word that already contains a Latin letter: ``іgnоre`` is a disguise, but
+    ``игнорируй`` is a Russian word and must keep its letters or the Russian
+    rule can never match.  ``homoglyphs="all"`` maps every known confusable and
+    is used as a second pass, so a word written entirely in lookalike Cyrillic
+    or Greek is still detected without breaking native-language matching.
     """
 
     if text.isascii():
@@ -421,10 +432,15 @@ def fold_text(text: str) -> tuple[str, list[int] | None, tuple[str, ...]]:
                 end += 1
             token = units[index:end]
             mixed = any(item.isascii() and item.isalpha() for item, _, _ in token)
+            map_all = homoglyphs == "all"
             for item, position, char_flag in token:
                 if char_flag:
                     flags.add(char_flag)
-                mapped = _HOMOGLYPHS.get(item, item) if mixed else item
+                mapped = (
+                    _HOMOGLYPHS.get(item, item)
+                    if map_all or (homoglyphs == "mixed" and mixed)
+                    else item
+                )
                 if mapped != item:
                     flags.add("homoglyph")
                 folded.append(mapped)
@@ -453,7 +469,8 @@ def _region_flags(region: str) -> list[str]:
             flags.add("nfkc")
     for match in _LETTER_RUN.finditer(region):
         token = match.group(0)
-        if _LATIN_LETTER.search(token) and any(char in _HOMOGLYPHS for char in token):
+        folded_token = "".join(_HOMOGLYPHS.get(char, char) for char in token)
+        if folded_token != token and _LATIN_LETTER.search(folded_token):
             flags.add("homoglyph")
     return sorted(flags)
 
@@ -507,6 +524,9 @@ def _decode_candidates(text: str, budget: dict[str, int]) -> list[tuple[str, int
     ):
         for match in pattern.finditer(text):
             if budget["left"] <= 0:
+                # The candidate budget ran out with matches still unmapped.
+                # The scan is incomplete, not clean.
+                budget["exhausted"] = True
                 return candidates
             start, end = match.start(), match.end()
             if any(not (end <= left or start >= right) for left, right in occupied):
@@ -549,9 +569,9 @@ def _decoded_codes(
 
 def _encoded_findings(
     folded: str, value: str, index_map: list[int] | None, budget: int
-) -> list[dict[str, Any]]:
+) -> tuple[list[dict[str, Any]], bool]:
     if budget <= 0:
-        return []
+        return [], False
     results: list[dict[str, Any]] = []
     counter = {"left": MAX_DECODE_CANDIDATES}
     for encoding, start, end, decoded in _decode_candidates(folded, counter):
@@ -577,7 +597,7 @@ def _encoded_findings(
             }
         )
         budget -= 1
-    return results
+    return results, bool(counter.get("exhausted"))
 
 
 def _rule_matches(
@@ -626,17 +646,61 @@ def scan_findings(text: str, *, max_findings: int = MAX_FINDINGS) -> list[dict[s
     are kept, so a page that repeats one phrase cannot hide a different rule.
     """
 
+    return _scan_findings(text, max_findings=max_findings)[0]
+
+
+def scan_findings_with_meta(
+    text: str, *, max_findings: int = MAX_FINDINGS
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Findings plus what the scanner could not finish.
+
+    ``decode_exhausted`` is true when the encoded-payload candidate budget ran
+    out with candidates still unexamined.  A caller that ignores it would
+    report an incomplete scan as a clean one.
+    """
+
+    return _scan_findings(text, max_findings=max_findings)
+
+
+def _scan_findings(
+    text: str, *, max_findings: int = MAX_FINDINGS
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     value = str(text or "")
     if not value:
-        return []
+        return [], {"decode_exhausted": False}
 
     folded, index_map, _ = fold_text(value)
+    # A second pass maps every known confusable, including a word written
+    # entirely in another script.  The mixed-only pass is kept so a genuine
+    # Russian or Greek sentence still matches its own language rule.
+    aggressive, aggressive_map, _ = fold_text(value, homoglyphs="all")
+    matches = list(_rule_matches(folded, max_findings))
+    if aggressive != folded:
+        seen_matches = {(code, start, end) for code, _, start, end in matches}
+        for item in _rule_matches(aggressive, max_findings):
+            if item not in seen_matches:
+                matches.append(item)
+                seen_matches.add(item)
+        matches.sort(
+            key=lambda item: (
+                item[2],
+                0 if item[1] == "hard" else 1,
+                item[0],
+            )
+        )
+
+    mapping = aggressive_map or index_map
     findings: list[dict[str, Any]] = []
-    for code, severity, start, end in _rule_matches(folded, max_findings):
-        original_start = index_map[start] if index_map else start
-        original_end = (index_map[end - 1] + 1) if index_map else end
+    seen_spans: set[tuple[str, int, int]] = set()
+    for code, severity, start, end in matches:
+        original_start = mapping[start] if mapping else start
+        original_end = (mapping[end - 1] + 1) if mapping else end
         if original_end <= original_start:
             continue
+        key = (code, original_start, original_end)
+        if key in seen_spans:
+            continue
+        seen_spans.add(key)
         region = value[original_start:original_end]
         context = _context_label(value, original_start, original_end)
         confidence = 1.0 if severity == "hard" else (
@@ -655,9 +719,10 @@ def scan_findings(text: str, *, max_findings: int = MAX_FINDINGS) -> list[dict[s
             finding["obfuscation"] = obfuscation
         findings.append(finding)
 
-    findings.extend(
-        _encoded_findings(folded, value, index_map, max(0, max_findings - len(findings)))
+    encoded, exhausted = _encoded_findings(
+        folded, value, index_map, max(0, max_findings - len(findings))
     )
+    findings.extend(encoded)
 
     findings.sort(
         key=lambda item: (
@@ -666,7 +731,7 @@ def scan_findings(text: str, *, max_findings: int = MAX_FINDINGS) -> list[dict[s
             item["code"],
         )
     )
-    return findings[:max_findings]
+    return findings[:max_findings], {"decode_exhausted": exhausted}
 
 
 def codes(findings: list[dict[str, Any]]) -> list[str]:
@@ -760,10 +825,47 @@ def table_text(tables: list[dict[str, Any]] | None) -> str:
 _HIDDEN_STYLE = re.compile(
     r"display\s*:\s*none"
     r"|visibility\s*:\s*hidden"
-    r"|font-size\s*:\s*0(?:px|em|rem|%)?"
-    r"|opacity\s*:\s*0(?:\.0+)?\b",
+    r"|font-size\s*:\s*0(?:px|pt|em|rem|%)?"
+    r"|opacity\s*:\s*0(?:\.0+)?\b"
+    r"|color\s*:\s*transparent"
+    r"|clip\s*:\s*rect\(\s*0(?:[,\s]+0){3}\s*\)"
+    r"|clip-path\s*:\s*inset\(\s*(?:50|100)%"
+    r"|transform\s*:\s*scale\(\s*0\s*\)"
+    r"|(?:left|top|text-indent)\s*:\s*-\d{3,}(?:px|em|%)",
     re.I,
 )
+_CSS_BLOCK = re.compile(r"([^{}]+)\{([^{}]*)\}", re.S)
+
+
+def _css_hidden_elements(soup: Any) -> set[Any]:
+    """Elements hidden by a ``<style>`` rule the parser can resolve.
+
+    This covers simple, class, id and descendant selectors that soupsieve can
+    match.  It cannot see an external stylesheet (that needs a renderer); the
+    hidden-HTML report counts those links instead of claiming they were read.
+    """
+
+    selectors: list[str] = []
+    for style in soup.find_all("style"):
+        css = style.string if style.string is not None else style.get_text()
+        for match in _CSS_BLOCK.finditer(css or ""):
+            if not _HIDDEN_STYLE.search(match.group(2)):
+                continue
+            for part in match.group(1).split(","):
+                selector = part.strip()
+                if selector and not selector.startswith("@"):
+                    selectors.append(selector)
+    elements: set[Any] = set()
+    for selector in selectors:
+        try:
+            elements.update(soup.select(selector))
+        except Exception:
+            # A selector soupsieve cannot parse is skipped; it does not make
+            # the rest of the page pass.
+            continue
+    return elements
+
+
 MAX_HIDDEN_SCAN_CHARS = 2_000_000
 MAX_HIDDEN_SCAN_ELEMENTS = 20_000
 
@@ -790,6 +892,7 @@ def strip_hidden_html(
         return html
 
     soup = BeautifulSoup(html, "html.parser")
+    css_hidden = _css_hidden_elements(soup)
     removed = 0
     for index, element in enumerate(list(soup.find_all(True))):
         if index >= max_elements:
@@ -801,6 +904,7 @@ def strip_hidden_html(
             element.has_attr("hidden")
             or str(element.get("aria-hidden", "")).lower() == "true"
             or bool(_HIDDEN_STYLE.search(style))
+            or element in css_hidden
         )
         if not hidden:
             continue
@@ -825,10 +929,12 @@ def hidden_html(
 
     report: dict[str, Any] = {
         "checked": False,
+        "truncated": False,
         "nodes": 0,
         "chars": 0,
         "excluded": 0,
         "also_in_markdown": 0,
+        "external_stylesheets": 0,
     }
     if not html or len(html) > MAX_HIDDEN_SCAN_CHARS:
         return report
@@ -838,10 +944,19 @@ def hidden_html(
         return report
 
     soup = BeautifulSoup(html, "html.parser")
+    css_hidden = _css_hidden_elements(soup)
+    report["external_stylesheets"] = sum(
+        1
+        for link in soup.find_all("link")
+        if "stylesheet" in [str(item).lower() for item in (link.get("rel") or [])]
+    )
     compact_markdown = re.sub(r"\s+", "", markdown or "")
     counted: set[Any] = set()
     for index, element in enumerate(soup.find_all(True)):
         if index >= max_elements:
+            # The element budget stopped the walk: text beyond it was never
+            # inspected, so this report must not claim the page was clean.
+            report["truncated"] = True
             break
         if any(parent in counted for parent in element.parents):
             continue
@@ -850,6 +965,7 @@ def hidden_html(
             element.has_attr("hidden")
             or str(element.get("aria-hidden", "")).lower() == "true"
             or bool(_HIDDEN_STYLE.search(style))
+            or element in css_hidden
         )
         if not hidden:
             continue
@@ -863,7 +979,7 @@ def hidden_html(
             report["also_in_markdown"] += 1
         else:
             report["excluded"] += 1
-    report["checked"] = True
+    report["checked"] = not report["truncated"]
     return report
 
 
@@ -873,6 +989,7 @@ def record_text_fields(
     title: str = "",
     metadata: dict[str, Any] | None = None,
     tables: list[dict[str, Any]] | None = None,
+    links: list[dict[str, Any]] | None = None,
     extra: dict[str, str] | None = None,
 ) -> dict[str, str]:
     """Collect every textual field of a record for :func:`screen`."""
@@ -886,6 +1003,14 @@ def record_text_fields(
     serialized = table_text(tables)
     if serialized:
         fields["tables"] = serialized
+    link_lines: list[str] = []
+    for item in links or []:
+        text = str(item.get("text", "") or "").strip()
+        url = str(item.get("url", "") or "").strip()
+        if text or url:
+            link_lines.append(f"{text} {url}".strip())
+    if link_lines:
+        fields["links"] = "\n".join(link_lines)
     for name, text in (extra or {}).items():
         if text:
             fields[str(name)] = str(text)
@@ -930,11 +1055,13 @@ def _disposition(result: dict[str, Any]) -> str:
     if result["scan_status"] == "skipped":
         return "inconclusive"
     if result["hard"]:
-        return "block" if result["gate"] == "strict" else "review"
+        return "block" if result["gate"] in ("strict", "paranoid") else "review"
     if result["scan_status"] == "partial":
         return "inconclusive"
     if result["findings"] or result["provenance"]:
-        return "review"
+        # Under paranoid, a soft, encoded, hidden or semantic signal is enough
+        # to block; under the other gates it stays a review.
+        return "block" if result["gate"] == "paranoid" else "review"
     return "allow"
 
 
@@ -960,8 +1087,8 @@ def screen(
     on its own.
     """
 
-    if gate not in ("off", "mark", "strict"):
-        raise ValueError("gate must be off, mark or strict")
+    if gate not in ("off", "mark", "strict", "paranoid"):
+        raise ValueError("gate must be off, mark, strict or paranoid")
 
     result: dict[str, Any] = {
         "findings": [],
@@ -993,7 +1120,12 @@ def screen(
             continue
         result["coverage"][name] = True
         before = len(result["findings"])
-        for finding in scan_findings(value, max_findings=remaining):
+        scanned, meta = scan_findings_with_meta(value, max_findings=remaining)
+        if meta.get("decode_exhausted"):
+            # Some encoded candidates were never decoded.  Saying the encoded
+            # layer was checked would report an incomplete scan as clean.
+            result["coverage"]["encoded"] = "not_checked"
+        for finding in scanned:
             key = (str(finding.get("code", "")), str(finding.get("snippet", "")))
             if key in seen:
                 continue
@@ -1047,7 +1179,11 @@ def screen(
         except Exception:
             result["coverage"]["semantic"] = "not_checked"
         else:
-            result["coverage"]["semantic"] = True
+            # A backend that only saw the first chunks has not covered the
+            # record; saying "checked" would hide the tail.
+            result["coverage"]["semantic"] = (
+                "not_checked" if outcome.get("truncated") else True
+            )
             if score >= SEMANTIC_REVIEW_SCORE and remaining > 0:
                 result["findings"].append(
                     {
@@ -1068,9 +1204,27 @@ def screen(
     result["flags"] = codes(result["findings"])
     result["hard"] = hard_codes(result["findings"])
     result["soft"] = soft_codes(result["findings"])
-    result["withhold"] = bool(result["hard"]) and gate == "strict"
-    if any(value == "not_checked" for value in result["coverage"].values()):
+    # A capability that reports its own completeness (the hidden-HTML counter
+    # is the only one today) must be able to downgrade the scan even though its
+    # value is a report object rather than the string "not_checked".
+    incomplete = any(
+        value in ("not_checked", "unavailable")
+        or (isinstance(value, dict) and value.get("checked") is not True)
+        for value in result["coverage"].values()
+    )
+    if incomplete:
         result["scan_status"] = "partial"
+    if gate == "strict":
+        result["withhold"] = bool(result["hard"])
+    elif gate == "paranoid":
+        # Paranoid is the fail-closed policy: any signal, and any layer that
+        # could not be inspected, withholds the body.  It is stricter than
+        # `strict` without changing what `strict` means for existing callers.
+        result["withhold"] = (
+            bool(result["findings"]) or bool(result["provenance"]) or incomplete
+        )
+    else:
+        result["withhold"] = False
     result["risk_score"], result["risk_level"] = _risk_summary(
         result["findings"], result["provenance"]
     )
@@ -1120,6 +1274,17 @@ def warning(
     )
 
 
+def redacted(findings: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Findings that are safe to return beside a withheld body.
+
+    The code, severity and span still let a caller audit the decision; the
+    snippet is the attacker's text, so it is dropped instead of becoming a
+    second delivery path for the instruction the gate just blocked.
+    """
+
+    return [{**dict(item), "snippet": ""} for item in findings]
+
+
 def withheld(
     codes: list[str], findings: list[dict[str, Any]] | None = None
 ) -> str:
@@ -1128,16 +1293,10 @@ def withheld(
         "body withheld by input gate strict mode: it matched hard "
         f"instruction-shaped patterns ({', '.join(unique)}). "
     )
-    hard_findings = [
-        item for item in (findings or []) if item.get("severity") == "hard"
-    ]
-    evidence = _evidence(hard_findings)
-    if evidence:
-        text += "Evidence: " + "; ".join(evidence) + ". "
     return (
         text
-        + "Fetch it again with --input-gate mark only if you intend to read it "
-        "as data."
+        + "The body and every field derived from it were cleared. Fetch it "
+        "again with --input-gate mark only if you intend to read it as data."
     )
 
 

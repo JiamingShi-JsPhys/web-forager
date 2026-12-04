@@ -6,7 +6,7 @@
 
 **简体中文** · [English](README.md)
 
-**版本：** 1.3.3-beta ｜ **许可：** MIT ｜ **Python：** 3.10+ ｜ **Node：** 18+（浏览器模式）
+**版本：** 1.3.3-beta.2 ｜ **许可：** MIT ｜ **Python：** 3.10+ ｜ **Node：** 18+（浏览器模式）
 
 > 本插件仅供学习与研究用途。使用前请阅读[完整法律声明](#完整法律声明)。
 
@@ -86,7 +86,7 @@ robots.txt、按站点限速、响应体积上限、重定向次数上限与可�
 https://github.com/JiamingShi-JsPhys/web-forager
 ```
 
-在末尾加 `#v1.3.3-beta` 可以把安装固定到本次发布；去掉则跟随默认分支。
+在末尾加 `#v1.3.3-beta.2` 可以把安装固定到本次发布；去掉则跟随默认分支。
 
 ## 方法三：用命令安装
 
@@ -387,7 +387,7 @@ web-forager/
   }
   ```
 
-  `findings` 记录规则码、严重级别、字符位置与一小段命中原文（截断到 120 字符，凭据形态替换为 `[redacted]`）。`coverage` 说明哪些字段被扫、哪些没有：`true` 表示查过，`"not_checked"` 表示该层无法检查（例如 PDF 内容流不可读时的不可见文本），`"unavailable"` 表示可选后端未安装（OCR）。任何 `not_checked` 都会让 `scan_status` 变成 `"partial"`。`provenance` 标明文本来自隐藏 run、隐藏工作表、PDF 不可见图层、批注或 OCR。`disposition` 由规则决定而非分数：`--input-gate strict` 下任何硬命中为 `block`；硬命中或任何软/编码/隐藏/语义信号为 `review`；完整且干净的扫描为 `allow`；覆盖不完整为 `inconclusive`——**绝不会**是 `allow`。顶层 `trust` / `injection_flags` / `injection_findings` 作为已弃用别名保留。
+  `findings` 记录规则码、严重级别、字符位置与一小段命中原文（截断到 120 字符，凭据形态替换为 `[redacted]`）。`coverage` 说明哪些字段被扫、哪些没有：`true` 表示查过，`"not_checked"` 表示该层无法检查（例如 PDF 内容流不可读时的不可见文本、编码载荷预算耗尽），`"unavailable"` 表示可选后端未安装（OCR），隐藏扫描因元素预算被截断时报告带 `checked: false` 与 `truncated: true`；以上任一情况都会让 `scan_status` 变成 `"partial"`。`provenance` 标明文本来自隐藏 run、隐藏工作表、隐藏行列、PDF 不可见图层、批注或 OCR。`disposition` 由规则决定而非分数：`--input-gate strict` 下任何硬命中为 `block`；`paranoid` 下任何信号、隐藏来源或未完成层都会扣留正文（`block`，仅覆盖不完整时为 `inconclusive`）；完整且干净的扫描为 `allow`；覆盖不完整为 `inconclusive`——**绝不会**是 `allow`。BLOCK 时记录会原子净化：`markdown`、`tables`、`metadata`、`links` 与每条 finding 的 `snippet` 都不再携带原文。顶层 `trust` / `injection_flags` / `injection_findings` 作为已弃用别名保留。
 
 - **隐藏内容只统计、不投递。** 以 `display:none`、`visibility:hidden`、`font-size:0`、`opacity:0`、`hidden` 属性或 `aria-hidden` 隐藏的 HTML 节点会在提取前删除，`coverage.hidden_html` 报告排除了多少节点与字符。DOCX 的 `w:vanish` 隐藏 run、XLSX 隐藏工作表与 PDF `3 Tr` 文本会带来源标签参与扫描，因此只存在于隐藏层的指令会产出 `INVISIBLE_INSTRUCTION`。默认不扫图片；只有传 `--ocr` 且安装了后端才会 OCR。`aria-hidden` 即使节点视觉可见（图标字体、价格装饰符）也按隐藏处理——这是有意的取舍，排除数量会如实报告。
 

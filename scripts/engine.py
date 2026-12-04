@@ -53,7 +53,7 @@ from bs4.element import NavigableString, Tag
 
 from . import untrusted
 
-__version__ = "1.3.3-beta"
+__version__ = "1.3.3-beta.2"
 
 DEFAULT_USER_AGENT = (
     f"WebForager/{__version__} (Information Gathering; "
@@ -283,8 +283,8 @@ class FetchConfig:
             raise ValueError("robots_policy must be respect, warn or ignore")
         if self.query_robots not in ("respect", "warn", "ignore"):
             raise ValueError("query_robots must be respect, warn or ignore")
-        if self.input_gate not in ("off", "mark", "strict"):
-            raise ValueError("input_gate must be off, mark or strict")
+        if self.input_gate not in ("off", "mark", "strict", "paranoid"):
+            raise ValueError("input_gate must be off, mark, strict or paranoid")
         if self.follow not in ("same-site", "all", "none"):
             raise ValueError("follow must be same-site, all or none")
         if self.search_engine not in SEARCH_ENGINES:
@@ -4822,6 +4822,7 @@ def fetch_page(
         document_hidden_label = ""
         document_supplementary = ""
         document_pdf_checked = False
+        document_pdf_coverage: dict[str, Any] = {}
         # HTML with hidden nodes removed; OCR reads images from this copy so a
         # hidden image cannot re-enter the record through its text.
         visible_html = ""
@@ -4843,6 +4844,7 @@ def fetch_page(
             document_hidden = str(pdf_document.get("invisible_text") or "")
             document_hidden_label = str(pdf_document.get("provenance") or "")
             document_pdf_checked = bool(pdf_document.get("invisible_checked"))
+            document_pdf_coverage = dict(pdf_document.get("invisible_coverage") or {})
             warnings.append(
                 f"PDF text extracted: {pdf_document.get('page_count', 0)} page(s), "
                 f"{pdf_document.get('empty_pages', 0)} empty"
@@ -4979,27 +4981,48 @@ def fetch_page(
         injection_flags: list[str] = []
         injection_findings: list[dict[str, Any]] = []
         trust = "untrusted"
+        # Links are extracted before the scan so their visible text is screened
+        # with the rest of the record, not after the gate has already decided.
+        links: list[dict[str, Any]] = []
+        if (
+            config.extract_links
+            and not is_pdf_payload
+            and not document_kind
+            and not feed_format
+        ):
+            links = extract_links(
+                html,
+                final_url,
+                query=query,
+                limit=config.max_links,
+                same_site=config.follow == "same-site",
+            )
         security = _initial_security(config.input_gate)
         if config.input_gate != "off":
             # Every textual field of the record is screened, not just the body:
             # a hostile <meta name="description"> or a table cell used to reach
             # the caller unchecked.
-            hidden_report: dict[str, Any] = {"checked": False}
-            if not is_pdf_payload and not document_kind and not feed_format:
-                hidden_report = untrusted.hidden_html(html, markdown)
             capabilities: dict[str, Any] = {
                 "unicode": True,
                 "encoded": True,
-                "hidden_html": hidden_report,
                 "ocr": ocr_capability,
                 "semantic": False,
             }
+            if not is_pdf_payload and not document_kind and not feed_format:
+                # Only an HTML page has hidden nodes to strip.  A PDF, DOCX or
+                # feed has no `hidden_html` layer at all, so the key is absent
+                # rather than a "not checked" sentinel: absence means the layer
+                # does not apply, and only a present-but-incomplete report may
+                # downgrade the record to `partial`.
+                capabilities["hidden_html"] = untrusted.hidden_html(html, markdown)
             if is_pdf_payload:
                 # Hidden text is detected from the content stream when pypdf
                 # can read it; when it cannot, say "not_checked" instead of
                 # implying the layer was inspected.
                 capabilities["pdf_invisible_text"] = (
-                    True if document_pdf_checked else "not_checked"
+                    document_pdf_coverage
+                    if document_pdf_coverage
+                    else (True if document_pdf_checked else "not_checked")
                 )
             provenance: dict[str, str] = {}
             extra_fields: dict[str, str] = {}
@@ -5026,6 +5049,7 @@ def fetch_page(
                     title=str(metadata.get("title", "")),
                     metadata=metadata,
                     tables=tables,
+                    links=links,
                     extra=extra_fields,
                 ),
                 gate=config.input_gate,
@@ -5036,9 +5060,24 @@ def fetch_page(
             injection_findings = screened["findings"]
             injection_flags = screened["flags"]
             if screened["withhold"]:
+                # Withholding the Markdown is not enough: metadata, tables,
+                # links, OCR text and document supplements all carry the same
+                # untrusted strings.  Clear every field derived from the page
+                # and redact each finding's snippet so the evidence cannot
+                # re-deliver the payload the gate just blocked.
+                injection_findings = untrusted.redacted(screened["findings"])
+                injection_flags = untrusted.codes(injection_findings)
                 markdown = ""
+                tables = []
+                metadata = {}
+                links = []
                 trust = "rejected"
-                warnings.insert(0, untrusted.withheld(screened["hard"], injection_findings))
+                warnings.insert(
+                    0,
+                    untrusted.withheld(
+                        screened["hard"] or screened["flags"] or ["INCOMPLETE_SCAN"]
+                    ),
+                )
             elif injection_findings:
                 warnings.insert(0, untrusted.warning(injection_flags, injection_findings))
             security.update(
@@ -5060,16 +5099,6 @@ def fetch_page(
         if config.max_chars and len(markdown) > config.max_chars:
             markdown = markdown[: config.max_chars].rstrip() + "\n\n<!-- truncated by web-forager -->"
             warnings.append(f"markdown truncated to {config.max_chars} characters")
-
-        links = []
-        if config.extract_links and not is_pdf_payload and not document_kind and not feed_format:
-            links = extract_links(
-                html,
-                final_url,
-                query=query,
-                limit=config.max_links,
-                same_site=config.follow == "same-site",
-            )
 
         chunks = chunk_markdown(markdown, config.chunk_size) if config.chunk_size else []
 
@@ -5114,7 +5143,10 @@ def fetch_page(
 
 
 def search_warnings(
-    query: str, results: list[dict[str, Any]], engine: str = "auto"
+    query: str,
+    results: list[dict[str, Any]],
+    engine: str = "auto",
+    input_gate: str = "mark",
 ) -> list[str]:
     """Warnings for a search that returned nothing or nothing relevant.
 
@@ -5187,12 +5219,22 @@ def search_warnings(
                     title=str(item.get("title", "")),
                     extra={"snippet": str(item.get("snippet", ""))},
                 ),
-                gate="mark",
+                gate=input_gate,
             )
             if screened["findings"]:
                 item["injection_flags"] = screened["flags"]
-                item["injection_findings"] = screened["findings"]
-                probe_findings.extend(screened["findings"])
+                if screened["withhold"]:
+                    # A result is a delivery path too: under strict, drop the
+                    # title and snippet rather than returning the payload the
+                    # page scan would have withheld.
+                    item["injection_findings"] = untrusted.redacted(screened["findings"])
+                    item["title"] = ""
+                    item["snippet"] = ""
+                    item["trust"] = "rejected"
+                    probe_findings.extend(item["injection_findings"])
+                else:
+                    item["injection_findings"] = screened["findings"]
+                    probe_findings.extend(screened["findings"])
         if probe_findings:
             warnings.append(
                 untrusted.warning(untrusted.codes(probe_findings), probe_findings)
@@ -5843,7 +5885,9 @@ def fetch_by_query(
             "skipped": skipped,
             "pages_attempted": attempts,
         }
-        warnings = search_warnings(query, results, engine=engine)
+        warnings = search_warnings(
+            query, results, engine=engine, input_gate=config.input_gate
+        )
         if quality.get("parser_drift"):
             warnings.append(
                 "engine(s) answered but the parser found no results: "

@@ -1,5 +1,45 @@
 # Changelog
 
+## 1.3.3-beta.2 — 2026-12-04
+
+### Fixed (delivery isolation)
+
+- **A blocked record is cleared atomically.** `--input-gate strict` used to empty only `markdown`; `tables`, `metadata`, `links`, OCR and document-supplement text, and the browser `interaction_trace` could still carry the payload. Both scanners now clear every text-bearing field, and every finding's `snippet` is emptied, so the warning cannot re-deliver what the gate withheld.
+- **DOCX hidden runs are extracted per run.** `w:vanish` is a run property, not a paragraph one: a mixed paragraph delivered its hidden half in Markdown, and table cells never checked it. Visible and hidden runs are split, and hidden table text goes to `hidden_text` only.
+- **XLSX hidden sheets and hidden rows/columns are not delivered.** They are read into `hidden_text` with provenance, never into `markdown` or `tables`.
+- **DOCX header/footer hidden runs are labelled** as `*_hidden` supplementary entries.
+- **EPUB chapters pass through the hidden-node strip.**
+- **Search-result titles and snippets obey the gate.** Under `strict`, a hard hit blanks the result and marks it `rejected`.
+- **Links are screened with the rest of the record**, before the gate decides.
+
+### Added
+
+- **`paranoid` input gate.** `off | mark | strict | paranoid`; paranoid withholds on any finding, any hidden provenance, or any layer that could not be inspected. `strict` keeps its existing meaning.
+- **Operator-configurable MCP gate.** `WEB_FORAGER_INPUT_GATE` is read by the Python and browser MCP servers and is never a tool argument.
+
+### Fixed (coverage honesty)
+
+- **Hidden-HTML coverage can no longer claim a clean scan.** The element budget reports `truncated`; an oversized document or a truncated walk makes the record `partial`/`inconclusive`. A non-HTML record no longer carries a "not applicable" sentinel that looked like a failed check.
+- **PDF invisible text reports per-document coverage**: pages total/read, timeout flag and character-limit flag.
+- **Encoded-payload budget exhaustion is reported** as `coverage.encoded: "not_checked"` instead of a clean pass.
+- **OCR reports an incomplete pass** when images were skipped, unfetched or unreadable; `srcset`, `<source>` and inline `background-image` are discovered.
+- **The semantic backend reports truncation**, and a truncated pass is `not_checked`.
+
+### Changed
+
+- **`<style>` rules are parsed for hidden elements** (tag, class, id and descendant selectors), and inline off-screen, transparent, clipped and zero-scale variants are recognised. External stylesheets are counted, not claimed as read.
+- **Homoglyph folding runs a second all-confusables pass**, so a word written entirely in lookalike Cyrillic or Greek is detected without breaking native-language rules.
+- **Credential redaction covers Google, npm, GitLab, Stripe, `Authorization:` and `AccountKey=` shapes.**
+
+### Notes
+
+- Under `paranoid`, a record can carry `withhold: true` with `disposition: "inconclusive"`: `withhold` names the delivery action, while `disposition` names the scan conclusion. A host that isolates on `disposition == "block"` must also treat `withhold: true` as "the body was cleared".
+- A page larger than the hidden-node scan budget (2 MB), or one whose element walk is truncated, is not stripped. The record becomes `partial`/`inconclusive` and `paranoid` withholds it, but `strict`/`mark` still deliver the body. That is the documented fail-open boundary, not an allow.
+
+### Measured
+
+- 544 passed, 3 skipped (547 collected) Python tests; 96 browser tests; the frozen 268-entry corpus lands 268/268 with 0 benign bodies withheld.
+
 ## 1.3.3-beta — 2026-12-04
 
 ### Added

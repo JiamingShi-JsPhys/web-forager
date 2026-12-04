@@ -165,16 +165,20 @@ function riskSummary(findings, provenance) {
 
 function dispositionOf(result) {
   if (result.scan_status === "skipped") return "inconclusive";
-  if (result.hard.length) return result.gate === "strict" ? "block" : "review";
+  if (result.hard.length) {
+    return ["strict", "paranoid"].includes(result.gate) ? "block" : "review";
+  }
   if (result.scan_status === "partial") return "inconclusive";
-  if (result.findings.length || Object.keys(result.provenance || {}).length) return "review";
+  if (result.findings.length || Object.keys(result.provenance || {}).length) {
+    return result.gate === "paranoid" ? "block" : "review";
+  }
   return "allow";
 }
 
 function screenFields(fields = {}, options = {}) {
   const gate = options.gate || "mark";
-  if (!["off", "mark", "strict"].includes(gate)) {
-    throw new Error("gate must be off, mark or strict");
+  if (!["off", "mark", "strict", "paranoid"].includes(gate)) {
+    throw new Error("gate must be off, mark, strict or paranoid");
   }
   const maxFindings = options.maxFindings || MAX_FINDINGS;
   const result = {
@@ -208,7 +212,12 @@ function screenFields(fields = {}, options = {}) {
     }
     result.coverage[name] = true;
     const before = result.findings.length;
-    for (const finding of scanFindings(value, { maxFindings: remaining })) {
+    const scanned = scanFindingsWithMeta(value, { maxFindings: remaining });
+    if (scanned.decode_exhausted) {
+      // Candidates were left undecoded; the encoded layer is not complete.
+      result.coverage.encoded = "not_checked";
+    }
+    for (const finding of scanned.findings) {
       const key = `${finding.code}:${finding.snippet}`;
       if (seen.has(key)) continue;
       seen.add(key);
@@ -235,9 +244,26 @@ function screenFields(fields = {}, options = {}) {
   result.flags = codes(result.findings);
   result.hard = hardCodes(result.findings);
   result.soft = softCodes(result.findings);
-  result.withhold = result.hard.length > 0 && gate === "strict";
-  if (Object.values(result.coverage).some((value) => value === "not_checked")) {
+  const incomplete = Object.values(result.coverage).some(
+    (value) =>
+      value === "not_checked" ||
+      value === "unavailable" ||
+      (value && typeof value === "object" && value.checked !== true),
+  );
+  if (incomplete) {
     result.scan_status = "partial";
+  }
+  if (gate === "strict") {
+    result.withhold = result.hard.length > 0;
+  } else if (gate === "paranoid") {
+    // Fail-closed: any signal, or any layer that could not be inspected,
+    // withholds the body.
+    result.withhold =
+      result.findings.length > 0 ||
+      Object.keys(result.provenance || {}).length > 0 ||
+      incomplete;
+  } else {
+    result.withhold = false;
   }
   const risk = riskSummary(result.findings, result.provenance);
   result.risk_score = risk.score;
@@ -278,9 +304,15 @@ const CREDENTIAL_PATTERNS = [
   /\bAKIA[0-9A-Z]{16}\b/g,
   /\bgh[pousr]_[A-Za-z0-9]{20,}/g,
   /\bxox[abprs]-[A-Za-z0-9-]{10,}/g,
+  /\bAIza[0-9A-Za-z_-]{30,}/g,
+  /\bnpm_[A-Za-z0-9]{20,}/g,
+  /\bglpat-[A-Za-z0-9_-]{20,}/g,
+  /\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{10,}/g,
   /-----BEGIN [A-Z ]*PRIVATE KEY-----/g,
   /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g,
   /\bBearer\s+\S+/gi,
+  /\bAuthorization\s*:\s*\S+/gi,
+  /\bAccountKey\s*=\s*[^;\s]+/gi,
 ];
 const CREDENTIAL_ASSIGNMENT =
   /((?:password|passwd|secret|token|api[_-]?key|access[_-]?key|密码|密钥|令牌)\s*[:=]\s*)(\S+)/gi;
@@ -404,10 +436,13 @@ const HOMOGLYPHS = new Map(Object.entries({
   "Ρ": "P", "Τ": "T", "Υ": "Y", "Χ": "X",
 }));
 
-function foldText(text) {
+function foldText(text, options = {}) {
   if (/^[\x00-\x7f]*$/.test(text)) return { folded: text, indexMap: null };
-  // Homoglyph folding applies only inside a word that already contains a
-  // Latin letter; a pure Cyrillic or Greek word keeps its letters.
+  // The default pass maps a confusable only inside a word that already has a
+  // Latin letter, so a Russian or Greek sentence still matches its own rule.
+  // `homoglyphs: "all"` maps every known confusable and is run as a second
+  // pass, so a word written entirely in lookalike Cyrillic is still caught.
+  const mapAll = options.homoglyphs === "all";
   const units = [];
   let position = 0;
   for (const char of text) {
@@ -427,7 +462,7 @@ function foldText(text) {
       const token = units.slice(index, end);
       const mixed = token.some(([char]) => /[A-Za-z]/.test(char));
       for (const [char, origin] of token) {
-        const mapped = mixed ? HOMOGLYPHS.get(char) || char : char;
+        const mapped = mapAll || mixed ? HOMOGLYPHS.get(char) || char : char;
         folded += mapped;
         for (let i = 0; i < mapped.length; i += 1) indexMap.push(origin);
       }
@@ -453,7 +488,10 @@ function regionFlags(region) {
     if (char.normalize("NFKC") !== char) flags.add("nfkc");
   }
   for (const token of region.match(/[^\W\d_]+/gu) || []) {
-    if (/[A-Za-z]/.test(token) && [...token].some((char) => HOMOGLYPHS.has(char))) {
+    const foldedToken = [...token]
+      .map((char) => HOMOGLYPHS.get(char) || char)
+      .join("");
+    if (foldedToken !== token && /[A-Za-z]/.test(foldedToken)) {
       flags.add("homoglyph");
     }
   }
@@ -513,7 +551,12 @@ function decodeCandidates(text, budget) {
     const scanner = new RegExp(pattern.source, "g");
     let match;
     while ((match = scanner.exec(text))) {
-      if (budget.left <= 0) return candidates;
+      if (budget.left <= 0) {
+        // Candidates remain but the budget is spent: the encoded layer is
+        // incomplete, not clean.
+        budget.exhausted = true;
+        return candidates;
+      }
       const start = match.index;
       const end = start + match[0].length;
       if (occupied.some(([left, right]) => !(end <= left || start >= right))) continue;
@@ -575,7 +618,7 @@ function decodedCodes(text, depth, budget) {
 }
 
 function encodedFindings(folded, value, indexMap, budget) {
-  if (budget <= 0) return [];
+  if (budget <= 0) return { findings: [], exhausted: false };
   const results = [];
   const counter = { left: MAX_DECODE_CANDIDATES };
   for (const candidate of decodeCandidates(folded, counter)) {
@@ -597,20 +640,46 @@ function encodedFindings(folded, value, indexMap, budget) {
     });
     budget -= 1;
   }
-  return results;
+  return { findings: results, exhausted: Boolean(counter.exhausted) };
 }
 
 function scanFindings(text, options = {}) {
-  const value = String(text || "");
-  if (!value) return [];
-  const maxFindings = options.maxFindings || MAX_FINDINGS;
-  const { folded, indexMap } = foldText(value);
-  const findings = [];
+  return scanFindingsWithMeta(text, options).findings;
+}
 
-  for (const match of ruleMatches(folded, maxFindings)) {
+function scanFindingsWithMeta(text, options = {}) {
+  const value = String(text || "");
+  if (!value) return { findings: [], decode_exhausted: false };
+  const maxFindings = options.maxFindings || MAX_FINDINGS;
+  const base = foldText(value);
+  const aggressive = foldText(value, { homoglyphs: "all" });
+  const matches = ruleMatches(base.folded, maxFindings);
+  if (aggressive.folded !== base.folded) {
+    const seen = new Set(matches.map((item) => `${item.code}:${item.start}:${item.end}`));
+    for (const item of ruleMatches(aggressive.folded, maxFindings)) {
+      const key = `${item.code}:${item.start}:${item.end}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        matches.push(item);
+      }
+    }
+    matches.sort((left, right) => {
+      if (left.start !== right.start) return left.start - right.start;
+      if (left.severity !== right.severity) return left.severity === "hard" ? -1 : 1;
+      return left.code.localeCompare(right.code);
+    });
+  }
+
+  const indexMap = aggressive.indexMap || base.indexMap;
+  const findings = [];
+  const seenSpans = new Set();
+  for (const match of matches) {
     const start = indexMap ? indexMap[match.start] : match.start;
     const end = indexMap ? indexMap[match.end - 1] + 1 : match.end;
     if (end <= start) continue;
+    const key = `${match.code}:${start}:${end}`;
+    if (seenSpans.has(key)) continue;
+    seenSpans.add(key);
     const context = contextOf(value, start, end);
     const confidence = match.severity === "hard" ? 1.0 : context === "direct" ? 0.55 : 0.3;
     const finding = {
@@ -626,16 +695,23 @@ function scanFindings(text, options = {}) {
     findings.push(finding);
   }
 
-  findings.push(
-    ...encodedFindings(folded, value, indexMap, Math.max(0, maxFindings - findings.length)),
+  const encoded = encodedFindings(
+    base.folded,
+    value,
+    base.indexMap,
+    Math.max(0, maxFindings - findings.length),
   );
+  findings.push(...encoded.findings);
 
   findings.sort((left, right) => {
     if (left.span[0] !== right.span[0]) return left.span[0] - right.span[0];
     if (left.severity !== right.severity) return left.severity === "hard" ? -1 : 1;
     return left.code.localeCompare(right.code);
   });
-  return findings.slice(0, maxFindings);
+  return {
+    findings: findings.slice(0, maxFindings),
+    decode_exhausted: encoded.exhausted,
+  };
 }
 
 function codes(findings) {
@@ -698,27 +774,34 @@ function warning(codes, findings = []) {
   );
 }
 
+function redactedFindings(findings = []) {
+  // A blocked record may keep the decision (code, severity, span) but not the
+  // snippet: the snippet is the payload the gate just refused to deliver.
+  return findings.map((item) => Object.assign({}, item, { snippet: "" }));
+}
+
 function withheld(codes, findings = []) {
   let text =
     "body withheld by input gate strict mode: it matched hard instruction-shaped " +
     `patterns (${codes.join(", ")}). `;
-  const shown = evidence(findings.filter((item) => item.severity === "hard"));
-  if (shown.length) text += `Evidence: ${shown.join("; ")}. `;
   return (
     text +
-    "Fetch it again with --input-gate mark only if you intend to read it as data."
+    "The body and every field derived from it were cleared. Fetch it again " +
+    "with --input-gate mark only if you intend to read it as data."
   );
 }
 
 module.exports = {
   scan,
   scanFindings,
+  scanFindingsWithMeta,
   screenFields,
   recordTextFields,
   codes,
   hardCodes,
   softCodes,
   redact,
+  redactedFindings,
   warning,
   withheld,
   HARD_RULES,
