@@ -82,12 +82,14 @@ fail-closed deployment.
 Run from the plugin root; do not read the source tree.
 
 ```bash
-# one URL, or a keyword search that reads the top results
-python run.py --action fetch --url "<URL>"
-python run.py --action fetch --query "<KEYWORDS>" --num-results 8 --max-pages 3
+# start from a topic; the tool finds the pages
+python run.py --action fetch --query "<TOPIC>" --num-results 8 --max-pages 3
 
 # cited evidence for a question (preferred for research tasks)
 python run.py --action research --query "<QUESTION>" --focus 3
+
+# only when a specific link is already known
+python run.py --action fetch --url "<URL>"
 
 # local files and feeds
 python run.py --action clean --input page.html --format markdown

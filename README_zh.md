@@ -32,13 +32,18 @@
 
 ### 在对话里
 
-技能注册在 `web-forager` 命名空间下：
+技能注册为 `web-forager`，直接把主题丢给它——不用网址，也不用指定动作；
+它会自己决定是搜索、深度研究还是直接读某一页：
 
 ```text
-/web-forager:fetch https://example.org/article
-/web-forager:scholar 10.1038/nature14539
-/web-forager:browse 读这篇公众号文章：https://mp.weixin.qq.com/s/...
+/web-forager 最近三个月固态电池商业化有什么进展
+/web-forager 对比一下 Bun 和 Node 做小命令行工具各自的取舍
+/web-forager 找几篇 speculative decoding 的最新论文，比较它们的方法
+/web-forager 欧盟 AI Act 这个季度在执行上有什么变化
 ```
+
+它会返回带出处的来源；只有当某一篇具体文档是答案时才读单页。
+已经拿到链接、只想读那一页时，再贴网址。
 
 | 命令 | 作用 |
 |---|---|
@@ -53,14 +58,14 @@
 ```bash
 pip install -r requirements.txt
 
-# 读一个页面
-python run.py --action fetch --url "https://example.org/article"
+# 从一个主题出发：先搜索，再读最相关的几页
+python run.py --action fetch --query "固态电池 商业化 2026" --num-results 8 --max-pages 3
 
-# 搜索，再读最相关的几页
-python run.py --action fetch --query "city walk guide" --num-results 8 --max-pages 3
-
-# 先广泛召回，再只返回有出处的证据
+# 需要出处的问题：先广泛召回，再只返回带引用的证据
 python run.py --action research --query "Python 3.12 asyncio.TaskGroup default exception handling" --focus 3
+
+# 已经拿到链接时，才直接读那一页
+python run.py --action fetch --url "https://example.org/article"
 ```
 
 `research` 返回带引用的段落和 `answerability` 判断，而不是一堆链接。不确定用哪个动作？

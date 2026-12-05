@@ -33,13 +33,19 @@ browser.
 
 ### In chat
 
-The skill is registered under the `web-forager` namespace:
+The skill is registered under `web-forager`. Say the topic directly — no URL,
+no action name; it decides whether to search, research or read:
 
 ```text
-/web-forager:fetch https://example.org/article
-/web-forager:scholar 10.1038/nature14539
-/web-forager:browse read this WeChat article: https://mp.weixin.qq.com/s/...
+/web-forager latest progress on solid-state battery commercialization
+/web-forager compare Bun and Node for a small CLI tool
+/web-forager find recent papers on speculative decoding and compare their methods
+/web-forager what changed in EU AI Act enforcement this quarter
 ```
+
+It returns sources with citations, or a single page when one specific document
+is needed. Pass a URL only when you already have one and want exactly that page
+read.
 
 | Command | Does |
 |---|---|
@@ -54,14 +60,14 @@ The skill is registered under the `web-forager` namespace:
 ```bash
 pip install -r requirements.txt
 
-# one page
-python run.py --action fetch --url "https://example.org/article"
+# start from a topic, not a URL: search, then read the most relevant pages
+python run.py --action fetch --query "solid-state battery commercialization 2026" --num-results 8 --max-pages 3
 
-# search, then read the most relevant pages
-python run.py --action fetch --query "city walk guide" --num-results 8 --max-pages 3
-
-# broad recall, then cited evidence only
+# a question that needs sources: broad recall, then cited evidence only
 python run.py --action research --query "Python 3.12 asyncio.TaskGroup default exception handling" --focus 3
+
+# already have a link? read exactly that page
+python run.py --action fetch --url "https://example.org/article"
 ```
 
 `research` returns cited passages and an `answerability` verdict instead of a
