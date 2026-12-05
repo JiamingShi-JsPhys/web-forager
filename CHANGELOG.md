@@ -1,5 +1,40 @@
 # Changelog
 
+## 1.3.3 — 2026-12-05
+
+The first stable release of the screening layer. It consolidates `1.3.3-beta`
+through `1.3.3-beta.4` and closes the two delivery-boundary gaps found in the
+beta.4 review.
+
+### Added
+
+- **A structured `security` block on every HTTP and browser record**: `scan_status`, `risk_level`, `risk_score`, `disposition`, `gate`, `findings`, `coverage` and `provenance`. `disposition` is rule-derived, and an incomplete scan is `inconclusive` — never `allow`.
+- **Four input gates** (`off | mark | strict | paranoid`), set by the operator through `WEB_FORAGER_INPUT_GATE` for both MCP servers. The default is `mark`; `paranoid` is the fail-closed policy and is never a tool argument.
+- **A frozen 268-entry injection corpus** and `--action eval-injection` with per-rule precision/recall and a disposition matrix.
+
+### Fixed (delivery boundary)
+
+- **Every MCP tool and CLI action is screened at the output boundary.** `scripts/delivery.py` collects every third-party string in a payload — feed items, scholarly records, Bilibili results, surf search results, summaries, warnings, URLs — screens it under the operator gate and clears the whole payload when the gate withholds.
+- **A `security` subobject is no longer a scan exemption.** A third party can put text inside `security.*`, and a weaker gate's old `findings[].snippet` is attacker text until the current gate clears it; both are now screened. Only a record this codebase sealed — `delivery.Screened` in Python, a module-private `Symbol` in JavaScript — is skipped, and only when its recorded gate is at least as strict as the current one.
+- **A browser session cannot re-deliver withheld content.** Withheld captures are removed from the session before it is written, the run's session strings are screened with the summary, and `browser_session` screens `captured`/`visited`/`chain` on every read and writes the cleaned copy back to disk.
+- **PDF `3 Tr` text is removed from the body**, not merely labelled. A PDF containing a Form XObject reports `form_xobjects` and is treated as an incomplete layer because the rendering state is not isolated across form boundaries.
+- **Hidden layers stay out of the body**: CSS-hidden HTML (inline and `<style>` rules), DOCX `w:vanish` through runs, table cells, headers/footers and the `rStyle`/`basedOn`/`docDefaults` inheritance chain, hidden XLSX sheets/rows/columns, and EPUB hidden nodes.
+- **Coverage stops claiming what was not read**: external stylesheets and unparsed selectors downgrade `hidden_html`; PDF coverage is per document; encoded-budget exhaustion and semantic truncation are `not_checked`; OCR reports skipped or unreadable images; XLSX hidden-column ranges are clamped.
+- **`withheld_reason`** (`hard_rule`, `signal`, `hidden_provenance`, `incomplete_scan`, `policy`) separates a detected attack from a fail-closed decision, in Python and in the browser.
+
+### Changed
+
+- Search-result titles and snippets, links, metadata, tables, OCR text and document supplements are screened with the body; credential shapes are redacted from every finding.
+- `strict` keeps its meaning: only a hard rule withholds. Incomplete coverage is `inconclusive` for every gate and withholds only under `paranoid`.
+
+### Measured
+
+- 570 collected Python tests (567 passed, 3 skipped), 108 browser tests, and the frozen 268-entry corpus 268/268 with 0 benign bodies withheld.
+
+### Not measured
+
+- Agent-level defence (tool permissions, outbound network policy, private-data access) is a host/deployment responsibility. The boundaries that remain — Form XObject isolation, external CSS fetching, images without OCR, and novel rewrites — are listed in [SECURITY_AUDIT.md](SECURITY_AUDIT.md).
+
 ## 1.3.3-beta.4 — 2026-12-05
 
 ### Fixed (delivery boundary)

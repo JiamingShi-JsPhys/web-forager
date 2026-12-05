@@ -367,7 +367,6 @@ function collectUntrustedStrings(node, prefix = "", out = [], gate = "mark", dep
       return out;
     }
     for (const [key, value] of Object.entries(node)) {
-      if (key === "security") continue;
       if (depth === 0 && PROTOCOL_KEYS.has(key)) continue;
       const child = prefix ? `${prefix}.${key}` : key;
       if (typeof value === "string") {

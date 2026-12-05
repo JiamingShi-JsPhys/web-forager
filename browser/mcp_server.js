@@ -5,7 +5,7 @@ const path = require("node:path");
 const { spawn } = require("node:child_process");
 const { version } = require("./package.json");
 const { listPlaybooks } = require("./lib/playbooks");
-const { loadSession, sessionPath } = require("./lib/session");
+const { loadSession, saveSession, sessionPath } = require("./lib/session");
 const { BACKENDS } = require("./lib/backend");
 const { doctorReport } = require("./lib/doctor");
 const {
@@ -206,6 +206,9 @@ function sessionSummary(args) {
       withheld: scan.withheld,
     };
     if (scan.withheld) {
+      // Persist the cleaned copy: otherwise the file on disk keeps the raw
+      // title/URL for anything that can read the path directly.
+      saveSession(session);
       view.security.withheld_reason = scan.reason;
       view.withheld = true;
       view.withheld_reason = scan.reason;

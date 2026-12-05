@@ -15,7 +15,7 @@ Search, fetch, extract and browse share one engine. Discovery uses 360, Bing, So
 
 **English** · [简体中文](README_zh.md)
 
-**Version:** 1.3.3-beta.4 | **License:** MIT | **Python:** 3.10+ | **Node:** 18+ (browser mode)
+**Version:** 1.3.3 | **License:** MIT | **Python:** 3.10+ | **Node:** 18+ (browser mode)
 
 ---
 
@@ -95,7 +95,7 @@ Each host below has its own plugin marketplace. Register this repository's Git U
 https://github.com/JiamingShi-JsPhys/web-forager
 ```
 
-Append `#v1.3.3-beta.4` to pin the install to this release. Drop it to follow the default branch.
+Append `#v1.3.3` to pin the install to this release. Drop it to follow the default branch.
 
 ## Method 3: install with commands
 

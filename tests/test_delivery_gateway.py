@@ -257,3 +257,34 @@ def test_engine_records_carry_the_sealed_marker() -> None:
     assert delivery.screen_envelope({"pages": [page]}, gate="paranoid")["pages"][0][
         "markdown"
     ] == "clean"
+
+
+def test_text_inside_a_security_subobject_is_screened() -> None:
+    # A `security` key is not a scan exemption: a third party can put text
+    # there, and it must be cleared like any other field.
+    payload = {
+        "results": [
+            {"title": "A normal title", "security": {"instructions": PAYLOAD}}
+        ]
+    }
+    out = delivery.screen_envelope(payload, gate="paranoid")
+    assert out["withheld"] is True
+    assert CANARY not in json.dumps(out, ensure_ascii=False)
+
+
+def test_a_weaker_gate_record_clears_its_old_finding_snippets() -> None:
+    # mark-mode findings keep the matched text in `snippet`.  A paranoid outer
+    # gate must not trust that old block: the snippet is attacker text.
+    page = delivery.mark_screened(
+        {
+            "markdown": "clean body",
+            "security": {
+                "gate": "mark",
+                "findings": [{"code": "OVERRIDE", "snippet": PAYLOAD}],
+            },
+        },
+        "mark",
+    )
+    out = delivery.screen_envelope({"pages": [page]}, gate="paranoid")
+    assert out["withheld"] is True
+    assert CANARY not in json.dumps(out, ensure_ascii=False)

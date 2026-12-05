@@ -22,6 +22,26 @@ test("a forged security field does not suppress a stricter gate", () => {
   assert.ok(!JSON.stringify(page).includes(CANARY));
 });
 
+test("text inside a security subobject is screened", () => {
+  const payload = { results: [{ title: "normal", security: { instructions: PAYLOAD } }] };
+  const result = screenPayload(payload, { gate: "paranoid" });
+  assert.equal(result.withheld, true);
+  assert.ok(!JSON.stringify(payload).includes(CANARY));
+});
+
+test("a weaker-gate record clears its old finding snippets", () => {
+  const page = markScreened(
+    {
+      markdown: "clean body",
+      security: { gate: "mark", findings: [{ code: "OVERRIDE", snippet: PAYLOAD }] },
+    },
+    "mark",
+  );
+  const result = screenPayload({ pages: [page] }, { gate: "paranoid" });
+  assert.equal(result.withheld, true);
+  assert.ok(!JSON.stringify(page).includes(CANARY));
+});
+
 test("a record marked at a weaker gate is re-screened", () => {
   const page = markScreened({ markdown: PAYLOAD, security: { gate: "mark" } }, "mark");
   const result = screenPayload({ pages: [page] }, { gate: "paranoid" });
@@ -66,6 +86,10 @@ test("browser_session screens captures written by an earlier run", () => {
     assert.equal(view.withheld, true);
     assert.ok(!JSON.stringify(view).includes(CANARY));
     assert.equal(view.security.withheld_reason, "signal");
+    // The cleaned copy must reach the file too: an agent with file access
+    // must not find the raw title in the session path the tool returns.
+    const onDisk = fs.readFileSync(path.join(home, "sessions", "poison.json"), "utf8");
+    assert.ok(!onDisk.includes(CANARY));
   } finally {
     if (previousHome === undefined) delete process.env.WEB_FORAGER_BROWSER_HOME;
     else process.env.WEB_FORAGER_BROWSER_HOME = previousHome;

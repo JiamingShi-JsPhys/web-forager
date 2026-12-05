@@ -1,8 +1,8 @@
-# Security audit — 1.3.3-beta.4
+# Security audit — 1.3.3
 
 **Date:** 2026-12-05  
-**Baseline:** the `1.3.3-beta.2` tree, extended by the beta.3 output
-gateway and the beta.4 session and marker fixes  
+**Baseline:** the final `1.3.3` tree, consolidating the `1.3.3-beta` through
+`1.3.3-beta.4` reviews and the two gaps found in the beta.4 review  
 **Scope:** every delivery path in the repository — HTTP fetch, the Python and
 Node MCP servers, browser playbooks, PDF, DOCX, XLSX, EPUB, RSS/Atom, the
 scholarly APIs and Bilibili.
@@ -28,6 +28,8 @@ support it.
 | A third-party `security` field suppressed the scan | Only `delivery.Screened` (Python class) and the module-private Symbol (JS) mark a record; a plain object with a forged `security` key is scanned, and a record screened at a weaker gate is re-decided | `tests/test_delivery_gateway.py`, `browser/tests/session-security.test.js` |
 | Protocol-key exemption was applied at every depth | Exemption applies only at the payload root; a nested `status`, `count` or `query` is third-party text | `tests/test_delivery_gateway.py::test_protocol_key_exemption_is_root_only`, `browser/tests/session-security.test.js` |
 | PDF Form XObject state was unaccounted for | `_form_xobjects()` counts forms per page; `invisible_coverage.form_xobjects > 0` forces `checked: false`, so the record is `inconclusive` and `paranoid` withholds it | `tests/test_pdf_invisible.py::test_form_xobject_makes_the_hidden_layer_incomplete` |
+| Text inside a `security` subobject was exempt from the scan | The gateway no longer skips a key by the name `security`; only a sealed record is skipped. Third-party text under `security.*` and an old weaker-gate `findings[].snippet` are screened and cleared | `tests/test_delivery_gateway.py::test_text_inside_a_security_subobject_is_screened`, `::test_a_weaker_gate_record_clears_its_old_finding_snippets`; `browser/tests/session-security.test.js` |
+| `browser_session` cleaned only the in-memory copy | `browser/mcp_server.js` calls `saveSession()` after a withholding scan, so the file the tool points at no longer keeps the raw title/URL | `browser/tests/session-security.test.js` (reads the session file from disk) |
 
 ## Residual boundaries
 
@@ -50,13 +52,14 @@ These are known and documented; they are not silent.
   and the gate decide what the host receives.
 - **Strict is not the fail-closed policy.** `strict` withholds only on a hard
   rule. `paranoid` is the fail-closed policy and remains an operator choice
-  (`WEB_FORAGER_INPUT_GATE`), never an MCP parameter.
+  (`WEB_FORAGER_INPUT_GATE`), never an MCP parameter. The default is `mark`, so
+  installing the tool does not enable withholding by itself.
 
 ## Verification
 
 ```bash
-python -m pytest                      # 568 collected: 565 passed, 3 skipped
-node --test "browser/tests/*.test.js" # 106 passed
+python -m pytest                      # 570 collected: 567 passed, 3 skipped
+node --test "browser/tests/*.test.js" # 108 passed
 python run.py --action eval-injection # 268/268, 0 partial, 0 benign withheld
 ```
 

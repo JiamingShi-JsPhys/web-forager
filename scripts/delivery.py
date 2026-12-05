@@ -18,7 +18,10 @@ Two rules keep the boundary honest:
 * Only tool protocol fields at the payload root are exempt.  A field is
   exempt because this codebase wrote it (``action``, ``status``, ``error``),
   never because it happens to look harmless, and never below the root where
-  a nested object may carry third-party text under the same name.
+  a nested object may carry third-party text under the same name.  A
+  ``security`` key gets no special treatment either: a third party can put
+  text there, and an old scan's finding snippets are attacker text until the
+  current gate has cleared them.
 """
 
 from __future__ import annotations
@@ -105,10 +108,6 @@ def _collect(
             return
         for key, value in node.items():
             name = str(key)
-            if name == "security":
-                # The scan's own bookkeeping, not delivered text.  A forged
-                # one does not suppress the scan of its siblings.
-                continue
             if depth == 0 and name in _PROTOCOL_KEYS:
                 continue
             child = f"{path}.{name}" if path else name
