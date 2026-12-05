@@ -23,7 +23,7 @@ function run(args) {
 test("--version prints the package version", () => {
   const result = run(["--version"]);
   assert.equal(result.status, 0);
-  assert.match(result.stdout, /web-forager-browser 1.3.3-beta.3/);
+  assert.match(result.stdout, /web-forager-browser 1.3.3-beta.4/);
 });
 
 test("--list --agent lists the eight playbooks", () => {

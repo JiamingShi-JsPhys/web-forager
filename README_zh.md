@@ -15,7 +15,7 @@
 
 **简体中文** · [English](README.md)
 
-**版本：** 1.3.3-beta.3 ｜ **许可：** MIT ｜ **Python：** 3.10+ ｜ **Node：** 18+（浏览器模式）
+**版本：** 1.3.3-beta.4 ｜ **许可：** MIT ｜ **Python：** 3.10+ ｜ **Node：** 18+（浏览器模式）
 
 ---
 
@@ -95,7 +95,7 @@ robots.txt、按站点限速、响应体积上限、重定向次数上限与可�
 https://github.com/JiamingShi-JsPhys/web-forager
 ```
 
-在末尾加 `#v1.3.3-beta.3` 可以把安装固定到本次发布；去掉则跟随默认分支。
+在末尾加 `#v1.3.3-beta.4` 可以把安装固定到本次发布；去掉则跟随默认分支。
 
 ## 方法三：用命令安装
 
@@ -396,7 +396,7 @@ web-forager/
   }
   ```
 
-  `findings` 记录规则码、严重级别、字符位置与一小段命中原文（截断到 120 字符，凭据形态替换为 `[redacted]`）。`coverage` 说明哪些字段被扫、哪些没有：`true` 表示查过，`"not_checked"` 表示该层无法检查（例如 PDF 内容流不可读时的不可见文本、编码载荷预算耗尽），`"unavailable"` 表示可选后端未安装（OCR），隐藏扫描因元素预算被截断时报告带 `checked: false` 与 `truncated: true`；以上任一情况都会让 `scan_status` 变成 `"partial"`。`provenance` 标明文本来自隐藏 run、隐藏工作表、隐藏行列、PDF 不可见图层、批注或 OCR。`disposition` 由规则决定而非分数：`--input-gate strict` 下任何硬命中为 `block`；`paranoid` 下任何信号、隐藏来源或未完成层都会扣留正文（`block`，仅覆盖不完整时为 `inconclusive`）；完整且干净的扫描为 `allow`；覆盖不完整为 `inconclusive`——**绝不会**是 `allow`。BLOCK 时记录会原子净化：`markdown`、`tables`、`metadata`、`links` 与每条 finding 的 `snippet` 都不再携带原文。每个 MCP 工具的载荷都会在服务器出口过同一层筛查——feed 条目、学术记录、B 站结果以及 surf 中的搜索结果都包含在内；已经带 `security` 块的子树不会被二次判定。扣留时 `withheld_reason` 说明原因（`hard_rule`、`signal`、`hidden_provenance`、`incomplete_scan` 或 `policy`），浏览器端保留扫描自身的 `disposition`，不把失败关闭改写成 `block`。顶层 `trust` / `injection_flags` / `injection_findings` 作为已弃用别名保留。
+  `findings` 记录规则码、严重级别、字符位置与一小段命中原文（截断到 120 字符，凭据形态替换为 `[redacted]`）。`coverage` 说明哪些字段被扫、哪些没有：`true` 表示查过，`"not_checked"` 表示该层无法检查（例如 PDF 内容流不可读时的不可见文本、编码载荷预算耗尽），`"unavailable"` 表示可选后端未安装（OCR），隐藏扫描因元素预算被截断时报告带 `checked: false` 与 `truncated: true`；以上任一情况都会让 `scan_status` 变成 `"partial"`。`provenance` 标明文本来自隐藏 run、隐藏工作表、隐藏行列、PDF 不可见图层、批注或 OCR。`disposition` 由规则决定而非分数：`--input-gate strict` 下任何硬命中为 `block`；`paranoid` 下任何信号、隐藏来源或未完成层都会扣留正文（`block`，仅覆盖不完整时为 `inconclusive`）；完整且干净的扫描为 `allow`；覆盖不完整为 `inconclusive`——**绝不会**是 `allow`。BLOCK 时记录会原子净化：`markdown`、`tables`、`metadata`、`links` 与每条 finding 的 `snippet` 都不再携带原文。每个 MCP 工具的载荷都会在服务器出口过同一层筛查——feed 条目、学术记录、B 站结果以及 surf 中的搜索结果都包含在内；引擎在当前或更严格 gate 下已筛查的记录不会被二次判定。扣留时 `withheld_reason` 说明原因（`hard_rule`、`signal`、`hidden_provenance`、`incomplete_scan` 或 `policy`），浏览器端保留扫描自身的 `disposition`，不把失败关闭改写成 `block`。浏览器会话也是交付路径：属于被扣留记录的 capture 会在写入会话前移除，`browser_session` 读取时也会再筛查一次。预筛查标记是 Python 的类身份 / JavaScript 的模块私有 Symbol，第三方 `security` 字段无法冒充；在更弱 gate 下筛查过的记录会被重新判定。顶层 `trust` / `injection_flags` / `injection_findings` 作为已弃用别名保留。
 
 - **隐藏内容只统计、不投递。** 以 `display:none`、`visibility:hidden`、`font-size:0`、`opacity:0`、`hidden` 属性或 `aria-hidden` 隐藏的 HTML 节点会在提取前删除，`coverage.hidden_html` 报告排除了多少节点与字符；外部样式表或无法解析的 `<style>` 选择器会让 `checked` 为 false，记录因此是 `partial`，而不是干净扫描。DOCX 的 `w:vanish` 隐藏 run、XLSX 隐藏工作表与 PDF `3 Tr` 文本会带来源标签参与扫描，因此只存在于隐藏层的指令会产出 `INVISIBLE_INSTRUCTION`。默认不扫图片；只有传 `--ocr` 且安装了后端才会 OCR。`aria-hidden` 即使节点视觉可见（图标字体、价格装饰符）也按隐藏处理——这是有意的取舍，排除数量会如实报告。
 

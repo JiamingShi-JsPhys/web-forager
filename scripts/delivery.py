@@ -10,12 +10,15 @@ gate withholds.
 
 Two rules keep the boundary honest:
 
-* A subtree that already carries a ``security`` object was screened when it
-  was built (a fetched page).  Re-scanning it would double the work and
-  duplicate findings, so it is skipped rather than re-decided.
-* Only tool protocol fields are exempt.  A field is exempt because this
-  codebase wrote it (``action``, ``status``, ``error``), never because it
-  happens to look harmless.
+* A payload is skipped only when this codebase built it and screened it at a
+  gate at least as strict as the current one.  The marker is a dict subclass
+  (:class:`Screened`), not a ``security`` key: a page, feed item or JSON body
+  cannot forge a Python class, so a third-party object that merely *contains*
+  a ``security`` dictionary is screened like everything else.
+* Only tool protocol fields at the payload root are exempt.  A field is
+  exempt because this codebase wrote it (``action``, ``status``, ``error``),
+  never because it happens to look harmless, and never below the root where
+  a nested object may carry third-party text under the same name.
 """
 
 from __future__ import annotations
@@ -24,8 +27,36 @@ from typing import Any
 
 from . import untrusted
 
-# Values this code wrote, not text a third party supplied.  Everything else,
-# including URLs, titles, warnings and nested summaries, is screened.
+_GATE_RANK = {"off": 0, "mark": 1, "strict": 2, "paranoid": 3}
+
+
+class Screened(dict):
+    """A record the engine screened when it was built.
+
+    ``json.dumps`` treats it as a normal mapping.  The class identity is what
+    the output gateway trusts; it cannot arrive from parsed third-party JSON.
+    """
+
+    screening_gate: str = "mark"
+
+
+def mark_screened(record: dict[str, Any], gate: str) -> Screened:
+    """Wrap a record in the unforgeable "already screened" marker."""
+
+    marked = Screened(record)
+    marked.screening_gate = gate
+    return marked
+
+
+def _is_screened(node: Any, gate: str) -> bool:
+    if not isinstance(node, Screened):
+        return False
+    found = _GATE_RANK.get(getattr(node, "screening_gate", "mark"), 0)
+    return found >= _GATE_RANK.get(gate, 1)
+
+
+# Values this code wrote, not text a third party supplied.  Applied only at
+# the payload root; see the module docstring.
 _PROTOCOL_KEYS = frozenset(
     {
         "tool",
@@ -62,23 +93,30 @@ def _collect(
     node: Any,
     path: str,
     out: list[tuple[str, Any, Any]],
+    *,
+    gate: str,
+    depth: int = 0,
 ) -> None:
     """Collect ``(path, container, key)`` for every third-party string."""
 
     if isinstance(node, dict):
-        if isinstance(node.get("security"), dict):
-            # Built by fetch_page: already screened and gated.
+        if _is_screened(node, gate):
+            # Our own record, screened at this gate or a stricter one.
             return
         for key, value in node.items():
             name = str(key)
-            if name in _PROTOCOL_KEYS:
+            if name == "security":
+                # The scan's own bookkeeping, not delivered text.  A forged
+                # one does not suppress the scan of its siblings.
+                continue
+            if depth == 0 and name in _PROTOCOL_KEYS:
                 continue
             child = f"{path}.{name}" if path else name
             if isinstance(value, str):
                 if value.strip():
                     out.append((child, node, key))
             else:
-                _collect(value, child, out)
+                _collect(value, child, out, gate=gate, depth=depth + 1)
     elif isinstance(node, list):
         for index, value in enumerate(node):
             child = f"{path}[{index}]"
@@ -86,7 +124,7 @@ def _collect(
                 if value.strip():
                     out.append((child, node, index))
             else:
-                _collect(value, child, out)
+                _collect(value, child, out, gate=gate, depth=depth + 1)
 
 
 def withheld_reason(screened: dict[str, Any]) -> str:
@@ -141,7 +179,7 @@ def screen_envelope(
     if not isinstance(payload, dict) or gate == "off":
         return payload
     collected: list[tuple[str, Any, Any]] = []
-    _collect(payload, "", collected)
+    _collect(payload, "", collected, gate=gate)
     if not collected:
         return payload
 

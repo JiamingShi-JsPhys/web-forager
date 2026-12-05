@@ -16,6 +16,7 @@ const { doctorReport } = require("./lib/doctor");
 const {
   screenFields,
   screenPayload,
+  markScreened,
   withheldReason,
   recordTextFields,
   warning: untrustedWarning,
@@ -307,7 +308,17 @@ async function main() {
   const status = (summary && summary.status) || "ok";
 
   const gate = options.inputGate || "mark";
+  const withheldKeys = [];
   for (const record of ctx.records) {
+    // Capture the identity before a withhold clears the record: the session
+    // entry for this URL/title is another way to deliver the same payload.
+    const originalId =
+      (record.metadata &&
+        (record.metadata.bvid || record.metadata.id || record.metadata.video_id)) ||
+      "";
+    const originalUrls = [record.url, record.final_url]
+      .filter(Boolean)
+      .map((value) => String(value));
     const screened = screenFields(recordTextFields(record), { gate });
     record.trust = "untrusted";
     record.injection_flags = screened.flags;
@@ -330,6 +341,7 @@ async function main() {
       // redact the findings so a warning cannot re-deliver it either.
       const safe = redactedFindings(screened.findings);
       const reason = withheldReason(screened);
+      withheldKeys.push({ id: originalId, urls: originalUrls });
       record.markdown = "";
       record.tables = [];
       record.metadata = {};
@@ -355,6 +367,26 @@ async function main() {
       record.warnings = [withheld(blockedCodes, [], reason, gate)];
     } else if (screened.findings.length) {
       record.warnings.unshift(untrustedWarning(screened.flags, screened.findings));
+    }
+    // Sealed marker: only this module can produce it, and it records the gate
+    // so an outer, stricter gate still re-decides the record.
+    markScreened(record, gate);
+  }
+
+  // Session entries are a delivery path too.  Remove the capture that belongs
+  // to a withheld record before the session is left on disk, so browser_session
+  // cannot hand the same title/URL back.
+  if (withheldKeys.length) {
+    const blockedIds = new Set(withheldKeys.map((item) => String(item.id)).filter(Boolean));
+    const blockedUrls = new Set(withheldKeys.flatMap((item) => item.urls));
+    const keep = (entry) =>
+      !blockedIds.has(String(entry.id)) && !blockedUrls.has(String(entry.url));
+    const before = session.captured.length + session.visited.length + session.chain.length;
+    session.captured = session.captured.filter(keep);
+    session.visited = session.visited.filter((url) => !blockedUrls.has(String(url)));
+    session.chain = session.chain.filter((value) => !blockedUrls.has(String(value)));
+    if (before !== session.captured.length + session.visited.length + session.chain.length) {
+      saveSession(session);
     }
   }
 
@@ -382,7 +414,15 @@ async function main() {
       ? [`could not save storage state: ${storageStateError}`]
       : []),
   ];
-  const summaryScan = screenPayload({ summary, warnings: runWarnings }, { gate });
+  const sessionView = { chain: session.chain, visited: session.visited };
+  const summaryScan = screenPayload(
+    { summary, warnings: runWarnings, session: sessionView },
+    { gate },
+  );
+  if (summaryScan.withheld) {
+    // The scan cleared any session string it saw; persist that change.
+    saveSession(session);
+  }
   let summarySecurity = null;
   let summaryWarning = "";
   if (summaryScan.screened) {

@@ -1,8 +1,8 @@
-# Security audit — 1.3.3-beta.3
+# Security audit — 1.3.3-beta.4
 
 **Date:** 2026-12-05  
-**Baseline:** the `1.3.3-beta.2` tree (the security hotfix that followed
-`1.3.3-beta`)  
+**Baseline:** the `1.3.3-beta.2` tree, extended by the beta.3 output
+gateway and the beta.4 session and marker fixes  
 **Scope:** every delivery path in the repository — HTTP fetch, the Python and
 Node MCP servers, browser playbooks, PDF, DOCX, XLSX, EPUB, RSS/Atom, the
 scholarly APIs and Bilibili.
@@ -16,7 +16,7 @@ support it.
 
 | Finding | Implementation | Pinned by |
 |---|---|---|
-| Feed, scholar, Bilibili and surf search results bypassed the injection screen | `scripts/delivery.py` screens every third-party string in an MCP payload at the server boundary (`mcp_server.handle_request`), and the CLI runs the same gateway before `--agent` output; a subtree that already carries a `security` block is not decided twice | `tests/test_delivery_gateway.py` (canary through `web_feed`, `web_scholar`, `web_bilibili`, `web_surf`, and `run.py --action feed`) |
+| Feed, scholar, Bilibili and surf search results bypassed the injection screen | `scripts/delivery.py` screens every third-party string in an MCP payload at the server boundary (`mcp_server.handle_request`), and the CLI runs the same gateway before `--agent` output; a record wrapped by the engine's `delivery.Screened` marker (or the JS Symbol) is not decided twice, and only when its screening gate is at least as strict as the current one | `tests/test_delivery_gateway.py` (canary through `web_feed`, `web_scholar`, `web_bilibili`, `web_surf`, and `run.py --action feed`) |
 | PDF `3 Tr` text reached the Markdown body | `scripts/pdf.py` tracks the text rendering mode (including `q`/`Q`), removes the invisible chunks from the page text and reports them as `invisible_text`; pypdf's font mapping and the content-stream decoder are both kept | `tests/test_pdf_invisible.py` |
 | The browser `summary` and run warnings were not screened | `screenPayload()` in `browser/lib/untrusted.js`; `browser/run.js` screens `summary` plus the run-level warnings, adds `security.summary` and clears both on withhold. Record `url`, `final_url`, `warnings` and `interaction_trace` joined the screened fields | `browser/tests/untrusted.test.js` |
 | XLSX hidden-column range could exhaust memory | `scripts/documents.py` clamps `min`/`max` to the columns the extractor reads and keeps the range symbolic instead of `range(min, max)` | `tests/test_hidden_sources.py::test_xlsx_hidden_column_range_is_not_expanded` |
@@ -24,16 +24,20 @@ support it.
 | DOCX style inheritance hid text from the extractor | `_DocxStyles` resolves `w:rStyle`, `w:basedOn` chains and `docDefaults` | `tests/test_hidden_sources.py` (character style, based-on, defaults) |
 | A paranoid fail-closed decision was rewritten to `disposition: "block"` | `withheld_reason` (`hard_rule`, `signal`, `hidden_provenance`, `incomplete_scan`, `policy`) in Python and JS; the browser keeps the scan's own `disposition` beside `withheld: true` | `tests/test_isolation_hotfix.py`, `browser/tests/untrusted.test.js` |
 | The withheld warning claimed a strict-mode hard hit under every gate | `untrusted.withheld(..., reason=, gate=)` and the JS equivalent name the real gate and reason | `tests/test_isolation_hotfix.py::test_paranoid_incomplete_engine_record_names_its_reason` |
+| A withheld browser capture could come back through `browser_session` | `browser/run.js` removes the captures of withheld records before the session is saved and screens the session chain/visited; `browser/mcp_server.js` screens `captured`, `visited` and `chain` on every read | `browser/tests/session-security.test.js` (canary in a session file, read under `paranoid`) |
+| A third-party `security` field suppressed the scan | Only `delivery.Screened` (Python class) and the module-private Symbol (JS) mark a record; a plain object with a forged `security` key is scanned, and a record screened at a weaker gate is re-decided | `tests/test_delivery_gateway.py`, `browser/tests/session-security.test.js` |
+| Protocol-key exemption was applied at every depth | Exemption applies only at the payload root; a nested `status`, `count` or `query` is third-party text | `tests/test_delivery_gateway.py::test_protocol_key_exemption_is_root_only`, `browser/tests/session-security.test.js` |
+| PDF Form XObject state was unaccounted for | `_form_xobjects()` counts forms per page; `invisible_coverage.form_xobjects > 0` forces `checked: false`, so the record is `inconclusive` and `paranoid` withholds it | `tests/test_pdf_invisible.py::test_form_xobject_makes_the_hidden_layer_incomplete` |
 
 ## Residual boundaries
 
 These are known and documented; they are not silent.
 
-- **PDF Form XObject state.** The splitter tracks `Tr` and `q`/`Q` inside a
-  content stream, but pypdf reuses the visitor across Form XObject boundaries,
-  so a mode set inside a form can leak into the following operator. A failed
-  split downgrades `invisible_coverage.checked`; it does not claim the layer
-  was separated.
+- **PDF Form XObject state is reported, not isolated.** The splitter tracks
+  `Tr` and `q`/`Q` inside a content stream, but pypdf reuses the visitor across
+  Form XObject boundaries. A PDF containing a form reports
+  `form_xobjects > 0` and `checked: false`; the record is `inconclusive` and
+  `paranoid` withholds it. The state itself is still not isolated.
 - **External stylesheets are not fetched.** HTTP mode reports them and marks
   the record `partial`. Browser mode reads the accessibility tree, which uses
   computed styles, so the same page can be complete there.
@@ -51,8 +55,8 @@ These are known and documented; they are not silent.
 ## Verification
 
 ```bash
-python -m pytest                      # 563 collected: 560 passed, 3 skipped
-node --test "browser/tests/*.test.js" # 101 passed
+python -m pytest                      # 568 collected: 565 passed, 3 skipped
+node --test "browser/tests/*.test.js" # 106 passed
 python run.py --action eval-injection # 268/268, 0 partial, 0 benign withheld
 ```
 
@@ -64,7 +68,8 @@ WFORAGER_SECRET_CANARY_7F3A91
 
 Each test asserts both that the tool reports `block` or `inconclusive` and
 that the canary does not appear anywhere in the serialised result — nested
-fields, warnings and the repeated `results` array included.
+fields, warnings, the repeated `results` array and a saved browser session
+included.
 
 ## Not measured
 

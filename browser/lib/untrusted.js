@@ -293,7 +293,33 @@ function screenFields(fields = {}, options = {}) {
 // gate withholds, so a blocked record cannot leave a copy behind in the
 // summary.
 
-// Values this codebase wrote, not text a page supplied.
+// A pre-screen marker only this module can produce: a Symbol key is
+// invisible to JSON.parse, so a page or a feed item cannot forge it by
+// shipping `{"security": ...}`.  The recorded gate decides whether an outer
+// gate still needs to look at the record.
+const SCREENED = Symbol("web-forager.screened");
+const GATE_RANK = { off: 0, mark: 1, strict: 2, paranoid: 3 };
+
+function markScreened(record, gate) {
+  if (record && typeof record === "object") {
+    Object.defineProperty(record, SCREENED, {
+      value: gate || "mark",
+      enumerable: false,
+      configurable: true,
+      writable: true,
+    });
+  }
+  return record;
+}
+
+function isScreenedAt(node, gate) {
+  if (!node || typeof node !== "object" || !(SCREENED in node)) return false;
+  const found = GATE_RANK[node[SCREENED]] ?? 0;
+  return found >= (GATE_RANK[gate] ?? 1);
+}
+
+// Values this codebase wrote, not text a page supplied.  Exempt only at the
+// payload root: a nested object can carry third-party text under the same key.
 const PROTOCOL_KEYS = new Set([
   "tool",
   "version",
@@ -323,30 +349,31 @@ const PROTOCOL_KEYS = new Set([
   "rule_catalog",
 ]);
 
-function collectUntrustedStrings(node, prefix = "", out = []) {
+function collectUntrustedStrings(node, prefix = "", out = [], gate = "mark", depth = 0) {
   if (Array.isArray(node)) {
     node.forEach((value, index) => {
       const child = `${prefix}[${index}]`;
       if (typeof value === "string") {
         if (value.trim()) out.push({ path: child, container: node, key: index, value });
       } else {
-        collectUntrustedStrings(value, child, out);
+        collectUntrustedStrings(value, child, out, gate, depth + 1);
       }
     });
     return out;
   }
   if (node && typeof node === "object") {
-    if (node.security && typeof node.security === "object") {
-      // Built by the browser screen already: do not decide it twice.
+    if (isScreenedAt(node, gate)) {
+      // Our own record, screened at this gate or a stricter one.
       return out;
     }
     for (const [key, value] of Object.entries(node)) {
-      if (PROTOCOL_KEYS.has(key)) continue;
+      if (key === "security") continue;
+      if (depth === 0 && PROTOCOL_KEYS.has(key)) continue;
       const child = prefix ? `${prefix}.${key}` : key;
       if (typeof value === "string") {
         if (value.trim()) out.push({ path: child, container: node, key, value });
       } else {
-        collectUntrustedStrings(value, child, out);
+        collectUntrustedStrings(value, child, out, gate, depth + 1);
       }
     }
   }
@@ -365,7 +392,7 @@ function screenPayload(payload, options = {}) {
   const gate = options.gate || "mark";
   const empty = { screened: null, withheld: false, reason: "policy", collected: [] };
   if (gate === "off" || !payload || typeof payload !== "object") return empty;
-  const collected = collectUntrustedStrings(payload);
+  const collected = collectUntrustedStrings(payload, "", [], gate, 0);
   if (!collected.length) return empty;
   const fields = {};
   for (const item of collected) fields[item.path] = item.value;
@@ -381,7 +408,8 @@ function screenPayload(payload, options = {}) {
   return { screened, withheld: screened.withhold, reason, collected };
 }
 
-const SCAN_CHUNK_CHARS = 64_000;const SCAN_OVERLAP_CHARS = 512;
+const SCAN_CHUNK_CHARS = 64_000;
+const SCAN_OVERLAP_CHARS = 512;
 const MAX_SCAN_CHARS = SCAN_CHUNK_CHARS; // window size, not a hard limit
 const MAX_FINDINGS = 100;
 const MAX_FINDINGS_PER_RULE = 3;
@@ -922,6 +950,8 @@ module.exports = {
   screenFields,
   screenPayload,
   collectUntrustedStrings,
+  markScreened,
+  isScreenedAt,
   withheldReason,
   recordTextFields,
   codes,

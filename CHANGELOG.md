@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.3.3-beta.4 — 2026-12-05
+
+### Fixed (delivery boundary)
+
+- **A browser session can no longer re-deliver a withheld capture.** `browser_run` saved its session in `finally`, before the gate ran, and `browser_session` returned `captured`, `visited` and `chain` untouched. Withheld captures are now removed from the session before it is left on disk, the run's session strings (chain/visited) go through the same screen as the summary, and `browser_session` screens what it reads under the operator gate. A session written by an earlier run or a weaker gate is therefore still covered.
+- **The "already screened" marker is unforgeable and gate-aware.** The gateway used to skip any nested object that merely contained a `security` dictionary, so a third-party JSON body could suppress its own scan. Only records wrapped by the engine in the `delivery.Screened` dict subclass (Python) or marked with a module-private `Symbol` (JavaScript) are skipped, and only when the gate recorded at screening is at least as strict as the current gate. A record screened at `mark` is re-decided under `paranoid`.
+- **Protocol-key exemptions apply to the payload root only.** A nested result with a key named `status`, `count` or `query` is third-party text like any other; only the envelope's own top-level fields are exempt.
+- **PDF Form XObjects are reported as an incomplete layer.** pypdf reuses the text visitor across form boundaries, so `Tr` state can leak between a form and the operators after it. `invisible_coverage` now counts `form_xobjects` and `checked` is false when one exists; such a PDF is `inconclusive` and `paranoid` withholds it instead of claiming the layer was separated.
+
+### Notes
+
+- Scrubbing a session removes the capture entries (id/title/url) that belong to withheld records; captures from records the gate accepted remain. The file is still `0600` under a `0700` directory.
+- A PDF with a Form XObject now always reports `partial`. That is deliberate: the boundary is reported, not hidden, and `strict` still delivers the body while `paranoid` withholds it.
+
+### Measured
+
+- 568 collected Python tests (565 passed, 3 skipped), 106 browser tests, and the frozen 268-entry corpus 268/268 with 0 benign bodies withheld.
+
 ## 1.3.3-beta.3 — 2026-12-05
 
 ### Fixed (delivery boundary)

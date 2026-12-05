@@ -51,9 +51,9 @@ import requests
 from bs4 import BeautifulSoup
 from bs4.element import NavigableString, Tag
 
-from . import untrusted
+from . import delivery, untrusted
 
-__version__ = "1.3.3-beta.3"
+__version__ = "1.3.3-beta.4"
 
 DEFAULT_USER_AGENT = (
     f"WebForager/{__version__} (Information Gathering; "
@@ -5152,7 +5152,10 @@ def fetch_page(
             except OSError as exc:
                 # An unwritable audit path must not lose the page.
                 warnings.append(f"audit log not written: {exc}")
-        return record
+        # The class identity is the only pre-screen marker the output
+        # gateway trusts: parsed third-party JSON cannot produce it, and its
+        # recorded gate lets a stricter outer gate re-decide the record.
+        return delivery.mark_screened(record, config.input_gate)
     finally:
         if own_fetcher:
             fetcher.close()

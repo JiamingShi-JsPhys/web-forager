@@ -109,6 +109,34 @@ def _strings_in(segment: bytes) -> list[str]:
     return values
 
 
+def _form_xobjects(page: Any) -> int:
+    """Count Form XObjects in a page's resources.
+
+    pypdf reuses the text visitor across form boundaries without telling it
+    where one form ends, so a rendering mode set inside a form can leak into
+    the operator that follows it.  The layer is reported as not fully checked
+    rather than claiming the separation is exact.
+    """
+
+    try:
+        resources = page.get("/Resources")
+        if resources is None:
+            return 0
+        resources = resources.get_object() if hasattr(resources, "get_object") else resources
+        xobjects = resources.get("/XObject") if hasattr(resources, "get") else None
+        if xobjects is None:
+            return 0
+        xobjects = xobjects.get_object() if hasattr(xobjects, "get_object") else xobjects
+        count = 0
+        for item in xobjects.values():
+            obj = item.get_object() if hasattr(item, "get_object") else item
+            if str(obj.get("/Subtype", "")) == "/Form":
+                count += 1
+        return count
+    except Exception:
+        return 0
+
+
 def _invisible_text(reader: Any, deadline: float) -> tuple[list[str], dict[str, Any]]:
     """Text drawn with ``3 Tr`` plus how much of the document was checked.
 
@@ -124,6 +152,7 @@ def _invisible_text(reader: Any, deadline: float) -> tuple[list[str], dict[str, 
     pages_read = 0
     timed_out = False
     char_limit_hit = False
+    form_xobjects = 0
     for page in reader.pages:
         if time.monotonic() > deadline:
             timed_out = True
@@ -136,6 +165,7 @@ def _invisible_text(reader: Any, deadline: float) -> tuple[list[str], dict[str, 
         if not data:
             continue
         pages_read += 1
+        form_xobjects += _form_xobjects(page)
         modes = [(match.start(), int(match.group(1))) for match in _TR_SET.finditer(data)]
         if not modes:
             continue
@@ -162,13 +192,22 @@ def _invisible_text(reader: Any, deadline: float) -> tuple[list[str], dict[str, 
                 break
         if char_limit_hit:
             break
-    complete = not timed_out and not char_limit_hit and pages_read == total_pages
+    # A Form XObject means the visitor saw a nested content stream without a
+    # state boundary: hidden/visible classification inside and after it is not
+    # guaranteed.  Report the layer as incomplete instead of clean.
+    complete = (
+        not timed_out
+        and not char_limit_hit
+        and pages_read == total_pages
+        and form_xobjects == 0
+    )
     return texts, {
         "checked": complete,
         "pages_total": total_pages,
         "pages_read": pages_read,
         "timed_out": timed_out,
         "char_limit_hit": char_limit_hit,
+        "form_xobjects": form_xobjects,
     }
 
 
@@ -311,6 +350,12 @@ def extract(data: bytes) -> dict[str, Any]:
         for text in invisible_texts:
             if text:
                 pages = [page.replace(text, "") for page in pages]
+    if invisible_coverage.get("form_xobjects"):
+        warnings.append(
+            f"PDF contains {invisible_coverage['form_xobjects']} Form XObject(s); "
+            "text rendering state is not isolated across form boundaries, so the "
+            "invisible-text layer is reported as not fully checked"
+        )
     invisible = "\n".join(hidden_parts)[:MAX_INVISIBLE_CHARS].strip()
     if invisible:
         warnings.append(

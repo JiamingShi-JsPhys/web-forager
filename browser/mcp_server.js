@@ -8,6 +8,12 @@ const { listPlaybooks } = require("./lib/playbooks");
 const { loadSession, sessionPath } = require("./lib/session");
 const { BACKENDS } = require("./lib/backend");
 const { doctorReport } = require("./lib/doctor");
+const {
+  screenPayload,
+  redactedFindings,
+  warning: untrustedWarning,
+  withheld,
+} = require("./lib/untrusted");
 
 const SERVER_INFO = { name: "web-forager-browser", version };
 const DEFAULT_PROTOCOL = "2024-11-05";
@@ -157,10 +163,23 @@ function runPlaybook(args) {
   });
 }
 
+function operatorInputGate() {
+  const raw = String(process.env.WEB_FORAGER_INPUT_GATE || "").trim().toLowerCase();
+  return ["off", "mark", "strict", "paranoid"].includes(raw) ? raw : "mark";
+}
+
 function sessionSummary(args) {
   const name = args.session || "default";
   const session = loadSession(name);
-  return {
+  const gate = operatorInputGate();
+  // The session file is a delivery path of its own.  browser_run scrubs the
+  // captures it withheld, but a session may also have been written by an
+  // earlier run or by a weaker gate, so the read is screened here as well.
+  const scan = screenPayload(
+    { captured: session.captured, visited: session.visited, chain: session.chain },
+    { gate },
+  );
+  const view = {
     name: session.name,
     file: sessionPath(name),
     playbook: session.playbook,
@@ -170,6 +189,37 @@ function sessionSummary(args) {
     visited: session.visited,
     chain: session.chain,
   };
+  if (scan.screened) {
+    const findings = scan.withheld
+      ? redactedFindings(scan.screened.findings)
+      : scan.screened.findings;
+    view.security = {
+      trust: scan.withheld ? "rejected" : "untrusted",
+      gate,
+      scan_status: scan.screened.scan_status,
+      disposition: scan.screened.disposition,
+      risk_score: scan.screened.risk_score,
+      risk_level: scan.screened.risk_level,
+      findings,
+      coverage: scan.screened.coverage,
+      provenance: scan.screened.provenance,
+      withheld: scan.withheld,
+    };
+    if (scan.withheld) {
+      view.security.withheld_reason = scan.reason;
+      view.withheld = true;
+      view.withheld_reason = scan.reason;
+      const codes = scan.screened.hard.length
+        ? scan.screened.hard
+        : scan.screened.flags.length
+          ? scan.screened.flags
+          : ["INCOMPLETE_SCAN"];
+      view.warning = withheld(codes, [], scan.reason, gate);
+    } else if (findings.length) {
+      view.warning = untrustedWarning(scan.screened.flags, findings);
+    }
+  }
+  return view;
 }
 
 async function callTool(name, args = {}) {
