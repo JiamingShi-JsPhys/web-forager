@@ -15,6 +15,8 @@ const { resolveBridge } = require("./lib/bridge");
 const { doctorReport } = require("./lib/doctor");
 const {
   screenFields,
+  screenPayload,
+  withheldReason,
   recordTextFields,
   warning: untrustedWarning,
   withheld,
@@ -327,19 +329,85 @@ async function main() {
       // metadata and the interaction trace. Clear every text-bearing field and
       // redact the findings so a warning cannot re-deliver it either.
       const safe = redactedFindings(screened.findings);
+      const reason = withheldReason(screened);
       record.markdown = "";
       record.tables = [];
       record.metadata = {};
       record.title = "";
       record.interaction_trace = [];
+      // The URL is a delivery path too: a payload can sit in a query string.
+      record.url = "";
+      record.final_url = "";
       record.trust = "rejected";
       record.injection_findings = safe;
       record.security.findings = safe;
       record.security.trust = "rejected";
-      record.security.disposition = "block";
-      record.warnings.unshift(withheld(screened.hard));
+      // Keep the scan's own conclusion. A paranoid run that withheld because
+      // a layer could not be inspected did not detect a hard rule, and the
+      // audit must be able to tell those two decisions apart.
+      record.security.withheld = true;
+      record.security.withheld_reason = reason;
+      const blockedCodes = screened.hard.length
+        ? screened.hard
+        : screened.flags.length
+          ? screened.flags
+          : ["INCOMPLETE_SCAN"];
+      record.warnings = [withheld(blockedCodes, [], reason, gate)];
     } else if (screened.findings.length) {
       record.warnings.unshift(untrustedWarning(screened.flags, screened.findings));
+    }
+  }
+
+  // The top-level summary and the run warnings are built by the playbook from
+  // page text (a search result title, an article headline, a page error).
+  // A blocked record must not leave the same payload there, and neither field
+  // was screened before.
+  const runWarnings = [
+    ...ctx.warnings,
+    ...((result && result.warnings) || []),
+    ...(process.env.WEB_FORAGER_BROWSER_CDP
+      ? [
+          "this run attached to an existing browser over CDP: every cookie and " +
+            "login in that profile is reachable by the pages it opens. Use the " +
+            "dedicated profile for anything you would not hand to a stranger.",
+        ]
+      : []),
+    ...(options.storageState
+      ? [
+          "a storage-state file was loaded; it carries cookies and logins. " +
+            "Keep it out of git and off shared drives.",
+        ]
+      : []),
+    ...(storageStateError
+      ? [`could not save storage state: ${storageStateError}`]
+      : []),
+  ];
+  const summaryScan = screenPayload({ summary, warnings: runWarnings }, { gate });
+  let summarySecurity = null;
+  let summaryWarning = "";
+  if (summaryScan.screened) {
+    const screened = summaryScan.screened;
+    const findings = summaryScan.withheld
+      ? redactedFindings(screened.findings)
+      : screened.findings;
+    summarySecurity = {
+      scan_status: screened.scan_status,
+      disposition: screened.disposition,
+      risk_score: screened.risk_score,
+      risk_level: screened.risk_level,
+      findings,
+      coverage: screened.coverage,
+      provenance: screened.provenance,
+      withheld: summaryScan.withheld,
+    };
+    if (summaryScan.withheld) {
+      summarySecurity.withheld_reason = summaryScan.reason;
+      const summaryCodes = screened.hard.length
+        ? screened.hard
+        : screened.flags.length
+          ? screened.flags
+          : ["INCOMPLETE_SCAN"];
+      summaryWarning = withheld(summaryCodes, [], summaryScan.reason, gate);
     }
   }
 
@@ -370,6 +438,7 @@ async function main() {
         counts[value] = (counts[value] || 0) + 1;
         return counts;
       }, {}),
+      ...(summarySecurity ? { summary: summarySecurity } : {}),
     },
     session: {
       name: session.name,
@@ -380,24 +449,8 @@ async function main() {
     summary,
     backend: { name: backend.name, capabilities },
     warnings: [
-      ...ctx.warnings,
-      ...((result && result.warnings) || []),
-      ...(process.env.WEB_FORAGER_BROWSER_CDP
-        ? [
-            "this run attached to an existing browser over CDP: every cookie and " +
-              "login in that profile is reachable by the pages it opens. Use the " +
-              "dedicated profile for anything you would not hand to a stranger.",
-          ]
-        : []),
-      ...(options.storageState
-        ? [
-            "a storage-state file was loaded; it carries cookies and logins. " +
-              "Keep it out of git and off shared drives.",
-          ]
-        : []),
-      ...(storageStateError
-        ? [`could not save storage state: ${storageStateError}`]
-        : []),
+      ...(summaryWarning ? [summaryWarning] : []),
+      ...runWarnings.filter((item) => typeof item === "string" && item.trim()),
     ],
     records: options.core ? ctx.records.map(normalizeRecord) : ctx.records,
     outputs,

@@ -163,3 +163,28 @@ def test_semantic_truncation_is_not_checked() -> None:
     result = untrusted.screen({"markdown": "plain"}, semantic=fake)
     assert result["coverage"]["semantic"] == "not_checked"
     assert result["scan_status"] == "partial"
+
+def test_paranoid_incomplete_engine_record_names_its_reason(monkeypatch, site: str) -> None:
+    def unchecked(html: str, markdown: str, **kwargs):
+        return {
+            "checked": False,
+            "truncated": True,
+            "nodes": 0,
+            "chars": 0,
+            "excluded": 0,
+            "also_in_markdown": 0,
+            "external_stylesheets": 0,
+            "unparsed_selectors": 0,
+        }
+
+    monkeypatch.setattr(untrusted, "hidden_html", unchecked)
+    config = engine.FetchConfig(
+        delay=0.0, render="never", allow_private=True, input_gate="paranoid"
+    )
+    record = engine.fetch_page(site + "/index.html", config)
+    assert record["security"]["withheld"] is True
+    assert record["security"]["disposition"] == "inconclusive"
+    assert record["security"]["withheld_reason"] == "incomplete_scan"
+    assert record["markdown"] == ""
+    assert "paranoid mode" in record["warnings"][0]
+    assert "could not be inspected" in record["warnings"][0]

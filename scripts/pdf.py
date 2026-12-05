@@ -172,6 +172,73 @@ def _invisible_text(reader: Any, deadline: float) -> tuple[list[str], dict[str, 
     }
 
 
+def _split_page_text(page: Any) -> tuple[str, str]:
+    """Split one page's extracted text into visible and invisible halves.
+
+    ``pypdf`` extracts text drawn with ``3 Tr`` (or clipping mode ``7 Tr``)
+    exactly like ordinary text; a hidden paragraph therefore used to reach the
+    Markdown body even though the record knew it was hidden.  The visitor sees
+    the operators and the text they emit in order, so the text rendering mode
+    can be tracked (including ``q``/``Q`` state saves) and each chunk belongs
+    to one half.
+
+    Form XObjects reuse this visitor without a state boundary, so a mode set
+    inside one form can leak into the operator that follows it.  That residual
+    is reported separately as a coverage question, not silently trusted.
+    """
+
+    hidden: list[str] = []
+    # pypdf may emit a text chunk after processing the operators that follow
+    # its show-text operator, so the mode is captured when the operator runs
+    # and the chunks are matched to it in order.
+    state: dict[str, Any] = {"mode": 0, "stack": [], "pending": []}
+
+    def _operator_name(operator: Any) -> str:
+        if isinstance(operator, bytes):
+            return operator.decode("latin-1", "replace")
+        return str(operator)
+
+    def before(first: Any, second: Any, *rest: Any) -> Any:
+        # pypdf <= 6 called this as (operands, operator, bbox, matrix); 7.x
+        # calls it as (operator, operands, cm, tm).  Accept both shapes.
+        if isinstance(first, (bytes, str)):
+            operator, operands = first, second
+        else:
+            operands, operator = first, second
+        name = _operator_name(operator)
+        if name == "Tr":
+            try:
+                state["mode"] = int(operands[0])
+            except (IndexError, TypeError, ValueError):
+                pass
+        elif name == "q":
+            state["stack"].append(state["mode"])
+        elif name == "Q":
+            state["mode"] = state["stack"].pop() if state["stack"] else 0
+        elif name in ("Tj", "TJ", "'", '"'):
+            state["pending"].append(state["mode"])
+        return operands
+
+    def visit(text: Any, *args: Any) -> None:
+        if not text:
+            return
+        pending = state["pending"]
+        mode = pending.pop(0) if pending else state["mode"]
+        if mode in (3, 7):
+            hidden.append(str(text))
+
+    # Start from pypdf's own layout so visible text keeps its spacing, then
+    # drop the exact chunks that were drawn invisibly.  Joining only the
+    # visible chunks would concatenate TJ segments without the spacing pypdf
+    # computed for them.
+    full = page.extract_text(visitor_operand_before=before, visitor_text=visit)
+    body = str(full or "")
+    for chunk in hidden:
+        if chunk:
+            body = body.replace(chunk, "")
+    return body, "".join(hidden)
+
+
 def extract(data: bytes) -> dict[str, Any]:
     """Extract text and document metadata from PDF bytes."""
 
@@ -192,18 +259,29 @@ def extract(data: bytes) -> dict[str, Any]:
         raise PdfExtractionError(f"cannot open PDF: {exc}") from exc
 
     pages: list[str] = []
+    hidden_parts: list[str] = []
     empty_pages = 0
     truncated = False
+    split_failures = 0
     deadline = time.monotonic() + MAX_SECONDS
     for index, page in enumerate(reader.pages, start=1):
         if index > MAX_PAGES or time.monotonic() > deadline:
             truncated = True
             break
         try:
-            text = page.extract_text() or ""
-        except Exception as exc:  # a single damaged page should not kill the run
-            text = f"[page {index}: extraction failed: {exc}]"
-        text = text.strip()
+            visible, hidden = _split_page_text(page)
+        except Exception:
+            # The visitor path is what keeps hidden text out of the body.  If
+            # this page cannot use it, fall back to the old extraction and say
+            # the layer was not separated instead of implying it was.
+            split_failures += 1
+            try:
+                visible, hidden = page.extract_text() or "", ""
+            except Exception as exc:  # a single damaged page should not kill the run
+                visible, hidden = f"[page {index}: extraction failed: {exc}]", ""
+        if hidden.strip():
+            hidden_parts.append(hidden)
+        text = visible.strip()
         if not text:
             empty_pages += 1
         pages.append(text)
@@ -216,11 +294,29 @@ def extract(data: bytes) -> dict[str, Any]:
             f"(limit: {MAX_PAGES} pages / {MAX_SECONDS:g} s)"
         )
     invisible_texts, invisible_coverage = _invisible_text(reader, deadline)
-    invisible = "\n".join(invisible_texts)[:MAX_INVISIBLE_CHARS].strip()
+    # Two decoders disagree by design: pypdf maps through the font (which can
+    # mangle a hand-built PDF), while the content-stream reader decodes the
+    # literal bytes.  Keep both halves so a string either decoder saw is
+    # screened and never delivered.
+    existing = "".join(hidden_parts)
+    for text in invisible_texts:
+        if text.strip() and text not in existing:
+            hidden_parts.append(text)
+            existing += text
+    if split_failures:
+        # The page extraction could not separate this page's hidden text;
+        # remove what the stream reader found and downgrade coverage rather
+        # than claiming a clean body.
+        invisible_coverage = {**invisible_coverage, "checked": False}
+        for text in invisible_texts:
+            if text:
+                pages = [page.replace(text, "") for page in pages]
+    invisible = "\n".join(hidden_parts)[:MAX_INVISIBLE_CHARS].strip()
     if invisible:
         warnings.append(
-            "PDF draws text with an invisible render mode (3 Tr); that text is "
-            "reported separately with provenance invisible_text"
+            "PDF draws text with an invisible render mode (3 Tr); that text was "
+            "kept out of the body and reported separately with provenance "
+            "invisible_text"
         )
     return {
         "pages": pages,

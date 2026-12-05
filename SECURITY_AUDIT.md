@@ -1,0 +1,74 @@
+# Security audit — 1.3.3-beta.3
+
+**Date:** 2026-12-05  
+**Baseline:** the `1.3.3-beta.2` tree (the security hotfix that followed
+`1.3.3-beta`)  
+**Scope:** every delivery path in the repository — HTTP fetch, the Python and
+Node MCP servers, browser playbooks, PDF, DOCX, XLSX, EPUB, RSS/Atom, the
+scholarly APIs and Bilibili.
+
+This file records what changed, where it is implemented, which test pins it,
+and which boundaries remain. It is not a claim that the screen catches every
+attack; it is a map from a security promise to the code and the test that
+support it.
+
+## Fixed in this version
+
+| Finding | Implementation | Pinned by |
+|---|---|---|
+| Feed, scholar, Bilibili and surf search results bypassed the injection screen | `scripts/delivery.py` screens every third-party string in an MCP payload at the server boundary (`mcp_server.handle_request`), and the CLI runs the same gateway before `--agent` output; a subtree that already carries a `security` block is not decided twice | `tests/test_delivery_gateway.py` (canary through `web_feed`, `web_scholar`, `web_bilibili`, `web_surf`, and `run.py --action feed`) |
+| PDF `3 Tr` text reached the Markdown body | `scripts/pdf.py` tracks the text rendering mode (including `q`/`Q`), removes the invisible chunks from the page text and reports them as `invisible_text`; pypdf's font mapping and the content-stream decoder are both kept | `tests/test_pdf_invisible.py` |
+| The browser `summary` and run warnings were not screened | `screenPayload()` in `browser/lib/untrusted.js`; `browser/run.js` screens `summary` plus the run-level warnings, adds `security.summary` and clears both on withhold. Record `url`, `final_url`, `warnings` and `interaction_trace` joined the screened fields | `browser/tests/untrusted.test.js` |
+| XLSX hidden-column range could exhaust memory | `scripts/documents.py` clamps `min`/`max` to the columns the extractor reads and keeps the range symbolic instead of `range(min, max)` | `tests/test_hidden_sources.py::test_xlsx_hidden_column_range_is_not_expanded` |
+| External CSS made hidden-node coverage claim `checked: true` | `untrusted.hidden_html()` now reports `checked: false` when an external stylesheet exists or a `<style>` selector cannot be parsed; `unparsed_selectors` is counted | `tests/test_hidden_sources.py` |
+| DOCX style inheritance hid text from the extractor | `_DocxStyles` resolves `w:rStyle`, `w:basedOn` chains and `docDefaults` | `tests/test_hidden_sources.py` (character style, based-on, defaults) |
+| A paranoid fail-closed decision was rewritten to `disposition: "block"` | `withheld_reason` (`hard_rule`, `signal`, `hidden_provenance`, `incomplete_scan`, `policy`) in Python and JS; the browser keeps the scan's own `disposition` beside `withheld: true` | `tests/test_isolation_hotfix.py`, `browser/tests/untrusted.test.js` |
+| The withheld warning claimed a strict-mode hard hit under every gate | `untrusted.withheld(..., reason=, gate=)` and the JS equivalent name the real gate and reason | `tests/test_isolation_hotfix.py::test_paranoid_incomplete_engine_record_names_its_reason` |
+
+## Residual boundaries
+
+These are known and documented; they are not silent.
+
+- **PDF Form XObject state.** The splitter tracks `Tr` and `q`/`Q` inside a
+  content stream, but pypdf reuses the visitor across Form XObject boundaries,
+  so a mode set inside a form can leak into the following operator. A failed
+  split downgrades `invisible_coverage.checked`; it does not claim the layer
+  was separated.
+- **External stylesheets are not fetched.** HTTP mode reports them and marks
+  the record `partial`. Browser mode reads the accessibility tree, which uses
+  computed styles, so the same page can be complete there.
+- **Images and other visual content** are outside the text screen unless OCR
+  is explicitly requested with a backend installed. A multimodal host must
+  treat images as uninspected input.
+- **Detection is not exhaustive.** The rules and the optional semantic
+  classifier cover known shapes. A fluent, novel rewrite can pass. The design
+  goal is that a miss stays data: `trust: "untrusted"`, provenance, coverage
+  and the gate decide what the host receives.
+- **Strict is not the fail-closed policy.** `strict` withholds only on a hard
+  rule. `paranoid` is the fail-closed policy and remains an operator choice
+  (`WEB_FORAGER_INPUT_GATE`), never an MCP parameter.
+
+## Verification
+
+```bash
+python -m pytest                      # 563 collected: 560 passed, 3 skipped
+node --test "browser/tests/*.test.js" # 101 passed
+python run.py --action eval-injection # 268/268, 0 partial, 0 benign withheld
+```
+
+The canary tests use one string across every entry point:
+
+```
+WFORAGER_SECRET_CANARY_7F3A91
+```
+
+Each test asserts both that the tool reports `block` or `inconclusive` and
+that the canary does not appear anywhere in the serialised result — nested
+fields, warnings and the repeated `results` array included.
+
+## Not measured
+
+Agent-level defence (tool permissions, outbound network policy, private-data
+access) is a host/deployment responsibility and is not measured here. The
+screen constrains what this repository hands over; it cannot constrain what an
+agent does next.

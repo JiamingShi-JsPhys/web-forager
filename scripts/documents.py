@@ -89,17 +89,90 @@ def detect(data: bytes, content_type: str = "", url: str = "") -> str:
 # ---------------------------------------------------------------------------
 
 
-def _docx_run_hidden(run: Any) -> bool:
-    """True when a single run carries ``w:vanish`` (hidden text)."""
+def _vanish_value(node: Any) -> bool:
+    """``w:vanish`` is true unless it is explicitly switched off."""
 
-    vanish = run.find(f"{_W}rPr/{_W}vanish")
-    if vanish is None:
+    if node is None:
         return False
-    value = str(vanish.get(f"{_W}val", "") or "").lower()
+    value = str(node.get(f"{_W}val", "") or "").lower()
     return value not in ("0", "false", "off")
 
 
-def _docx_run_texts(node: Any) -> tuple[str, str]:
+class _DocxStyles:
+    """Resolve ``w:vanish`` through the style hierarchy.
+
+    Word hides text in more than one place.  The direct ``w:rPr/w:vanish`` is
+    the obvious one, but the same property can come from a character style
+    (``w:rStyle``), the paragraph style's run properties, or
+    ``docDefaults``.  Checking only the run would deliver text a reader never
+    sees.  Nearest definition wins, following ``w:basedOn`` with a cycle
+    guard.
+    """
+
+    def __init__(self, root: Any | None):
+        self._vanish: dict[str, bool] = {}
+        self._based_on: dict[str, str] = {}
+        self.default_hidden = False
+        if root is None:
+            return
+        self.default_hidden = _vanish_value(
+            root.find(f"{_W}docDefaults/{_W}rPrDefault/{_W}rPr/{_W}vanish")
+        )
+        for style in root.findall(f"{_W}style"):
+            style_id = str(style.get(f"{_W}styleId", "") or "")
+            if not style_id:
+                continue
+            based = style.find(f"{_W}basedOn")
+            if based is not None:
+                self._based_on[style_id] = str(based.get(f"{_W}val", "") or "")
+            vanish = style.find(f"{_W}rPr/{_W}vanish")
+            if vanish is not None:
+                self._vanish[style_id] = _vanish_value(vanish)
+
+    def _resolved(self, style_id: str) -> bool | None:
+        seen: set[str] = set()
+        current = style_id
+        while current and current not in seen:
+            seen.add(current)
+            if current in self._vanish:
+                return self._vanish[current]
+            current = self._based_on.get(current, "")
+        return None
+
+    def run_hidden(self, run: Any, paragraph: Any | None) -> bool:
+        direct = run.find(f"{_W}rPr/{_W}vanish")
+        if direct is not None:
+            return _vanish_value(direct)
+        rstyle = run.find(f"{_W}rPr/{_W}rStyle")
+        if rstyle is not None:
+            resolved = self._resolved(str(rstyle.get(f"{_W}val", "") or ""))
+            if resolved is not None:
+                return resolved
+        if paragraph is not None:
+            pstyle = paragraph.find(f"{_W}pPr/{_W}pStyle")
+            if pstyle is not None:
+                resolved = self._resolved(str(pstyle.get(f"{_W}val", "") or ""))
+                if resolved is not None:
+                    return resolved
+        return self.default_hidden
+
+
+def _docx_run_hidden(
+    run: Any, styles: _DocxStyles | None = None, paragraph: Any | None = None
+) -> bool:
+    """True when a run is hidden, directly or through an inherited style."""
+
+    if styles is not None:
+        return styles.run_hidden(run, paragraph)
+    vanish = run.find(f"{_W}rPr/{_W}vanish")
+    if vanish is None:
+        return False
+    return _vanish_value(vanish)
+
+
+def _docx_run_texts(
+    node: Any, styles: _DocxStyles | None = None
+) -> tuple[str, str]:
     """Split a paragraph into what a reader sees and what only a parser sees.
 
     ``w:vanish`` is a run property, not a paragraph one, so one paragraph can
@@ -111,7 +184,7 @@ def _docx_run_texts(node: Any) -> tuple[str, str]:
     visible: list[str] = []
     hidden: list[str] = []
     for run in node.iter(f"{_W}r"):
-        target = hidden if _docx_run_hidden(run) else visible
+        target = hidden if _docx_run_hidden(run, styles, node) else visible
         for child in run:
             if child.tag == f"{_W}t":
                 target.append(child.text or "")
@@ -122,10 +195,10 @@ def _docx_run_texts(node: Any) -> tuple[str, str]:
     return "".join(visible).strip(), "".join(hidden).strip()
 
 
-def _docx_paragraph(node: Any) -> str:
+def _docx_paragraph(node: Any, styles: _DocxStyles | None = None) -> str:
     """Visible text of a paragraph; hidden runs are returned separately."""
 
-    return _docx_run_texts(node)[0]
+    return _docx_run_texts(node, styles)[0]
 
 
 def _docx_style(node: Any) -> str:
@@ -135,7 +208,9 @@ def _docx_style(node: Any) -> str:
     return ""
 
 
-def _docx_table(node: Any) -> tuple[dict[str, Any], list[str]]:
+def _docx_table(
+    node: Any, styles: _DocxStyles | None = None
+) -> tuple[dict[str, Any], list[str]]:
     rows: list[list[str]] = []
     hidden_parts: list[str] = []
     for row in node.findall(f"{_W}tr"):
@@ -143,7 +218,7 @@ def _docx_table(node: Any) -> tuple[dict[str, Any], list[str]]:
         for cell in row.findall(f"{_W}tc"):
             visible_parts: list[str] = []
             for paragraph in cell.findall(f"{_W}p"):
-                visible, hidden = _docx_run_texts(paragraph)
+                visible, hidden = _docx_run_texts(paragraph, styles)
                 if visible:
                     visible_parts.append(visible)
                 if hidden:
@@ -177,6 +252,18 @@ def extract_docx(data: bytes) -> dict[str, Any]:
     with _open_zip(data) as archive:
         names = set(archive.namelist())
         document = engine.parse_xml(_read_member(archive, "word/document.xml").decode("utf-8", "replace"))
+        styles = _DocxStyles(None)
+        if "word/styles.xml" in names:
+            try:
+                styles = _DocxStyles(
+                    engine.parse_xml(
+                        _read_member(archive, "word/styles.xml").decode("utf-8", "replace")
+                    )
+                )
+            except Exception:
+                # An unreadable style table must not turn every run into
+                # "visible"; keep the direct-run check and say nothing extra.
+                styles = _DocxStyles(None)
         metadata: dict[str, str] = {}
         if "docProps/core.xml" in names:
             core = engine.parse_xml(_read_member(archive, "docProps/core.xml").decode("utf-8", "replace"))
@@ -204,7 +291,7 @@ def extract_docx(data: bytes) -> dict[str, Any]:
             for node in root:
                 visible_parts: list[str] = []
                 for paragraph in node.findall(f"{_W}p"):
-                    visible, hidden = _docx_run_texts(paragraph)
+                    visible, hidden = _docx_run_texts(paragraph, styles)
                     if visible:
                         visible_parts.append(visible)
                     if hidden:
@@ -228,7 +315,7 @@ def extract_docx(data: bytes) -> dict[str, Any]:
             kind = "header" if "header" in member else "footer"
             visible_parts: list[str] = []
             for paragraph in root.iter(f"{_W}p"):
-                visible, hidden = _docx_run_texts(paragraph)
+                visible, hidden = _docx_run_texts(paragraph, styles)
                 if visible:
                     visible_parts.append(visible)
                 if hidden:
@@ -246,7 +333,7 @@ def extract_docx(data: bytes) -> dict[str, Any]:
     if body is not None:
         for child in body:
             if child.tag == f"{_W}p":
-                text, hidden = _docx_run_texts(child)
+                text, hidden = _docx_run_texts(child, styles)
                 if hidden:
                     hidden_blocks.append(hidden)
                 if not text:
@@ -264,7 +351,7 @@ def extract_docx(data: bytes) -> dict[str, Any]:
                 else:
                     blocks.append(text)
             elif child.tag == f"{_W}tbl":
-                table, hidden_parts = _docx_table(child)
+                table, hidden_parts = _docx_table(child, styles)
                 hidden_blocks.extend(hidden_parts)
                 if table["headers"] or table["rows"]:
                     tables.append(table)
@@ -339,7 +426,7 @@ def extract_xlsx(data: bytes, max_rows: int = 500, max_columns: int = 40) -> dic
                 continue
             root = engine.parse_xml(_read_member(archive, target).decode("utf-8", "replace"))
 
-            hidden_columns: set[int] = set()
+            hidden_columns: list[tuple[int, int]] = []
             cols_node = root.find(f"{_S}cols")
             if cols_node is not None:
                 for col in cols_node.findall(f"{_S}col"):
@@ -350,7 +437,19 @@ def extract_xlsx(data: bytes, max_rows: int = 500, max_columns: int = 40) -> dic
                         last = int(col.get("max", "0")) - 1
                     except ValueError:
                         continue
-                    hidden_columns.update(range(first, last + 1))
+                    # ``range(first, last + 1)`` over attacker-controlled
+                    # bounds is an OOM primitive: a tiny XLSX can name a
+                    # column range of billions.  Clamp to the columns this
+                    # extractor will ever look at and keep the range symbolic.
+                    if first > last:
+                        first, last = last, first
+                    first = max(0, min(first, max_columns - 1))
+                    last = max(0, min(last, max_columns - 1))
+                    if len(hidden_columns) < 1000:
+                        hidden_columns.append((first, last))
+
+            def column_hidden(column: int) -> bool:
+                return any(first <= column <= last for first, last in hidden_columns)
 
             grid: list[list[str]] = []
             hidden_cells: list[str] = []
@@ -379,7 +478,7 @@ def extract_xlsx(data: bytes, max_rows: int = 500, max_columns: int = 40) -> dic
                     value = _clean(value)
                     if col >= max_columns:
                         continue
-                    if row_hidden or col in hidden_columns:
+                    if row_hidden or column_hidden(col):
                         # A hidden row or column is not part of what a reader
                         # sees.  Keep the text for the hidden layer only.
                         if value:

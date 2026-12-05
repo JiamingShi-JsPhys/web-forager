@@ -837,12 +837,14 @@ _HIDDEN_STYLE = re.compile(
 _CSS_BLOCK = re.compile(r"([^{}]+)\{([^{}]*)\}", re.S)
 
 
-def _css_hidden_elements(soup: Any) -> set[Any]:
+def _css_hidden_elements(soup: Any, stats: dict[str, int] | None = None) -> set[Any]:
     """Elements hidden by a ``<style>`` rule the parser can resolve.
 
     This covers simple, class, id and descendant selectors that soupsieve can
     match.  It cannot see an external stylesheet (that needs a renderer); the
     hidden-HTML report counts those links instead of claiming they were read.
+    A selector soupsieve cannot parse is counted in ``stats`` for the same
+    reason: the page was not fully accounted for.
     """
 
     selectors: list[str] = []
@@ -860,8 +862,10 @@ def _css_hidden_elements(soup: Any) -> set[Any]:
         try:
             elements.update(soup.select(selector))
         except Exception:
-            # A selector soupsieve cannot parse is skipped; it does not make
-            # the rest of the page pass.
+            # A selector soupsieve cannot parse is skipped; it is recorded so
+            # the report does not claim the style layer was fully read.
+            if stats is not None:
+                stats["unparsed_selectors"] = stats.get("unparsed_selectors", 0) + 1
             continue
     return elements
 
@@ -935,6 +939,7 @@ def hidden_html(
         "excluded": 0,
         "also_in_markdown": 0,
         "external_stylesheets": 0,
+        "unparsed_selectors": 0,
     }
     if not html or len(html) > MAX_HIDDEN_SCAN_CHARS:
         return report
@@ -944,7 +949,9 @@ def hidden_html(
         return report
 
     soup = BeautifulSoup(html, "html.parser")
-    css_hidden = _css_hidden_elements(soup)
+    css_stats: dict[str, int] = {}
+    css_hidden = _css_hidden_elements(soup, css_stats)
+    report["unparsed_selectors"] = css_stats.get("unparsed_selectors", 0)
     report["external_stylesheets"] = sum(
         1
         for link in soup.find_all("link")
@@ -979,7 +986,15 @@ def hidden_html(
             report["also_in_markdown"] += 1
         else:
             report["excluded"] += 1
-    report["checked"] = not report["truncated"]
+    # An external stylesheet, or a selector soupsieve could not parse, means
+    # the style layer was not fully read: a hidden class may still be in the
+    # body.  Reporting `checked: true` here would let a paranoid run treat an
+    # unread layer as clean, so presence of either downgrades the report.
+    report["checked"] = (
+        not report["truncated"]
+        and not report["external_stylesheets"]
+        and not report["unparsed_selectors"]
+    )
     return report
 
 
@@ -1286,13 +1301,39 @@ def redacted(findings: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def withheld(
-    codes: list[str], findings: list[dict[str, Any]] | None = None
+    codes: list[str],
+    findings: list[dict[str, Any]] | None = None,
+    *,
+    reason: str = "hard_rule",
+    gate: str = "strict",
 ) -> str:
+    """Say what was withheld and why, without re-delivering the payload.
+
+    ``reason`` keeps a hard-rule hit apart from a fail-closed decision: a
+    ``paranoid`` run that withheld because a layer could not be inspected did
+    not detect an attack, and its warning must not claim it did.
+    """
+
     unique = list(dict.fromkeys(codes))
-    text = (
-        "body withheld by input gate strict mode: it matched hard "
-        f"instruction-shaped patterns ({', '.join(unique)}). "
-    )
+    policy = "strict" if gate == "strict" else str(gate)
+    if reason == "incomplete_scan":
+        text = (
+            f"body withheld by input gate {policy} mode: part of this payload "
+            f"could not be inspected ({', '.join(unique)}). "
+        )
+    elif reason in ("signal", "hidden_provenance"):
+        text = (
+            f"body withheld by input gate {policy} mode: it matched "
+            "instruction-shaped patterns or carried content from a hidden layer "
+            f"({', '.join(unique)}). "
+        )
+    elif reason == "policy":
+        text = f"body withheld by input gate {policy} mode. "
+    else:
+        text = (
+            f"body withheld by input gate {policy} mode: it matched hard "
+            f"instruction-shaped patterns ({', '.join(unique)}). "
+        )
     return (
         text
         + "The body and every field derived from it were cleared. Fetch it "

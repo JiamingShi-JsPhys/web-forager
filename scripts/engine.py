@@ -53,7 +53,7 @@ from bs4.element import NavigableString, Tag
 
 from . import untrusted
 
-__version__ = "1.3.3-beta.2"
+__version__ = "1.3.3-beta.3"
 
 DEFAULT_USER_AGENT = (
     f"WebForager/{__version__} (Information Gathering; "
@@ -5072,10 +5072,23 @@ def fetch_page(
                 metadata = {}
                 links = []
                 trust = "rejected"
+                withheld_reason = (
+                    "hard_rule"
+                    if screened["hard"]
+                    else "hidden_provenance"
+                    if screened["provenance"]
+                    else "signal"
+                    if screened["findings"]
+                    else "incomplete_scan"
+                    if screened["scan_status"] == "partial"
+                    else "policy"
+                )
                 warnings.insert(
                     0,
                     untrusted.withheld(
-                        screened["hard"] or screened["flags"] or ["INCOMPLETE_SCAN"]
+                        screened["hard"] or screened["flags"] or ["INCOMPLETE_SCAN"],
+                        reason=withheld_reason,
+                        gate=config.input_gate,
                     ),
                 )
             elif injection_findings:
@@ -5088,7 +5101,10 @@ def fetch_page(
                 disposition=screened["disposition"],
                 risk_score=screened["risk_score"],
                 risk_level=screened["risk_level"],
+                withheld=bool(screened["withhold"]),
             )
+            if screened["withhold"]:
+                security["withheld_reason"] = withheld_reason
         else:
             warnings.append(
                 "input gate is off: this body was not scanned for instruction-shaped "

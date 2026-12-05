@@ -55,7 +55,17 @@ MAX_LOCAL_BYTES = 16 * 1024 * 1024
 if str(_PLUGIN_ROOT) not in sys.path:
     sys.path.insert(0, str(_PLUGIN_ROOT))
 
-from scripts import bilibili, documents, engine, injection_eval, pdf as pdf_mod, research, scholar, sitemap  # noqa: E402
+from scripts import (  # noqa: E402
+    bilibili,
+    delivery,
+    documents,
+    engine,
+    injection_eval,
+    pdf as pdf_mod,
+    research,
+    scholar,
+    sitemap,
+)
 
 
 def _reconfigure_stdio() -> None:
@@ -869,6 +879,11 @@ def main(argv: list[str] | None = None) -> int:
             document = cmd_bili(args, config)
         else:
             document = cmd_doctor(args, config)
+        # The same output boundary the MCP server uses: feed, scholar,
+        # Bilibili and surf assemble records outside fetch_page, so a
+        # CLI-driven agent must not receive them unscreened either.
+        if config.input_gate != "off":
+            document = delivery.screen_envelope(document, gate=config.input_gate)
     except engine.ProhibitedQuery as exc:
         return _fail(
             args,

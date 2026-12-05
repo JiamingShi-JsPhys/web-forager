@@ -20,7 +20,7 @@ _PLUGIN_ROOT = Path(__file__).resolve().parent
 if str(_PLUGIN_ROOT) not in sys.path:
     sys.path.insert(0, str(_PLUGIN_ROOT))
 
-from scripts import bilibili, engine, research, scholar, sitemap  # noqa: E402
+from scripts import bilibili, delivery, engine, research, scholar, sitemap  # noqa: E402
 
 SERVER_NAME = "web-forager"
 PROTOCOL_VERSION = "2024-11-05"
@@ -856,6 +856,14 @@ def handle_request(request: dict[str, Any]) -> Optional[dict[str, Any]]:
             )
         try:
             payload = _DISPATCH[name](dict(arguments))
+            # The last boundary before the payload leaves the server.  Tools
+            # such as feed, scholar, Bilibili and surf assemble records from
+            # modules that never enter fetch_page; this screens every string
+            # they carry under the operator's gate and clears the payload when
+            # the gate withholds.
+            payload = delivery.screen_envelope(
+                payload, gate=_operator_input_gate()
+            )
             text = json.dumps(payload, ensure_ascii=False, indent=2)
             return _result(
                 request_id,

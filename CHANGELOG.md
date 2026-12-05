@@ -1,5 +1,33 @@
 # Changelog
 
+## 1.3.3-beta.3 — 2026-12-05
+
+### Fixed (delivery boundary)
+
+- **Every MCP tool and CLI action is screened at the output boundary.** `web_feed`, `web_scholar`, `web_bilibili`, `web_surf` and the other tools assemble payloads from modules that never enter `fetch_page`, so their text used to bypass the screen entirely. A recursive gateway collects every third-party string in a payload, screens it under the operator's gate, and clears all of it when the gate withholds. A subtree that already carries a `security` block was screened when it was built and is not decided twice. The CLI runs the same gateway before `--agent` wrapping, so `feed`, `scholar`, `bili` and `surf` driven from a shell are covered too.
+- **PDF `3 Tr` text no longer reaches the body.** The extractor tracks the text rendering mode (including `q`/`Q` state saves), removes the invisible chunks from the page text and reports them as `invisible_text` with provenance. Both pypdf's font mapping and the content-stream decoder are kept, because they disagree on hand-built PDFs and either may be the only one that reads the string.
+- **The browser `summary` is screened.** Playbooks copy page titles into `summary.title`; only records were screened before. The summary and the run-level warnings now carry `security.summary`, and a withholding gate clears both. Record `url`, `final_url`, `warnings` and `interaction_trace` joined the screened fields and are cleared with the rest of a blocked record.
+- **XLSX hidden-column ranges are bounded.** `range(min, max)` over attacker-controlled XML was an OOM primitive; ranges are clamped to the columns the extractor reads and kept symbolic.
+- **DOCX style inheritance is resolved.** `w:vanish` is followed through `w:rStyle`, `w:basedOn` chains and `docDefaults`; a run hidden only by its style is no longer delivered as visible text.
+- **An unread style layer downgrades coverage.** A page with an external stylesheet, or with a `<style>` selector soupsieve cannot parse, reports `checked: false`; the record is `inconclusive`, and `paranoid` withholds it instead of assuming the page is clean.
+
+### Changed
+
+- **`withheld_reason` separates detection from policy.** Every withholding carries `hard_rule`, `signal`, `hidden_provenance`, `incomplete_scan` or `policy`. The browser keeps the scan's own `disposition` beside `withheld: true` instead of rewriting a paranoid fail-closed decision to `block`.
+- **The withheld warning names the real gate and reason.** Python and the browser say `paranoid` when the gate is paranoid and explain an incomplete scan, instead of claiming a hard-rule hit in strict mode.
+
+### Notes
+
+- The PDF splitter tracks `Tr` and `q`/`Q` inside a content stream but not across Form XObject boundaries; a mode set inside a form can leak into the following operator. A failed split downgrades `invisible_coverage.checked` instead of claiming the layer was separated.
+- An external stylesheet is reported, never fetched. Browser mode reads the accessibility tree (computed styles), so the same page can be complete there.
+- Images and visual instructions remain outside the text screen unless OCR is explicitly requested; a multimodal host must treat them as uninspected.
+- `strict` still withholds only on a hard rule. The fail-closed policy is `paranoid`, and it remains an operator choice (`WEB_FORAGER_INPUT_GATE`), not an MCP parameter.
+- `SECURITY_AUDIT.md` maps each fix in this release to its implementation, its test and the boundaries that remain.
+
+### Measured
+
+- 563 collected Python tests (560 passed, 3 skipped), 101 browser tests, and the frozen 268-entry corpus 268/268 with 0 benign bodies withheld.
+
 ## 1.3.3-beta.2 — 2026-12-04
 
 ### Fixed (delivery isolation)

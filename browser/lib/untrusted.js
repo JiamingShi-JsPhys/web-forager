@@ -119,6 +119,10 @@ function flattenValue(value) {
 function recordTextFields(record = {}) {
   const fields = {};
   if (record.markdown) fields.markdown = String(record.markdown);
+  if (record.url) fields.url = String(record.url);
+  if (record.final_url && record.final_url !== record.url) {
+    fields.final_url = String(record.final_url);
+  }
   const metadata = record.metadata && typeof record.metadata === "object" ? record.metadata : {};
   const title = record.title || metadata.title;
   if (title) fields.title = String(title);
@@ -138,6 +142,12 @@ function recordTextFields(record = {}) {
     if (value.trim()) blocks.push(value);
   }
   if (blocks.length) fields.tables = blocks.join("\n\n");
+  if (Array.isArray(record.warnings) && record.warnings.length) {
+    fields.warnings = record.warnings.map(String).join("\n");
+  }
+  if (Array.isArray(record.interaction_trace) && record.interaction_trace.length) {
+    fields.interaction_trace = JSON.stringify(record.interaction_trace);
+  }
   return fields;
 }
 
@@ -272,8 +282,106 @@ function screenFields(fields = {}, options = {}) {
   return result;
 }
 
-const SCAN_CHUNK_CHARS = 64_000;
-const SCAN_OVERLAP_CHARS = 512;
+// ---------------------------------------------------------------------------
+// Payload-level screening
+// ---------------------------------------------------------------------------
+//
+// Some playbooks put page-supplied text in a top-level `summary` rather than
+// in a record (search-dig copies the result title there). Records already have
+// a security block; the summary had none. These helpers collect every
+// third-party string in an arbitrary payload and clear all of them when the
+// gate withholds, so a blocked record cannot leave a copy behind in the
+// summary.
+
+// Values this codebase wrote, not text a page supplied.
+const PROTOCOL_KEYS = new Set([
+  "tool",
+  "version",
+  "action",
+  "generated_at",
+  "schema_version",
+  "mode",
+  "type",
+  "status",
+  "error",
+  "code",
+  "hint",
+  "guidance",
+  "stop_recommended",
+  "calls_used",
+  "call_budget",
+  "intent_budget",
+  "query",
+  "engine",
+  "follow",
+  "sort",
+  "field",
+  "limit",
+  "count",
+  "depth",
+  "session",
+  "rule_catalog",
+]);
+
+function collectUntrustedStrings(node, prefix = "", out = []) {
+  if (Array.isArray(node)) {
+    node.forEach((value, index) => {
+      const child = `${prefix}[${index}]`;
+      if (typeof value === "string") {
+        if (value.trim()) out.push({ path: child, container: node, key: index, value });
+      } else {
+        collectUntrustedStrings(value, child, out);
+      }
+    });
+    return out;
+  }
+  if (node && typeof node === "object") {
+    if (node.security && typeof node.security === "object") {
+      // Built by the browser screen already: do not decide it twice.
+      return out;
+    }
+    for (const [key, value] of Object.entries(node)) {
+      if (PROTOCOL_KEYS.has(key)) continue;
+      const child = prefix ? `${prefix}.${key}` : key;
+      if (typeof value === "string") {
+        if (value.trim()) out.push({ path: child, container: node, key, value });
+      } else {
+        collectUntrustedStrings(value, child, out);
+      }
+    }
+  }
+  return out;
+}
+
+function withheldReason(screened) {
+  if (screened.hard && screened.hard.length) return "hard_rule";
+  if (Object.keys(screened.provenance || {}).length) return "hidden_provenance";
+  if (screened.findings.length) return "signal";
+  if (screened.scan_status === "partial") return "incomplete_scan";
+  return "policy";
+}
+
+function screenPayload(payload, options = {}) {
+  const gate = options.gate || "mark";
+  const empty = { screened: null, withheld: false, reason: "policy", collected: [] };
+  if (gate === "off" || !payload || typeof payload !== "object") return empty;
+  const collected = collectUntrustedStrings(payload);
+  if (!collected.length) return empty;
+  const fields = {};
+  for (const item of collected) fields[item.path] = item.value;
+  const screened = screenFields(fields, {
+    gate,
+    capabilities: options.capabilities,
+    provenance: options.provenance,
+  });
+  const reason = withheldReason(screened);
+  if (screened.withhold) {
+    for (const item of collected) item.container[item.key] = "";
+  }
+  return { screened, withheld: screened.withhold, reason, collected };
+}
+
+const SCAN_CHUNK_CHARS = 64_000;const SCAN_OVERLAP_CHARS = 512;
 const MAX_SCAN_CHARS = SCAN_CHUNK_CHARS; // window size, not a hard limit
 const MAX_FINDINGS = 100;
 const MAX_FINDINGS_PER_RULE = 3;
@@ -780,10 +888,26 @@ function redactedFindings(findings = []) {
   return findings.map((item) => Object.assign({}, item, { snippet: "" }));
 }
 
-function withheld(codes, findings = []) {
-  let text =
-    "body withheld by input gate strict mode: it matched hard instruction-shaped " +
-    `patterns (${codes.join(", ")}). `;
+function withheld(codes, findings = [], reason = "hard_rule", gate = "strict") {
+  const unique = [...new Set(codes)];
+  const policy = gate === "strict" ? "strict" : String(gate);
+  let text;
+  if (reason === "incomplete_scan") {
+    text =
+      `body withheld by input gate ${policy} mode: part of this record could ` +
+      `not be inspected (${unique.join(", ")}). `;
+  } else if (reason === "signal" || reason === "hidden_provenance") {
+    text =
+      `body withheld by input gate ${policy} mode: it matched instruction-shaped ` +
+      "patterns or carried content from a hidden layer " +
+      `(${unique.join(", ")}). `;
+  } else if (reason === "policy") {
+    text = `body withheld by input gate ${policy} mode. `;
+  } else {
+    text =
+      `body withheld by input gate ${policy} mode: it matched hard ` +
+      `instruction-shaped patterns (${unique.join(", ")}). `;
+  }
   return (
     text +
     "The body and every field derived from it were cleared. Fetch it again " +
@@ -796,6 +920,9 @@ module.exports = {
   scanFindings,
   scanFindingsWithMeta,
   screenFields,
+  screenPayload,
+  collectUntrustedStrings,
+  withheldReason,
   recordTextFields,
   codes,
   hardCodes,
