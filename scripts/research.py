@@ -182,9 +182,22 @@ _SITE_SEARCH_HINTS: tuple[tuple[tuple[str, ...], str], ...] = (
 # Public RSS channels are the last free route for a news query when the engines
 # are empty or blocked.  They are parsed as structured XML; only the headline,
 # summary and publication date are used, never a fabricated article body.
-_NEWS_FEEDS: tuple[tuple[str, str], ...] = (
+_CJK_NEWS_FEEDS: tuple[tuple[str, str], ...] = (
     ("chinanews.com.cn", "https://www.chinanews.com.cn/rss/finance.xml"),
 )
+_GLOBAL_NEWS_FEEDS: tuple[tuple[str, str], ...] = (
+    ("feeds.bbci.co.uk", "https://feeds.bbci.co.uk/news/business/rss.xml"),
+)
+
+
+def _news_feeds_for(query: str) -> tuple[tuple[str, str], ...]:
+    """Pick a public finance channel that matches the query language."""
+
+    return (
+        _CJK_NEWS_FEEDS
+        if engine.prefers_chinese_engines(query)
+        else _GLOBAL_NEWS_FEEDS
+    )
 
 # A broad "this week's economic policy" query cannot match every headline
 # lexically. When the question names the economic domain, keep official index
@@ -1255,7 +1268,7 @@ def _news_feed_results(
     """Read a small public finance feed when the engines have no news rows."""
 
     rows: list[dict[str, Any]] = []
-    for site, feed_url in _NEWS_FEEDS:
+    for site, feed_url in _news_feeds_for(query):
         try:
             response = fetcher.fetch(feed_url)
             feed = feeds.extract(response.text, limit=20)
@@ -1495,6 +1508,62 @@ def _rewrite_query(query: str) -> str:
     return cleaned
 
 
+def _budget_exhausted_result(query: str, config: engine.FetchConfig) -> dict[str, Any]:
+    """Deliver an explicit empty result when no request can fit in the budget.
+
+    Starting a search that cannot finish is worse than returning nothing: the
+    caller would wait for a timeout and might mistake the gap for a negative
+    answer.  ``diagnosis`` names the time limit so it is never read as proof
+    that the subject has no sources.
+    """
+
+    intent = engine.classify_intent(query)
+    freshness = _freshness_summary([])
+    answerability = _answerability([], 0.0, intent["intent"], freshness)
+    answerability["diagnosis"] = "budget_exhausted"
+    return {
+        "query": query,
+        "intent": intent,
+        "mode": "research",
+        "strategy": {
+            "name": "broad_then_focus",
+            "breadth": 0,
+            "search_pages": 0,
+            "targeted_site": "",
+            "targeted_sites": [],
+            "targeted_by_site": {},
+            "targeted_returned": 0,
+            "official_entries": 0,
+            "news_feed": 0,
+            "broad_high_authority": 0,
+            "focus_requested": 0,
+            "focus_candidates": 0,
+            "focus_selected": 0,
+            "focus_fetched": 0,
+            "fallback_query": "",
+            "fallback_used": False,
+            "fallback_error": "",
+        },
+        "search_results": [],
+        "search_quality": {},
+        "engine_report": [],
+        "seeds": [],
+        "evidence": [],
+        "results": [],
+        "evidence_coverage": 0.0,
+        "freshness": freshness,
+        "answerability": answerability,
+        "skipped": [],
+        "warnings": [
+            "The research call exhausted its wall-clock budget before the first "
+            "request, so nothing was delivered. This is a time limit, not "
+            "evidence that the subject has no sources; narrow the query or "
+            "raise the budget."
+        ],
+        "budget_exhausted": True,
+    }
+
+
 def research(
     query: str,
     config: Optional[engine.FetchConfig] = None,
@@ -1520,6 +1589,9 @@ def research(
     query = (query or "").strip()
     if not query:
         raise ValueError("query must not be empty")
+    if engine.remaining_budget(config) <= 0:
+        return _budget_exhausted_result(query, config)
+    budget_exhausted = False
     breadth = min(
         max(int(breadth or config.num_results), 12, focus),
         MAX_BREADTH,
@@ -1535,15 +1607,29 @@ def research(
     own_fetcher = fetcher is None
     fetcher = fetcher or engine.HttpFetcher(config)
     try:
-        results = engine.search(
-            query,
-            search_config,
-            engine=engine_name,
-            limit=breadth,
-            fetcher=fetcher,
-            report=engine_report,
-            quality=quality_data,
-        )
+        try:
+            results = engine.search(
+                query,
+                search_config,
+                engine=engine_name,
+                limit=breadth,
+                fetcher=fetcher,
+                report=engine_report,
+                quality=quality_data,
+            )
+        except engine.BudgetExceeded:
+            # Recall spent the whole budget.  Continue with an empty pool so the
+            # result still carries the standard shape and an explicit warning.
+            results = []
+            budget_exhausted = True
+        except engine.FetchError:
+            # An engine failure that coincides with an expired deadline is a
+            # time limit, not a retrieval failure; anything else still raises.
+            if engine.remaining_budget(config) <= 0:
+                results = []
+                budget_exhausted = True
+            else:
+                raise
         intent = engine.classify_intent(query)
         tokens = _match_tokens(query)
         targeted_site = ""
@@ -1564,7 +1650,7 @@ def research(
                     1 for row in entry_rows if _host(row.get("url", "")) == host
                 )
         feed_rows: list[dict[str, Any]] = []
-        if intent["intent"] == "news":
+        if intent["intent"] == "news" and not budget_exhausted:
             feed_rows = _news_feed_results(fetcher, query)
             if feed_rows:
                 _merge_targeted(results, feed_rows)
@@ -1704,9 +1790,25 @@ def research(
                             _merge_targeted(results, targeted)
                         except Exception as exc:  # a failed second query is not fatal
                             targeted_error = str(exc)
-        candidates = select_seeds(
-            results, min(max(focus * 3, focus), 12), intent["intent"]
-        )
+        # A pool that ran out of time, or that the engine itself ranked as
+        # unrelated, must not be turned into focus reads.  This is the gate
+        # that keeps two off-topic papers from being delivered as evidence for
+        # an unrelated question; the warnings already say why.
+        if budget_exhausted or engine.remaining_budget(config) <= 0:
+            budget_exhausted = True
+            candidates = []
+        else:
+            gate_quality = engine.search_quality(
+                query, results, engine_name, engine_report
+            )
+            if gate_quality.get("relevant", 0) == 0 and not any(
+                item.get("targeted") for item in results
+            ):
+                candidates = []
+            else:
+                candidates = select_seeds(
+                    results, min(max(focus * 3, focus), 12), intent["intent"]
+                )
         seeds: list[dict[str, Any]] = []
         fetch_config = replace(
             config,
@@ -1835,6 +1937,16 @@ def research(
                     }
                 )
                 continue
+            except engine.BudgetExceeded as exc:
+                skipped.append(
+                    {
+                        "url": seed["url"],
+                        "code": "budget_exhausted",
+                        "reason": str(exc),
+                    }
+                )
+                budget_exhausted = True
+                break
             except (engine.FetchError, engine.ExtractionError) as exc:
                 skipped.append(
                     {"url": seed["url"], "code": "fetch_error", "reason": str(exc)}
@@ -1866,17 +1978,21 @@ def research(
                     )
                 )
             ):
-                followed = _follow_one_link(
-                    page,
-                    tokens,
-                    fetch_config,
-                    fetcher,
-                    preferred=(
-                        ("about", "contact", "headquarters", "总部", "简介", "关于")
-                        if intent["intent"] == "factual"
-                        else ()
-                    ),
-                )
+                try:
+                    followed = _follow_one_link(
+                        page,
+                        tokens,
+                        fetch_config,
+                        fetcher,
+                        preferred=(
+                            ("about", "contact", "headquarters", "总部", "简介", "关于")
+                            if intent["intent"] == "factual"
+                            else ()
+                        ),
+                    )
+                except engine.BudgetExceeded:
+                    followed = None
+                    budget_exhausted = True
                 if followed:
                     followed_text = (
                         f"{followed.get('title', '')}\n\n"
@@ -1936,7 +2052,7 @@ def research(
         quality = engine.search_quality(query, results, engine_name, engine_report)
         quality.update(quality_data)
         fallback_info: dict[str, Any] = {}
-        if not evidence and not fallback:
+        if not evidence and not fallback and not budget_exhausted:
             rewritten = _rewrite_query(query)
             if rewritten:
                 fallback_info = {"query": rewritten, "used": False}
@@ -1972,7 +2088,15 @@ def research(
                     else:
                         fallback_info["result"] = "no_better_evidence"
         answerability["diagnosis"] = _diagnosis(evidence, quality, coverage)
-        warnings: list[str] = list(intake_warnings)
+        if budget_exhausted:
+            # The time limit is the reason this result is thin; an engine
+            # "empty" diagnosis would invite a retry that cannot finish either.
+            answerability["diagnosis"] = "budget_exhausted"
+        warnings: list[str] = (
+            []
+            if budget_exhausted and not results
+            else list(intake_warnings)
+        )
         if answerability.get("diagnosis") == "search_backends_unavailable":
             warnings.append(
                 "The search backends returned no usable results (blocked or empty). "
@@ -2009,6 +2133,12 @@ def research(
             warnings.append(
                 f"No usable result came back from the targeted source {targeted_site}; "
                 "the answer may be under-covered."
+            )
+        if budget_exhausted:
+            warnings.append(
+                "The research call used its whole wall-clock budget; the evidence "
+                "is partial. A source that was not read is not proof the answer "
+                "does not exist — narrow the query or rerun with a larger budget."
             )
         if answerability["level"] in ("low", "none"):
             warnings.append(
@@ -2109,6 +2239,7 @@ def research(
             "freshness": freshness,
             "answerability": answerability,
             "skipped": skipped,
+            "budget_exhausted": bool(budget_exhausted),
             "warnings": warnings,
         }
     finally:

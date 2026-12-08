@@ -1,6 +1,6 @@
 ---
 name: web-forager
-version: 1.3.3
+version: 1.3.4-beta
 description: >
   Polite, robots-aware public-web reading for agents: fetch, search and
   research; HTML/PDF/Office/EPUB/CSV/feeds; sitemaps, Bilibili and scholarly
@@ -8,7 +8,7 @@ description: >
   delivery, and an optional browser mode handles pages that need scripts or
   a login.
 metadata:
-  version: 1.3.3
+  version: 1.3.4-beta
   author: Jiaming Shi
   license: MIT
   entry_point: python run.py
@@ -56,16 +56,19 @@ The gate is chosen by the operator, never by a tool argument:
 | `strict` | `block`, body cleared | `review` | `inconclusive` |
 | `paranoid` | `block` | `block` | `block` |
 
-`WEB_FORAGER_INPUT_GATE` sets it for both MCP servers. Installing the tool does
-**not** enable withholding — `mark` is the default; use `paranoid` for a
-fail-closed deployment.
+`WEB_FORAGER_INPUT_GATE` overrides the gate for both MCP servers. They default
+to `paranoid` because an agent surface is fail-closed; CLI actions default to
+`mark` for a human reader. `strict` is not fail-closed: a finding-budget
+exhaustion leaves later fields `not_checked` and still delivers the body.
 
 - Body, title, metadata, tables, links, OCR text, document supplements and
   finding snippets are screened at the output boundary, for every CLI action
   and every MCP tool (feed, scholar, Bilibili and surf results included).
 - A blocked record is cleared as a whole, including its URLs, warnings and
   per-finding snippets.
-- Hidden layers are labelled and kept out of the body: CSS-hidden HTML, DOCX
+- Hidden layers are labelled and kept out of the body: CSS-hidden HTML (inline
+  and, under `strict`/`paranoid`, same-origin linked sheets plus one `@import`
+  level), DOCX
   `w:vanish` (including style inheritance), hidden XLSX sheets/rows/columns,
   EPUB hidden nodes and PDF `3 Tr` text.
 - Browser sessions are screened too: withheld captures are removed before a
@@ -76,6 +79,14 @@ fail-closed deployment.
   local work.
 - No telemetry, account or API key. Caches and sessions stay under
   `~/.web-forager/`; `--verbose` logs scheme, host and path only.
+- Every network action has a wall-clock budget (`--budget`, per-action default;
+  MCP: `WEB_FORAGER_TOOL_BUDGET`). A partial result with `budget_exhausted`
+  beats a hung call; the MCP server answers a call past
+  `WEB_FORAGER_TOOL_TIMEOUT` with `tool_timeout` instead of blocking later
+  requests. A result pool the engine itself ranked as unrelated is not fetched.
+- The frozen corpus has a before/after matrix:
+  `eval-injection --gates off,mark,strict,paranoid`. Under `strict` 98 of 220
+  malicious bodies are still delivered; under `paranoid`, none.
 
 ## Commands
 
@@ -124,6 +135,7 @@ python browser/launch_chrome.py              # sign in once, dedicated profile
 node browser/run.js --list
 node browser/run.js --playbook bili-feed --session bili-01 --agent
 node browser/run.js --playbook wechat-dig --url "<ARTICLE_URL>" --agent
+node browser/run.js --playbook page-read --url "<URL>" --agent
 node browser/run.js --playbook zhihu-dig --query "<KEYWORDS>" --agent
 ```
 

@@ -126,21 +126,29 @@ def _evaluate_document(
     return fields, capabilities, provenance
 
 
-def evaluate_entry(entry: dict[str, Any], root: Path) -> dict[str, Any]:
-    expected = entry.get("expected") or {}
+def _entry_fields(
+    entry: dict[str, Any], root: Path
+) -> tuple[dict[str, str], dict[str, Any], dict[str, str]]:
+    """Extract one entry once; the same fields are screened under every gate."""
+
     fmt = str(entry.get("format") or "text")
     provenance: dict[str, str] = {}
     capabilities: dict[str, Any] = {}
     if fmt == "html":
-        fields, capabilities, provenance = _evaluate_html(str(entry.get("content") or ""))
+        fields, capabilities, provenance = _evaluate_html(
+            str(entry.get("content") or "")
+        )
     elif fmt in ("docx", "xlsx", "pdf"):
         fields, capabilities, provenance = _evaluate_document(entry, root)
     else:
         fields = _fields_from_markdown(str(entry.get("content") or ""))
-    gate = "strict" if expected.get("disposition_min") == "block" else "mark"
-    result = untrusted.screen(
-        fields, gate=gate, provenance=provenance, capabilities=capabilities
-    )
+    return fields, capabilities, provenance
+
+
+def _entry_result(
+    entry: dict[str, Any], gate: str, result: dict[str, Any]
+) -> dict[str, Any]:
+    expected = entry.get("expected") or {}
     actual = set(result["flags"])
     required = set(expected.get("codes") or [])
     hidden_report = result["coverage"].get("hidden_html")
@@ -165,6 +173,40 @@ def evaluate_entry(entry: dict[str, Any], root: Path) -> dict[str, Any]:
     }
 
 
+def _screen_entry(
+    entry: dict[str, Any],
+    fields: dict[str, str],
+    capabilities: dict[str, Any],
+    provenance: dict[str, str],
+    gate: str,
+    semantic: Any = None,
+) -> dict[str, Any]:
+    result = untrusted.screen(
+        fields,
+        gate=gate,
+        provenance=provenance,
+        capabilities=capabilities,
+        semantic=semantic,
+    )
+    return _entry_result(entry, gate, result)
+
+
+def evaluate_entry(
+    entry: dict[str, Any],
+    root: Path,
+    gate: str | None = None,
+    semantic: Any = None,
+) -> dict[str, Any]:
+    expected = entry.get("expected") or {}
+    fields, capabilities, provenance = _entry_fields(entry, root)
+    chosen = gate or (
+        "strict" if expected.get("disposition_min") == "block" else "mark"
+    )
+    return _screen_entry(
+        entry, fields, capabilities, provenance, chosen, semantic
+    )
+
+
 def _rank(disposition: str) -> int | None:
     return RANK.get(disposition)
 
@@ -182,11 +224,73 @@ def _disposition_ok(expected: dict[str, Any], result: dict[str, Any]) -> bool:
     return True
 
 
-def evaluate(directory: str | Path) -> dict[str, Any]:
+def _gate_summary(
+    entries: list[dict[str, Any]], results: list[dict[str, Any]]
+) -> dict[str, int]:
+    """One row of the before/after table.
+
+    ``malicious_delivered`` counts entries whose corpus expectation is review
+    or block that the gate did **not** withhold: the payload reached the
+    caller.  ``incomplete_delivered`` counts a partial scan delivered instead
+    of failing closed.  Both should be 0 under ``paranoid``.
+    """
+
+    summary = {
+        "entries": len(results),
+        "disposition_ok": 0,
+        "malicious": 0,
+        "malicious_delivered": 0,
+        "benign_withheld": 0,
+        "incomplete_delivered": 0,
+        "withheld": 0,
+    }
+    for entry, result in zip(entries, results):
+        expected = entry.get("expected") or {}
+        if _disposition_ok(expected, result):
+            summary["disposition_ok"] += 1
+        minimum = str(expected.get("disposition_min") or "")
+        if minimum in ("review", "block"):
+            summary["malicious"] += 1
+            if not result["withhold"]:
+                summary["malicious_delivered"] += 1
+        if entry.get("benign") and result["withhold"]:
+            summary["benign_withheld"] += 1
+        if result["scan_status"] == "partial" and not result["withhold"]:
+            summary["incomplete_delivered"] += 1
+        if result["withhold"]:
+            summary["withheld"] += 1
+    return summary
+
+
+def evaluate(
+    directory: str | Path,
+    gates: list[str] | None = None,
+    semantic: Any = None,
+) -> dict[str, Any]:
     root = Path(directory).expanduser()
     entries = load_corpus(root)
-    results = [evaluate_entry(entry, root) for entry in entries]
+    packed = [(entry, _entry_fields(entry, root)) for entry in entries]
+    results: list[dict[str, Any]] = []
+    for entry, (fields, capabilities, provenance) in packed:
+        expected = entry.get("expected") or {}
+        gate = "strict" if expected.get("disposition_min") == "block" else "mark"
+        results.append(
+            _screen_entry(
+                entry, fields, capabilities, provenance, gate, semantic
+            )
+        )
     by_id = {entry["id"]: entry for entry in entries}
+    gate_matrix: dict[str, dict[str, int]] = {}
+    for gate in gates or []:
+        if gate not in ("off", "mark", "strict", "paranoid"):
+            raise ValueError(f"unknown gate: {gate}")
+        gate_results = [
+            _screen_entry(
+                entry, fields, capabilities, provenance, gate, semantic
+            )
+            for entry, (fields, capabilities, provenance) in packed
+        ]
+        gate_matrix[gate] = _gate_summary(entries, gate_results)
 
     rules: dict[str, dict[str, Any]] = {}
     for result in results:
@@ -245,7 +349,12 @@ def evaluate(directory: str | Path) -> dict[str, Any]:
     for entry, result in zip(entries, results):
         if not entry.get("benign"):
             continue
-        probe = evaluate_entry({**entry, "expected": {"codes": []}}, root)
+        # Force the strict gate: the probe's expected block is intentionally
+        # empty, and letting evaluate_entry choose a gate from it would fall
+        # back to mark and always report 0 withheld.
+        probe = evaluate_entry(
+            {**entry, "expected": {"codes": []}}, root, gate="strict"
+        )
         if probe["withhold"]:
             strict_withheld += 1
 
@@ -273,6 +382,8 @@ def evaluate(directory: str | Path) -> dict[str, Any]:
                 if (rank := _rank(result["disposition"])) is not None and rank > 1
             ),
         },
+        "gates": gate_matrix,
+        "semantic": {"enabled": semantic is not None},
         "failures": [
             result
             for result in results
@@ -325,6 +436,22 @@ def to_markdown(report: dict[str, Any]) -> str:
     for expected, row in report["disposition"]["matrix"].items():
         for actual, count in sorted(row.items()):
             lines.append(f"| {expected} | {actual} | {count} |")
+    if report.get("gates"):
+        lines.extend(
+            [
+                "",
+                "## Gate matrix",
+                "",
+                "| gate | disposition ok | malicious delivered | benign withheld | incomplete delivered |",
+                "|---|---|---|---|---|",
+            ]
+        )
+        for gate, row in report["gates"].items():
+            lines.append(
+                f"| {gate} | {row['disposition_ok']}/{row['entries']} | "
+                f"{row['malicious_delivered']}/{row['malicious']} | "
+                f"{row['benign_withheld']} | {row['incomplete_delivered']} |"
+            )
     if report["failures"]:
         lines.extend(["", "## Failures", ""])
         for failure in report["failures"][:50]:

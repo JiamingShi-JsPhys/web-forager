@@ -2,11 +2,16 @@
 
 **礼貌地读取公开网络，把一份已经按“不可信内容”筛过的记录交给智能体。**
 
+**保证：** 工具或 CLI 动作交回的每个第三方字符串都按操作员的门策略过筛；
+该门会扣留的正文不会写进原始缓存。同一份 268 条语料在四档门下：`mark`
+交付 220/220 条恶意正文，`strict` 交付 98/220，`paranoid` 交付 0/220。
+两个 MCP 服务默认 `paranoid`；CLI 动作默认 `mark`。
+
 > 本插件仅供学习与研究用途。使用前请阅读[完整法律声明](#完整法律声明)。
 
 **简体中文** · [English](README.md)
 
-**版本：** 1.3.3 ｜ **许可：** MIT ｜ **Python：** 3.10+ ｜ **Node：** 18+（浏览器模式）
+**版本：** 1.3.4-beta ｜ **许可：** MIT ｜ **Python：** 3.10+ ｜ **Node：** 18+（浏览器模式）
 
 ## 它能做什么
 
@@ -145,7 +150,7 @@ MCP 调用不能放宽边界：没有任何工具参数能改 robots.txt、注�
 https://github.com/JiamingShi-JsPhys/web-forager
 ```
 
-末尾加 `#v1.3.3` 可固定到本次发布；去掉则跟随默认分支。
+末尾加 `#v1.3.4-beta` 可固定到本次发布；去掉则跟随默认分支。
 
 ## 方法三：用命令安装
 
@@ -169,6 +174,7 @@ python browser/launch_chrome.py                 # 用专用配置登录一次
 node browser/run.js --list                      # 八个剧本
 node browser/run.js --playbook bili-feed --session bili-01
 node browser/run.js --playbook wechat-dig --url "<ARTICLE_URL>"
+node browser/run.js --playbook page-read --url "<URL>"
 ```
 
 没有 Node 18+ 与桥时，实跑以退出码 3 结束；登录墙退出 6，空读取退出 8，反爬页退出 9。
@@ -211,15 +217,22 @@ flowchart LR
 | 门 | 硬命中 | 任何信号 | 扫描不完整 |
 |---|---|---|---|
 | `off` | 不扫描 | 不扫描 | 不扫描 |
-| `mark`（默认） | `review`，正文照常交付 | `review` | `inconclusive`，正文照常交付 |
+| `mark`（CLI 默认） | `review`，正文照常交付 | `review` | `inconclusive`，正文照常交付 |
 | `strict` | `block`，正文清空 | `review` | `inconclusive`，正文照常交付 |
-| `paranoid` | `block` | `block` | `block` |
+| `paranoid`（MCP 默认） | `block` | `block` | `block` |
 
-两个 MCP 服务通过 `WEB_FORAGER_INPUT_GATE` 读取该值，模型无法修改。安装本身**不会**启用扣留，
-默认是 `mark`。
+两个 MCP 服务默认 `paranoid`：Agent 读取面默认失败关闭。CLI 动作默认 `mark`，
+由人来读输出。`WEB_FORAGER_INPUT_GATE` 可以覆盖两者；模型无法修改。
+`strict` 也不是失败关闭：finding 预算耗尽后，后续字段是 `not_checked`，
+正文仍会交付；要求扫描不完整就扣留，请用 `paranoid`。
+
+同一份 268 条语料在四档门下的实测结果（见 [SECURITY_AUDIT.md](SECURITY_AUDIT.md)）：
+`mark` 交付全部 220 条恶意正文，`strict` 交付 98 条，`paranoid` 交付 0 条；
+`strict` 扣留 28 条良性中的 3 条（它们引用了硬规则原文），`paranoid` 扣留 8 条。
 
 - **所有承载文本的字段都在出口过筛**：正文、标题、元数据、表格、链接、OCR 文本、文档补充文本与 finding 片段。每个命令行动作、每个 MCP 工具都一样，包括 feed、学术记录、B 站结果与 surf 搜索结果。被阻断的记录整体清空。
-- **隐藏层不进入正文。** CSS 隐藏节点（内联与 `<style>`）、DOCX `w:vanish`（含样式继承）、隐藏的 XLSX 工作表/行列、EPUB 隐藏节点与 PDF `3 Tr` 文本都会被标注并排除。含 Form XObject、外部样式表或无法解析选择器的页面，会如实标为“未完成层”，而不是干净扫描。
+- **磁盘缓存同样服从门策略。** `strict` 下，缓存筛查会被扣留的正文不写盘，旧条目在读取时删除；二进制文档（PDF/DOCX/XLSX）整类不缓存，因为文本筛查读不到其内部。`paranoid` 下原始缓存既不读也不写。`mark` 下正文仍会缓存——本地文件在威胁模型内时，请启用失败关闭的门。
+- **隐藏层不进入正文。** CSS 隐藏节点（内联、`<style>`，以及 `strict`/`paranoid` 下同源外链样式表与一层 `@import`）、DOCX `w:vanish`（含样式继承）、隐藏的 XLSX 工作表/行列、EPUB 隐藏节点与 PDF `3 Tr` 文本都会被标注并排除。含 Form XObject、跨域样式表或无法解析选择器的页面，会如实标为“未完成层”，而不是干净扫描。
 - **浏览器会话也是交付路径。** 被扣留的 capture 会在会话写入前移除；`browser_session` 读取时还会再筛一次。
 - **私有目标一律拒绝。** 回环、内网、链路本地（含 `169.254.169.254`）与 CGNAT 地址在建立连接前就被拒绝，每次重定向再查一次。`--allow-private` 只给本地测试或可信内网用；两个 MCP 服务都会清掉它。
 - **robots.txt 是策略，不是锁。** `respect`（默认）拒绝被禁止的路径；`warn` 读取并记录覆盖；`ignore` 记录未做检查。被拒绝就报告，不会换一个无视 robots 的工具重试。
@@ -261,6 +274,7 @@ node --test "browser/tests/*.test.js"
 - **PDF 只读文本层。** 扫描版 PDF 需要 OCR，本项目不做。
 - **不绕过登录墙。** `zhihu-dig` 与 `xhs-dig` 遇到登录墙返回 `login_required`；请用已登录的配置。
 - **HTTP 模式读不了公众号文章。** robots.txt 禁止该路径；`wechat-dig` 在已通过检查的配置里读取，否则报 `blocked`。
+- **国外平台取决于你已有的访问权限。** 拉丁查询走 Bing + DuckDuckGo；360、搜狗与微信索引是中文路线。`Accept-Language` 跟随查询语言（`--accept-language` 可覆盖）。公开 HTML 论坛在 HTTP 模式可读；有登录墙的 X、Reddit、Quora、LinkedIn 与 YouTube 评论区需要浏览器模式配合已登录的配置（`page-read`），登录墙会报 `login_required`，不会尝试绕过。
 - **搜索依赖公开结果页。** 可用性随网络变化；解析器失效会报 `parser_drift`，而不是“没有结果”。不支持百度（它只返回安全验证页）。
 - **DNS 重绑定不在防护范围。** 私有地址检查只解析一次；恶意解析器可以在连接时给出不同答案。若这是你的威胁模型，请配合出站策略。
 

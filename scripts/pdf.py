@@ -137,6 +137,40 @@ def _form_xobjects(page: Any) -> int:
         return 0
 
 
+def _alpha_zero_states(page: Any) -> int:
+    """Count ExtGState entries that make text fully transparent.
+
+    ``3 Tr`` is not the only way to hide text: a page can draw ordinary text
+    and set the fill alpha to zero through ``gs``.  Until the full visual
+    state is computed, the presence of such a state means the invisible-text
+    layer was not fully verified.
+    """
+
+    try:
+        resources = page.get("/Resources")
+        if resources is None:
+            return 0
+        resources = resources.get_object() if hasattr(resources, "get_object") else resources
+        states = resources.get("/ExtGState") if hasattr(resources, "get") else None
+        if states is None:
+            return 0
+        states = states.get_object() if hasattr(states, "get_object") else states
+        count = 0
+        for item in states.values():
+            obj = item.get_object() if hasattr(item, "get_object") else item
+            for key in ("/ca", "/CA"):
+                value = obj.get(key) if hasattr(obj, "get") else None
+                try:
+                    if value is not None and float(value) == 0.0:
+                        count += 1
+                        break
+                except (TypeError, ValueError):
+                    continue
+        return count
+    except Exception:
+        return 0
+
+
 def _invisible_text(reader: Any, deadline: float) -> tuple[list[str], dict[str, Any]]:
     """Text drawn with ``3 Tr`` plus how much of the document was checked.
 
@@ -153,6 +187,7 @@ def _invisible_text(reader: Any, deadline: float) -> tuple[list[str], dict[str, 
     timed_out = False
     char_limit_hit = False
     form_xobjects = 0
+    alpha_zero = 0
     for page in reader.pages:
         if time.monotonic() > deadline:
             timed_out = True
@@ -166,6 +201,7 @@ def _invisible_text(reader: Any, deadline: float) -> tuple[list[str], dict[str, 
             continue
         pages_read += 1
         form_xobjects += _form_xobjects(page)
+        alpha_zero += _alpha_zero_states(page)
         modes = [(match.start(), int(match.group(1))) for match in _TR_SET.finditer(data)]
         if not modes:
             continue
@@ -200,6 +236,7 @@ def _invisible_text(reader: Any, deadline: float) -> tuple[list[str], dict[str, 
         and not char_limit_hit
         and pages_read == total_pages
         and form_xobjects == 0
+        and alpha_zero == 0
     )
     return texts, {
         "checked": complete,
@@ -208,6 +245,7 @@ def _invisible_text(reader: Any, deadline: float) -> tuple[list[str], dict[str, 
         "timed_out": timed_out,
         "char_limit_hit": char_limit_hit,
         "form_xobjects": form_xobjects,
+        "alpha_zero_states": alpha_zero,
     }
 
 
@@ -350,6 +388,12 @@ def extract(data: bytes) -> dict[str, Any]:
         for text in invisible_texts:
             if text:
                 pages = [page.replace(text, "") for page in pages]
+    if invisible_coverage.get("alpha_zero_states"):
+        warnings.append(
+            f"PDF sets fill alpha to zero in {invisible_coverage['alpha_zero_states']} "
+            "graphics state(s); transparency-based hiding is not separated, so the "
+            "invisible-text layer is reported as not fully checked"
+        )
     if invisible_coverage.get("form_xobjects"):
         warnings.append(
             f"PDF contains {invisible_coverage['form_xobjects']} Form XObject(s); "

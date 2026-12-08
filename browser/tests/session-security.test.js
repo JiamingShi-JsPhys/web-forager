@@ -56,6 +56,20 @@ test("a record marked at the same gate is not decided twice", () => {
   assert.equal(page.markdown, "clean body");
 });
 
+test("path collisions cannot hide a field", () => {
+  const payload = { results: [{ a: { b: PAYLOAD }, "a.b": "ordinary text" }] };
+  const result = screenPayload(payload, { gate: "paranoid" });
+  assert.equal(result.withheld, true);
+  assert.ok(!JSON.stringify(payload).includes(CANARY));
+});
+
+test("a third-party JSON key is screened too", () => {
+  const payload = { results: [{ [PAYLOAD]: "ordinary value" }] };
+  const result = screenPayload(payload, { gate: "paranoid" });
+  assert.equal(result.withheld, true);
+  assert.ok(!JSON.stringify(payload).includes(CANARY));
+});
+
 test("a protocol key is exempt only at the payload root", () => {
   const nested = { status: PAYLOAD };
   const result = screenPayload({ results: [nested] }, { gate: "paranoid" });

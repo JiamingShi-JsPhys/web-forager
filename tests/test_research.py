@@ -486,3 +486,8 @@ def test_short_official_answer_survives_the_length_guard() -> None:
     )
     assert passages
     assert "Geneva" in passages[0]["text"]
+
+
+def test_news_fallback_follows_the_query_language() -> None:
+    assert research._news_feeds_for("国内重要财经新闻")[0][0] == "chinanews.com.cn"
+    assert research._news_feeds_for("Federal Reserve interest rates")[0][0] == "feeds.bbci.co.uk"

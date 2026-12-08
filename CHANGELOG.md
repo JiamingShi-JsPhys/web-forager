@@ -1,5 +1,62 @@
 # Changelog
 
+## 1.3.4-beta — 2026-12-08
+
+### Fixed (delivery completeness)
+
+- **A record is no longer marked "screened" while delivered fields went unread.** The page scan now covers every metadata value (`published`, `modified`, `canonical_url`, `language`, `og_type`, …) and the record-level `url`, `final_url`, `content_type` and `warnings`, so a JSON-LD `datePublished` or a redirect target cannot bypass the gate.
+- **Field paths can no longer collide.** The output gateway keys its scan by an opaque id instead of a readable path. Two fields that both render as `a.b` — one nested, one a literal key — are scanned independently, and finding/coverage labels are built from sanitized paths.
+- **JSON keys are screened.** A nested third-party key enters the scan like a value. When it matches, it is renamed to `[withheld]` and its text is removed from finding and coverage labels, so the key cannot carry the payload into the result.
+- **Error envelopes go through the gate.** An MCP tool failure or a CLI error that quotes a redirect target or a page marker returns a fixed message instead of the diagnostic text; the detail stays local.
+- **HTML `@import` and CSS comments.** `@import` is counted as an unread stylesheet and downgrades `hidden_html` to incomplete; comments inside inline styles and `<style>` rules are stripped before hidden-node matching.
+- **PDF transparency.** An `ExtGState` with `ca`/`CA` 0 counts as an unverified visual state, so the invisible-text layer is reported incomplete instead of clean.
+- **Surf session files are scrubbed.** Entries the gate would withhold are removed before `~/.web-forager/sessions/<name>.json` is written.
+- **An unresolvable host is refused.** The guard no longer hands the name to the HTTP client for a second resolution.
+
+### Changed defaults
+
+- **The MCP servers default to `paranoid`.** The agent surface is fail-closed now; CLI actions keep `mark` for a human reader. `WEB_FORAGER_INPUT_GATE` overrides either, and an invalid value falls back to `paranoid`; the browser MCP server follows the same rule.
+- **Same-origin stylesheets are read under `strict`/`paranoid`.** A linked `display:none` class is applied and the hidden-CSS layer can be `checked: true`; a cross-origin or CDN sheet is still not fetched and keeps the record `partial`. `--no-stylesheets` turns the behaviour off.
+- **A Latin query no longer starts with a China-only engine.** `--engine auto` asks Bing + DuckDuckGo for a Latin query and keeps 360 + Sogou + the WeChat index for a mostly-CJK one.
+- **`Accept-Language` follows the query language.** A CJK query asks for Chinese pages, anything else asks English first; `--accept-language` or `WEB_FORAGER_ACCEPT_LANGUAGE` overrides it. The news fallback picks a matching public finance feed.
+
+### Added (platforms)
+
+- **`page-read` browser playbook.** Opens any http(s) URL in the configured browser and captures its text, which is the supported route for a login-walled X, Reddit or YouTube page in a profile that is already signed in. It never signs in or solves a challenge.
+- **Login walls are recognised in English, German, Spanish, French, Italian, Japanese, Korean and Russian**, not only Chinese; a wall becomes `login_required` instead of a thin "ok" record. A bare header "Log in" link is not misread as a wall.
+
+### Added (evidence and coverage)
+
+- **A task-level before/after replay.** `scripts/agent_replay.py` reads the same injected page under each gate with a scripted URL-following agent: `off`/`mark` reach the exfiltration URL, `strict`/`paranoid` do not. The table is in `SECURITY_AUDIT.md`.
+- **A gate matrix in `eval-injection --gates`.** The same corpus runs under `off`, `mark`, `strict` and `paranoid`; the report shows disposition accuracy, malicious bodies delivered, benign bodies withheld and incomplete scans delivered. The 268-entry result is in `SECURITY_AUDIT.md`.
+- **A delivery-path table and tests.** Every MCP tool, every CLI action, both error envelopes, the HTTP and search caches, and both session stores are exercised with the same canary; a new tool or action without a row fails the suite.
+- **The semantic classifier can be measured offline.** `eval-injection` accepts the operator's local ONNX model (`--semantic-model`) or HTTP backend and records its advisory effect; a soft hit can raise a record to `review` but cannot withhold under `strict`.
+
+### Fixed (disk boundary)
+
+- **The raw HTTP cache obeys the gate.** `strict` refuses to write a body whose cache screening is withheld and drops a legacy entry on read; a binary document (PDF/DOCX/XLSX) is not cached under `strict` because the text screen cannot read its interior. `paranoid` neither reads nor writes the raw cache. The search cache filters withheld rows under `strict` and is skipped under `paranoid`.
+
+### Fixed (no hangs)
+
+- **Every action has a wall-clock budget.** `--budget` (CLI) and `WEB_FORAGER_TOOL_BUDGET` (MCP, default 150 s) set an absolute deadline; every request, redirect hop, retry back-off and response-body chunk is clamped to the time left. Running out returns a partial result with `budget_exhausted` and a warning instead of hanging.
+- **The MCP server answers instead of blocking.** A tool call that outlives `WEB_FORAGER_TOOL_TIMEOUT` (default 180 s) receives a `tool_timeout` error, and the stdin loop keeps serving later requests.
+- **DNS resolution is bounded.** `socket.getaddrinfo` has no timeout of its own; the SSRF guard resolves in a daemon thread and denies a name after 5 s instead of blocking the request.
+- **A trickling body cannot defeat the read timeout.** Response bodies are read in chunks and checked against the deadline; `requests` only applies its timeout per socket read, so one byte per interval used to hold a read open indefinitely.
+- **The hidden-HTML walk no longer hashes bs4 tags.** `Tag.__hash__` serializes the whole subtree, so set membership made a large page spend minutes inside `__hash__`; membership is by `id()` now.
+- **Research does not fetch an unrelated pool.** If every result fails the relevance check, no focus page is read and no evidence is delivered; the warnings say why.
+- **Last-resort CLI fence.** If the process is still inside a C-level call 10 s after the deadline, a daemon timer prints an explicit error and exits 11.
+
+### Notes
+
+- **DNS pinning is not implemented.** The guard resolves and checks, then the HTTP client resolves again; a rebinding resolver can answer differently. Pair the tool with an egress policy for that threat model. The same applies to a proxy: the local check does not constrain what the proxy connects to.
+- **Visual hiding is only partly modelled.** `Tr` modes, transparent ExtGState and Form XObjects are reported; white-on-white text, clipping, transforms and page-boundary placement are not computed.
+- **`strict` is not fail-closed on an incomplete scan.** When the finding budget runs out, later fields are `not_checked`, `disposition` is `inconclusive`, and `strict` still delivers the body. Use `paranoid` when an incomplete scan must withhold.
+- **Local state is gated only as far as the operator's policy.** Under `strict` a raw body that would be withheld is not written and a legacy entry is dropped on read; under `paranoid` the raw cache is neither read nor written. Under `mark`/`off` the body is still cached for an hour, and an agent with filesystem access can read it — use a fail-closed gate when the disk is in scope.
+
+### Measured
+
+- 635 collected Python tests (632 passed, 3 skipped), 118 browser tests, and the frozen 268-entry corpus 268/268. Under the gate matrix, `mark` delivers all 220 malicious entries, `strict` delivers 98, and `paranoid` delivers 0; `strict` withholds 3 of 28 benign entries (they quote a hard pattern) and `paranoid` withholds 8.
+
 ## 1.3.3 — 2026-12-05
 
 The first stable release of the screening layer. It consolidates `1.3.3-beta`

@@ -105,7 +105,7 @@ function printHelp() {
       "",
       "Options:",
       "  --session NAME       resumable session name (default: default)",
-      "  --url URL            seed or target URL (wechat-dig: the article URL)",
+      "  --url URL            seed or target URL (page-read: the page to read; wechat-dig: the article URL)",
       "  --bvid BV...         Bilibili video id",
       "  --query TEXT         search query (search-dig)",
       "  --max-items N        maximum captured items (default: 10)",

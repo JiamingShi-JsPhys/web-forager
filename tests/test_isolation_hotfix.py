@@ -70,7 +70,9 @@ def test_mcp_operator_gate_comes_from_the_environment(monkeypatch) -> None:
     monkeypatch.setenv("WEB_FORAGER_INPUT_GATE", "strict")
     assert mcp_server._config({}).input_gate == "strict"
     monkeypatch.setenv("WEB_FORAGER_INPUT_GATE", "nonsense")
-    assert mcp_server._config({}).input_gate == "mark"
+    # An invalid value must not weaken the agent surface: paranoid is the
+    # fail-closed default for the MCP server.
+    assert mcp_server._config({}).input_gate == "paranoid"
 
 
 def test_hidden_html_budget_is_not_a_clean_scan() -> None:

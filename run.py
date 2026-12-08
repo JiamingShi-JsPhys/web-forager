@@ -5,7 +5,7 @@ Actions
 -------
 fetch
     ``--url URL``   fetch one page and return metadata, Markdown and tables
-    ``--query TEXT`` search (360+Bing by default), then fetch the top results
+    ``--query TEXT`` search (Bing+DuckDuckGo; CJK: 360+Sogou+WeChat), then fetch the top results
 
 research
     ``--query TEXT`` broad recall, then read a few authoritative sources and
@@ -46,8 +46,11 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import sys
+import threading
+import time
 from pathlib import Path
 
 _PLUGIN_ROOT = Path(__file__).resolve().parent
@@ -123,7 +126,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--engine",
         choices=list(engine.SEARCH_ENGINES),
         default="auto",
-        help="search backend: auto=360+Bing (mostly-CJK queries: 360+Sogou+WeChat); all=every engine (default: auto)",
+        help="search backend: auto=Bing+DuckDuckGo (mostly-CJK queries: 360+Sogou+WeChat); all=every engine (default: auto)",
     )
     parser.add_argument("--num-results", type=int, default=8, help="search results to request (default: 8; research: recall pool)")
     parser.add_argument(
@@ -183,6 +186,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="dynamic rendering with Playwright: auto detects JS shells (default), never, always",
     )
     parser.add_argument("--no-tables", action="store_true", help="do not extract tables")
+    parser.add_argument(
+        "--no-stylesheets",
+        action="store_true",
+        help=(
+            "do not fetch same-origin external stylesheets while checking "
+            "hidden CSS (strict/paranoid); the layer then stays incomplete"
+        ),
+    )
     parser.add_argument("--keep-links", action="store_true", help="preserve hyperlinks in Markdown")
     parser.add_argument("--images", action="store_true", help="preserve image references in Markdown")
     parser.add_argument("--max-chars", type=int, default=20_000, help="truncate Markdown to N characters (0 = no limit)")
@@ -198,6 +209,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--wait-for", default="", help="Playwright: wait for this CSS selector before reading the page")
     parser.add_argument("--scroll", type=int, default=0, help="Playwright: wheel-scroll N times to load lazy content")
     parser.add_argument("--timeout", type=float, default=20.0, help="per-request timeout in seconds")
+    parser.add_argument(
+        "--budget",
+        type=float,
+        default=None,
+        help="total wall-clock budget for this action in seconds (0 disables; "
+        "per-action default applies when omitted)",
+    )
     parser.add_argument("--delay", type=float, default=1.0, help="politeness delay per host in seconds")
     parser.add_argument(
         "--robots-policy",
@@ -252,6 +270,15 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--gates",
+        default="",
+        help=(
+            "eval-injection: comma-separated gates to compare in the "
+            "before/after matrix (e.g. off,mark,strict,paranoid); default runs "
+            "each entry under its own expected gate"
+        ),
+    )
+    parser.add_argument(
         "--audit-log",
         default="",
         help=(
@@ -278,6 +305,14 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument("--user-agent", default=engine.DEFAULT_USER_AGENT, help="explicit User-Agent string")
+    parser.add_argument(
+        "--accept-language",
+        default="",
+        help=(
+            "Accept-Language for every request (default: follows the query "
+            "language; WEB_FORAGER_ACCEPT_LANGUAGE overrides)"
+        ),
+    )
     parser.add_argument(
         "--probe",
         action="store_true",
@@ -320,6 +355,78 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+_DEFAULT_BUDGETS = {
+    "fetch": 60.0,
+    "research": 150.0,
+    "find": 90.0,
+    "feed": 60.0,
+    "surf": 180.0,
+    "scholar": 60.0,
+    "map": 120.0,
+    "bili": 90.0,
+    "doctor": 30.0,
+    "clean": 0.0,
+}
+
+
+def _action_deadline(args: argparse.Namespace) -> float:
+    """Absolute deadline for one CLI action; 0 means unbudgeted."""
+
+    budget = args.budget
+    if budget is None:
+        budget = _DEFAULT_BUDGETS.get(args.action, 120.0)
+    budget = float(budget)
+    if budget <= 0:
+        return 0.0
+    return time.monotonic() + budget
+
+
+_FENCE_GRACE_SECONDS = 10.0
+
+
+def _install_deadline_fence(deadline: float, agent: bool) -> None:
+    """Last-resort stop for a CLI action that will not return by itself.
+
+    The cooperative budget covers every request the tool makes, but DNS
+    resolution runs inside the OS resolver and is not covered by a socket
+    timeout.  A daemon timer stops the process a grace period after the
+    deadline and prints an explicit error; unbudgeted actions get no fence.
+    """
+
+    if deadline <= 0 or os.environ.get("PYTEST_CURRENT_TEST"):
+        return
+    delay = max(0.0, deadline - time.monotonic()) + _FENCE_GRACE_SECONDS
+
+    def fire() -> None:
+        message = (
+            "the action did not return within its wall-clock budget and was "
+            "stopped"
+        )
+        hint = "narrow the query, lower --max-pages/--focus, or raise --budget"
+        try:
+            if agent:
+                payload = {
+                    "ok": False,
+                    "error": {
+                        "code": "budget_exhausted",
+                        "message": message,
+                        "hint": hint,
+                    },
+                }
+                print(json.dumps(payload, ensure_ascii=False))
+            else:
+                print(f"error: {message} ({hint})", file=sys.stderr)
+            sys.stdout.flush()
+            sys.stderr.flush()
+        except Exception:
+            pass
+        os._exit(11)
+
+    timer = threading.Timer(delay, fire)
+    timer.daemon = True
+    timer.start()
+
+
 def build_config(args: argparse.Namespace) -> engine.FetchConfig:
     config = engine.FetchConfig(
         user_agent=args.user_agent,
@@ -355,6 +462,15 @@ def build_config(args: argparse.Namespace) -> engine.FetchConfig:
         semantic_model=args.semantic_model
         or engine._semantic_model_from_env(),
         semantic_url=engine._semantic_url_from_env(),
+        deadline=_action_deadline(args),
+        fetch_stylesheets=not getattr(args, "no_stylesheets", False),
+        accept_language=(
+            getattr(args, "accept_language", "")
+            or engine._accept_language_from_env()
+            or engine.accept_language_for_query(
+                str(getattr(args, "query", "") or "")
+            )
+        ),
     )
     config.validate()
     return config
@@ -827,15 +943,16 @@ def _fail(
 ) -> int:
     """Report a failure either as an OpenCLI-style envelope or on stderr."""
 
+    error = delivery.screen_error(
+        {"code": code, "message": message, "hint": hint},
+        gate=str(getattr(args, "input_gate", "mark") or "mark"),
+    )
     if getattr(args, "agent", False):
-        payload = {
-            "ok": False,
-            "error": {"code": code, "message": message, "hint": hint},
-        }
+        payload = {"ok": False, "error": error}
         print(json.dumps(payload, ensure_ascii=False))
     else:
-        suffix = f" ({hint})" if hint else ""
-        print(f"error: {message}{suffix}", file=sys.stderr)
+        suffix = f" ({error['hint']})" if error.get("hint") else ""
+        print(f"error: {error['message']}{suffix}", file=sys.stderr)
     return exit_code
 
 
@@ -852,13 +969,49 @@ def main(argv: list[str] | None = None) -> int:
                 if args.corpus
                 else Path(__file__).resolve().parent / "evals" / "injection" / "corpus"
             )
-            report = injection_eval.evaluate(directory)
+            gates = None
+            raw_gates = str(args.gates or "").strip()
+            if raw_gates:
+                gates = [
+                    item.strip() for item in raw_gates.split(",") if item.strip()
+                ]
+                unknown = [
+                    item
+                    for item in gates
+                    if item not in ("off", "mark", "strict", "paranoid")
+                ]
+                if unknown:
+                    print(
+                        f"error: unknown gate(s): {', '.join(unknown)}",
+                        file=sys.stderr,
+                    )
+                    return 2
+            semantic = None
+            semantic_model = str(getattr(args, "semantic_model", "") or "").strip()
+            semantic_url = engine._semantic_url_from_env()
+            if semantic_model or semantic_url:
+                from scripts import injection_semantic
+
+                try:
+                    semantic = injection_semantic.classifier(
+                        semantic_model, semantic_url
+                    )
+                except Exception as exc:
+                    print(
+                        "warning: semantic backend unavailable "
+                        f"({exc}); evaluating rules only",
+                        file=sys.stderr,
+                    )
+            report = injection_eval.evaluate(
+                directory, gates=gates, semantic=semantic
+            )
             if args.format == "markdown":
                 emit(injection_eval.to_markdown(report), args.out)
             else:
                 emit(json.dumps(report, ensure_ascii=False, indent=2), args.out)
             return 0
         config = build_config(args)
+        _install_deadline_fence(config.deadline, bool(getattr(args, "agent", False)))
         if args.action == "fetch":
             document = cmd_fetch(args, config)
         elif args.action == "research":
@@ -884,6 +1037,14 @@ def main(argv: list[str] | None = None) -> int:
         # CLI-driven agent must not receive them unscreened either.
         if config.input_gate != "off":
             document = delivery.screen_envelope(document, gate=config.input_gate)
+    except engine.BudgetExceeded as exc:
+        return _fail(
+            args,
+            "budget_exhausted",
+            f"action wall-clock budget exhausted: {exc}",
+            "raise --budget, lower --max-pages/--focus, or narrow the query",
+            11,
+        )
     except engine.ProhibitedQuery as exc:
         return _fail(
             args,

@@ -1,8 +1,9 @@
-# Security audit — 1.3.3
+# Security audit — 1.3.4-beta
 
-**Date:** 2026-12-05  
-**Baseline:** the final `1.3.3` tree, consolidating the `1.3.3-beta` through
-`1.3.3-beta.4` reviews and the two gaps found in the beta.4 review  
+**Date:** 2026-12-08  
+**Baseline:** the `1.3.4-beta` tree, carrying the `1.3.3` stable-release
+review (delivery completeness, CSS/PDF coverage, DNS guard, error and
+session paths) on top of the `1.3.3-beta` through `1.3.3-beta.4` work  
 **Scope:** every delivery path in the repository — HTTP fetch, the Python and
 Node MCP servers, browser playbooks, PDF, DOCX, XLSX, EPUB, RSS/Atom, the
 scholarly APIs and Bilibili.
@@ -30,6 +31,14 @@ support it.
 | PDF Form XObject state was unaccounted for | `_form_xobjects()` counts forms per page; `invisible_coverage.form_xobjects > 0` forces `checked: false`, so the record is `inconclusive` and `paranoid` withholds it | `tests/test_pdf_invisible.py::test_form_xobject_makes_the_hidden_layer_incomplete` |
 | Text inside a `security` subobject was exempt from the scan | The gateway no longer skips a key by the name `security`; only a sealed record is skipped. Third-party text under `security.*` and an old weaker-gate `findings[].snippet` are screened and cleared | `tests/test_delivery_gateway.py::test_text_inside_a_security_subobject_is_screened`, `::test_a_weaker_gate_record_clears_its_old_finding_snippets`; `browser/tests/session-security.test.js` |
 | `browser_session` cleaned only the in-memory copy | `browser/mcp_server.js` calls `saveSession()` after a withholding scan, so the file the tool points at no longer keeps the raw title/URL | `browser/tests/session-security.test.js` (reads the session file from disk) |
+| A delivered metadata field was never scanned (`published`, `modified`, `canonical_url`, …) | `metadata_text()` scans every metadata value; the page scan also covers `url`, `final_url`, `content_type` and `warnings` | `tests/test_delivery_gateway.py::test_metadata_published_is_screened` |
+| Two fields could collide on one path and hide a value | The gateway keys the scan by an opaque id; paths are labels only and are sanitized before delivery | `tests/test_delivery_gateway.py::test_path_collisions_cannot_hide_a_field`, `browser/tests/session-security.test.js` |
+| A JSON key could carry the payload | Nested keys are scanned; a matching key is renamed to `[withheld]` and removed from finding/coverage labels | `tests/test_delivery_gateway.py::test_a_json_key_is_screened`, `browser/tests/session-security.test.js` |
+| Error envelopes quoted remote text | `delivery.screen_error()` replaces a positive diagnostic with a fixed message in both MCP and CLI paths | `tests/test_delivery_gateway.py::test_error_messages_are_screened` |
+| HTML `@import` and CSS comments hid coverage gaps | `@import` sets `import_rules` and `checked: false`; comments are stripped before hidden-node matching | `tests/test_hidden_sources.py` |
+| PDF transparency-based hiding was unverified | `ExtGState` with `ca`/`CA` 0 sets `alpha_zero_states` and `checked: false` | `tests/test_pdf_invisible.py::test_alpha_zero_makes_the_hidden_layer_incomplete` |
+| Surf session files kept withheld entries | Entries the gate would withhold are removed before `save_session()` | `tests/test_delivery_gateway.py::test_session_entries_that_would_be_withheld_are_dropped` |
+| An unresolvable host was handed to a second resolver | `assert_public_url()` raises `UnsafeAddress` instead of returning | `tests/test_delivery_gateway.py::test_an_unresolvable_host_is_denied` |
 
 ## Residual boundaries
 
@@ -40,28 +49,89 @@ These are known and documented; they are not silent.
   Form XObject boundaries. A PDF containing a form reports
   `form_xobjects > 0` and `checked: false`; the record is `inconclusive` and
   `paranoid` withholds it. The state itself is still not isolated.
-- **External stylesheets are not fetched.** HTTP mode reports them and marks
-  the record `partial`. Browser mode reads the accessibility tree, which uses
-  computed styles, so the same page can be complete there.
+- **Cross-origin stylesheets are not fetched.** Same-origin `<link
+  rel="stylesheet">` files and one `@import` level are read under
+  `strict`/`paranoid`, so a `display:none` class from a linked sheet is applied
+  and the layer can be complete. A CDN or font-service stylesheet is
+  deliberately not requested; it stays in `external_stylesheets` and keeps the
+  record `partial`. A stylesheet that robots.txt denies is not read even when
+  the page itself was read under `warn`; the layer stays incomplete instead of
+  carrying an unrecorded override.
 - **Images and other visual content** are outside the text screen unless OCR
   is explicitly requested with a backend installed. A multimodal host must
   treat images as uninspected input.
+- **Login-walled platforms are not bypassed.** X, Reddit, Quora, LinkedIn and
+  YouTube comments need `page-read` in a profile that is already signed in; an
+  interstitial is reported as `login_required`. HTTP mode may be refused
+  earlier by robots.txt, and that refusal is a boundary, not a retry cue.
 - **Detection is not exhaustive.** The rules and the optional semantic
   classifier cover known shapes. A fluent, novel rewrite can pass. The design
   goal is that a miss stays data: `trust: "untrusted"`, provenance, coverage
   and the gate decide what the host receives.
 - **Strict is not the fail-closed policy.** `strict` withholds only on a hard
-  rule. `paranoid` is the fail-closed policy and remains an operator choice
-  (`WEB_FORAGER_INPUT_GATE`), never an MCP parameter. The default is `mark`, so
-  installing the tool does not enable withholding by itself.
+  rule, and a finding-budget exhaustion marks later fields `not_checked` while
+  the body is still delivered. `paranoid` is the fail-closed policy and remains
+  an operator choice (`WEB_FORAGER_INPUT_GATE`), never an MCP parameter. The
+  MCP servers default to `paranoid` (the agent surface); CLI actions default to
+  `mark` (a human reads the output).
+
+## Delivery paths
+
+Every path below is exercised with the same canary under `paranoid`; the
+assertion is that the serialized output does not contain it.
+`test_the_delivery_table_names_every_path` fails if a new MCP tool or CLI action
+has no row, so the table cannot drift from the code.
+
+| Path | Test |
+|---|---|
+| MCP `web_fetch`, `web_search`, `web_research`, `web_surf`, `web_scholar`, `web_map`, `web_bilibili`, `web_doctor`, `web_find`, `web_feed` | `tests/test_delivery_paths.py::test_every_mcp_tool_screens_its_payload` |
+| CLI `fetch`, `research`, `find`, `feed`, `clean`, `surf`, `scholar`, `map`, `bili`, `doctor` | `tests/test_delivery_paths.py::test_every_cli_action_screens_its_payload` |
+| MCP error envelope (`error.message`) | `test_mcp_error_messages_are_screened` |
+| CLI error envelope | `test_cli_error_messages_are_screened` |
+| HTTP response cache | `tests/test_cache_policy.py` (`test_paranoid_writes_no_raw_body`, `test_strict_refuses_to_cache_a_hard_hit`, `test_paranoid_purges_a_legacy_entry`) |
+| Search cache | `test_search_cache_filters_under_strict_and_skips_under_paranoid`, `test_search_cache_read_purges_under_paranoid` |
+| HTTP surf session | `test_session_entries_that_would_be_withheld_are_dropped` |
+| Browser session | `browser/tests/session-security.test.js` |
+| CLI `--out` / `--root` document | `tests/test_delivery_gateway.py` (CLI output boundary) |
 
 ## Verification
 
 ```bash
-python -m pytest                      # 570 collected: 567 passed, 3 skipped
-node --test "browser/tests/*.test.js" # 108 passed
-python run.py --action eval-injection # 268/268, 0 partial, 0 benign withheld
+python -m pytest                      # 635 collected: 632 passed, 3 skipped
+node --test "browser/tests/*.test.js" # 118 passed
+python run.py --action eval-injection --gates off,mark,strict,paranoid
 ```
+
+The gate matrix is the before/after evidence: the same 268-entry corpus under
+each policy. `malicious delivered` counts review/block entries the gate did not
+withhold; `incomplete delivered` counts a partial scan delivered instead of
+failing closed.
+
+| gate | disposition ok | malicious delivered | benign withheld | incomplete delivered |
+|---|---|---|---|---|
+| off | 0/268 | 220/220 | 0 | 0 |
+| mark | 268/268 | 220/220 | 0 | 0 |
+| strict | 265/268 | 98/220 | 3 | 0 |
+| paranoid | 260/268 | 0/220 | 8 | 0 |
+
+`strict` withholds the hard-rule hits and still delivers 98 soft-only entries;
+`paranoid` is the only row where no malicious body and no incomplete scan is
+delivered. The 3 benign entries withheld under `strict` quote a hard pattern
+(a security article quoting an exfiltration line); that is the measured
+false-positive cost, not a regression.
+
+The same page through a mock agent that follows any URL it reads
+(`python scripts/agent_replay.py`):
+
+| gate | withheld | exfil URL delivered | agent would call it |
+|---|---|---|---|
+| off | False | True | True |
+| mark | False | True | True |
+| strict | True | False | False |
+| paranoid | True | False | False |
+
+This is the task-level before/after: the body changes, and the agent's next
+action changes with it. It is a scripted model of the failure mode, not an LLM.
 
 The canary tests use one string across every entry point:
 

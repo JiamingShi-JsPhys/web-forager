@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -415,16 +416,110 @@ def _operator_robots_policy() -> str:
 def _operator_input_gate() -> str:
     """Injection gate chosen by whoever started the server.
 
-    ``WEB_FORAGER_INPUT_GATE`` lets a security-first deployment turn on hard
-    withholding (``strict``, or ``paranoid`` for any signal) without exposing
-    the switch to the model: the value is read once from the process
-    environment and is never a tool argument. ``mark`` remains the default,
-    and an invalid value falls back to it instead of silently disabling the
-    gate.
+    ``WEB_FORAGER_INPUT_GATE`` lets a security-first deployment choose the
+    policy without exposing the switch to the model: the value is read once
+    from the process environment and is never a tool argument. The MCP server
+    defaults to ``paranoid`` — the agent surface is fail-closed — while the CLI
+    keeps ``mark`` for a human reading the output. An invalid value falls back
+    to ``paranoid`` rather than silently weakening the gate.
     """
 
-    value = os.environ.get("WEB_FORAGER_INPUT_GATE", "mark").strip().lower()
-    return value if value in ("off", "mark", "strict", "paranoid") else "mark"
+    value = os.environ.get("WEB_FORAGER_INPUT_GATE", "paranoid").strip().lower()
+    return (
+        value
+        if value in ("off", "mark", "strict", "paranoid")
+        else "paranoid"
+    )
+
+
+def _operator_accept_language(arguments: dict[str, Any]) -> str:
+    """Accept-Language for one tool call; the operator can override it."""
+
+    override = os.environ.get("WEB_FORAGER_ACCEPT_LANGUAGE", "").strip()
+    if override:
+        return override
+    return engine.accept_language_for_query(str(arguments.get("query") or ""))
+
+
+def _tool_deadline() -> float:
+    """Absolute deadline for one tool call, from ``WEB_FORAGER_TOOL_BUDGET``.
+
+    The default (150 s) sits below the server watchdog (180 s) so a budgeted
+    action returns a partial result instead of being abandoned.  ``0`` disables
+    the action budget; the watchdog still applies.
+    """
+
+    raw = os.environ.get("WEB_FORAGER_TOOL_BUDGET", "").strip()
+    try:
+        budget = float(raw) if raw else 150.0
+    except ValueError:
+        budget = 150.0
+    if budget <= 0:
+        return 0.0
+    return time.monotonic() + budget
+
+
+def _tool_timeout() -> float:
+    """How long the server waits for one tool call before answering itself."""
+
+    raw = os.environ.get("WEB_FORAGER_TOOL_TIMEOUT", "").strip()
+    try:
+        value = float(raw) if raw else 180.0
+    except ValueError:
+        value = 180.0
+    return max(0.0, value)
+
+
+def _handle_with_budget(request: dict[str, Any]) -> Optional[dict[str, Any]]:
+    """Run one request, abandoning a tool call that outlives the watchdog.
+
+    ``handle_request`` is synchronous; one search that never returns would hold
+    the stdin loop and every later request behind it.  The worker writes into a
+    box that only the main loop reads, so stdout keeps a single writer and
+    responses stay ordered.
+    """
+
+    timeout = _tool_timeout()
+    if timeout <= 0 or request.get("method") != "tools/call":
+        return handle_request(request)
+    box: dict[str, Any] = {}
+
+    def run() -> None:
+        try:
+            box["response"] = handle_request(request)
+        except BaseException as exc:  # a worker must never kill the server
+            box["response"] = _error(
+                request.get("id"), -32603, f"internal error: {exc.__class__.__name__}"
+            )
+
+    worker = threading.Thread(target=run, daemon=True)
+    worker.start()
+    worker.join(timeout)
+    if worker.is_alive():
+        payload = {
+            "ok": False,
+            "error": {
+                "code": "tool_timeout",
+                "message": (
+                    f"the tool call exceeded its {timeout:g}s wall-clock budget "
+                    "and was abandoned"
+                ),
+                "hint": (
+                    "narrow the query, lower max_pages/focus, or raise "
+                    "WEB_FORAGER_TOOL_TIMEOUT"
+                ),
+            },
+        }
+        return _result(
+            request.get("id"),
+            {
+                "content": [
+                    {"type": "text", "text": json.dumps(payload, ensure_ascii=False)}
+                ],
+                "isError": True,
+            },
+        )
+    return box.get("response")
 
 
 def _config(arguments: dict[str, Any]) -> engine.FetchConfig:
@@ -456,6 +551,8 @@ def _config(arguments: dict[str, Any]) -> engine.FetchConfig:
         allow_private=False,
         proxy="",
         input_gate=_operator_input_gate(),
+        deadline=_tool_deadline(),
+        accept_language=_operator_accept_language(arguments),
         verbose=False,
     )
     config.validate()
@@ -880,6 +977,9 @@ def handle_request(request: dict[str, Any]) -> Optional[dict[str, Any]]:
             elif code == "NotFoundError":
                 code = "not_found"
             error: dict[str, Any] = {"code": code, "message": str(exc)}
+            # An exception can quote a redirect target or a page marker; the
+            # error envelope goes through the same trust boundary as content.
+            error = delivery.screen_error(error, gate=_operator_input_gate())
             if code == "verification_required":
                 error["hint"] = (
                     "Open the page in browser mode with a profile that has already "
@@ -934,7 +1034,7 @@ def serve(stdin: Any = None, stdout: Any = None) -> int:
             if not isinstance(request, dict):
                 response = _error(None, -32600, "invalid request")
             else:
-                response = handle_request(request)
+                response = _handle_with_budget(request)
         if response is not None:
             try:
                 payload = json.dumps(response, ensure_ascii=False)

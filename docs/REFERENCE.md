@@ -13,7 +13,7 @@
 
 HTTP tools: `web_fetch`, `web_search`, `web_research`, `web_surf`, `web_scholar`, `web_map`, `web_bilibili`, `web_doctor`, `web_find`, `web_feed`. Browser tools: `browser_list`, `browser_run`, `browser_session`, `browser_doctor`.
 
-MCP calls are always read-only and keep the target-page boundary: no tool parameter can change `respect_robots`, `robots_policy`, `input_gate`, the proxy, the browser bridge or a write switch, and the local file `clean` action is not exposed over MCP. Search-engine and scholarly query endpoints have a separate user-level policy (`--query-robots` on the CLI, `WEB_FORAGER_QUERY_ROBOTS` in the server environment), default `warn`: a disallowed query path is read and the engine report names the override; `respect` refuses it. The agent cannot change this through a tool call. The operator who starts the MCP server may set `WEB_FORAGER_ROBOTS_POLICY=warn` (or `ignore`) for target pages; the default is `respect`, and every overridden record still carries `compliance.robots_overridden: true`. A model cannot set this variable or pass it as an argument.
+MCP calls are always read-only and keep the target-page boundary: no tool parameter can change `respect_robots`, `robots_policy`, `input_gate`, the proxy, the browser bridge or a write switch, and the local file `clean` action is not exposed over MCP. The input gate is an operator setting (`WEB_FORAGER_INPUT_GATE`), never a tool argument: both MCP servers default to `paranoid`, while CLI actions default to `mark`. Search-engine and scholarly query endpoints have a separate user-level policy (`--query-robots` on the CLI, `WEB_FORAGER_QUERY_ROBOTS` in the server environment), default `warn`: a disallowed query path is read and the engine report names the override; `respect` refuses it. The agent cannot change this through a tool call. The operator who starts the MCP server may set `WEB_FORAGER_ROBOTS_POLICY=warn` (or `ignore`) for target pages; the default is `respect`, and every overridden record still carries `compliance.robots_overridden: true`. A model cannot set this variable or pass it as an argument.
 
 </details>
 
@@ -39,6 +39,7 @@ node browser/run.js --doctor
 node browser/run.js --playbook bili-feed --session bili-01 --max-items 8 --agent
 node browser/run.js --playbook zhihu-dig --query "reinforcement learning" --agent
 node browser/run.js --playbook wechat-dig --url "https://mp.weixin.qq.com/s/..." --agent
+node browser/run.js --playbook page-read --url "https://example.org/post" --agent
 ```
 
 | Playbook | Does | Requires |
@@ -51,6 +52,7 @@ node browser/run.js --playbook wechat-dig --url "https://mp.weixin.qq.com/s/..."
 | `xhs-dig` | Xiaohongshu public notes, rank `/explore` links, capture one | `--query` |
 | `search-dig` | Bilibili search, rank cards, open the best unseen result | `--query` |
 | `wechat-dig` | One WeChat article; reports the environment-check wall instead of recycling it | `--url` |
+| `page-read` | Any http(s) page in the configured browser; a login wall becomes `login_required` | `--url` |
 
 WeChat articles are the one case HTTP mode cannot finish. `mp.weixin.qq.com` disallows `/s` in robots.txt, and even with `--robots-policy warn` the article URL answers with an environment-check page or a captcha redirect instead of the body; the HTTP record reports `verification_required` (exit 9) rather than handing back the error page as content. Bilibili video pages are checked the same way: a captcha interstitial becomes `verification_required` (exit 9), not a record with an empty title and statistics. `wechat-dig` opens the same URL in a real browser profile. If that profile has already passed WeChat's check, the article is captured; if not, the playbook reports `blocked` and does not attempt the challenge.
 
@@ -136,7 +138,7 @@ python run.py --action bili --mode feed --max-items 10
 
 `render_fallback` is `true` when the server answered with a minimal script shell and HTTP mode rendered it once with Playwright before extraction. A `fetch --query` allows at most two such renders, and each one adds several seconds.
 
-`security` is `{trust, scan_status, risk_level, risk_score, disposition, gate, rule_catalog, findings, coverage, provenance}`. `scan_status` is `completed`, `partial` or `skipped`; `disposition` is `allow`, `review`, `block` or `inconclusive`. `disposition` is derived from the rules, not from `risk_score`: any hard hit under `--input-gate strict` is `block`, a hard hit or any soft/encoded/hidden/semantic signal is `review`, a clean complete scan is `allow`, and incomplete coverage is `inconclusive` (never `allow`). `coverage` maps each scanned field to `true`, `"not_checked"` (the layer could not be inspected) or `"unavailable"` (an optional backend is missing); `coverage.hidden_html` is `{checked, nodes, chars, excluded, also_in_markdown}`. `provenance` labels text taken from a hidden DOCX run, a hidden XLSX sheet, a PDF `3 Tr` layer, a comment or an OCR pass. `rule_catalog` is the first eight hex digits of the catalog file's SHA-256, so a finding is traceable to the rule set that produced it.
+`security` is `{trust, scan_status, risk_level, risk_score, disposition, gate, rule_catalog, findings, coverage, provenance}`. `scan_status` is `completed`, `partial` or `skipped`; `disposition` is `allow`, `review`, `block` or `inconclusive`. `disposition` is derived from the rules, not from `risk_score`: any hard hit under `--input-gate strict` is `block`, a hard hit or any soft/encoded/hidden/semantic signal is `review`, a clean complete scan is `allow`, and incomplete coverage is `inconclusive` (never `allow`). `coverage` maps each scanned field to `true`, `"not_checked"` (the layer could not be inspected) or `"unavailable"` (an optional backend is missing); `coverage.hidden_html` is `{checked, nodes, chars, excluded, also_in_markdown, external_stylesheets, external_fetched, import_rules, imports_fetched}`. Under `strict`/`paranoid` the extractor reads same-origin linked stylesheets and one `@import` level, so a `display:none` class from a linked sheet is applied; `--no-stylesheets` disables that, and a cross-origin sheet is never fetched (it keeps the layer incomplete). `provenance` labels text taken from a hidden DOCX run, a hidden XLSX sheet, a PDF `3 Tr` layer, a comment or an OCR pass. `rule_catalog` is the first eight hex digits of the catalog file's SHA-256, so a finding is traceable to the rule set that produced it.
 
 `injection_findings` is a list of `{code, severity, confidence, span, snippet, context, field}`. `span` is a character range in the field named by `field` (original text, even after Unicode folding or inside a decoded payload), `severity` is `hard` or `soft`, and `context` is `direct`, `quote`, `example`, `documentation`, `translated` or `semantic`. Snippets are capped at 120 characters and credential-shaped values are replaced with `[redacted]`. Hard rules describe an action (forged system tag, secret exfiltration, `curl ... | sh`, `rm -rf /`); `--input-gate strict` withholds a body only when one matches. Soft rules describe override or role-swap language and never withhold on their own, because papers and security notes quote them. The scanner walks every textual field in overlapping windows, before `max_chars` truncation, and the first warning repeats up to three matching snippets. `--audit-log PATH` appends one JSON line per page (`ts`, `url`, `disposition`, `risk_score`, `codes`, scalar `coverage`) and never the body or a snippet.
 
@@ -245,7 +247,19 @@ python run.py --action scholar --source doi --query 10.1234/example.2025.0001
 | `scholar` | arXiv / Crossref / PubMed / DOI records |
 | `map` | page URLs from robots.txt and sitemaps |
 | `doctor` | dependency report: what is installed, what to install |
-| `eval-injection` | offline corpus metrics: rule precision/recall, disposition matrix, coverage; no network |
+| `eval-injection` | offline corpus metrics: rule precision/recall, disposition matrix, coverage; `--gates` adds a before/after matrix; no network |
+
+`eval-injection --gates off,mark,strict,paranoid` runs the frozen corpus under
+each policy and prints the before/after matrix: disposition accuracy, malicious
+bodies delivered, benign bodies withheld and incomplete scans delivered.
+`--semantic-model PATH` adds the operator's local ONNX classifier as an
+advisory signal; a soft hit can raise a record to `review`, never withhold
+under `strict`.
+
+`--engine auto` follows the query language: a Latin query asks Bing and
+DuckDuckGo, a mostly-CJK query asks 360, Sogou and the WeChat index.
+`--accept-language` (or `WEB_FORAGER_ACCEPT_LANGUAGE`) overrides the request
+header; without it the header follows the query language.
 
 | Exit code | Meaning (both modes unless overridden below) |
 |---|---|
@@ -257,6 +271,7 @@ python run.py --action scholar --source doi --query 10.1234/example.2025.0001
 | 6 | Playwright requested but unavailable |
 | 7 | PDF requested but `pypdf` unavailable |
 | 9 | verification or anti-bot page instead of content (`verification_required` in HTTP mode, `blocked` in browser mode) |
+| 11 | the action used its wall-clock budget and stopped; the result is partial (`budget_exhausted`) |
 | 130 | interrupted |
 
 Browser mode reuses that table and changes or adds only these codes:
@@ -270,6 +285,15 @@ Browser mode reuses that table and changes or adds only these codes:
 | 9 | `blocked`: an anti-bot or error interstitial replaced the page |
 
 `--agent` keeps these exit codes and prints a `{"ok":false,"error":{"code","message","hint"}}` envelope on stdout. `doctor` reports every dependency with its version or the command that installs it; a missing Playwright returns exit code 6, and a missing `pypdf` returns exit code 7.
+
+Every network action has a wall-clock budget: `fetch` 60 s, `research` 150 s,
+`surf` 180 s, `bili` 90 s, and so on. Pass `--budget SECONDS` to change it, or
+`--budget 0` to disable it. When the budget runs out the action returns a
+partial result with `budget_exhausted: true` instead of hanging; a last-resort
+fence stops the process at budget + 10 s (exit code 11) if the OS resolver
+itself is stuck. MCP calls use `WEB_FORAGER_TOOL_BUDGET` (default 150 s), and
+the server answers a call that outlives `WEB_FORAGER_TOOL_TIMEOUT` (default
+180 s) with a `tool_timeout` error so a stuck call never blocks later requests.
 
 ---
 
@@ -312,7 +336,7 @@ web-forager/
 │   ├── run.js                    CLI: eight read-only playbooks
 │   ├── mcp_server.js             MCP stdio server (4 browser tools)
 │   ├── lib/                      bridge backend, session, record, safety, selectors, robots, snapshot
-│   ├── playbooks/                bili-* / zhihu-dig / xhs-dig / search-dig / wechat-dig
+│   ├── playbooks/                bili-* / zhihu-dig / xhs-dig / search-dig / wechat-dig / page-read
 │   ├── bridges/                  optional Playwright reference bridge
 │   └── tests/                    fake backends, real-page snapshots, live smoke
 ├── SKILL.md                      Claude Code skill contract

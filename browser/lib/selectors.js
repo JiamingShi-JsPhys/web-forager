@@ -45,9 +45,12 @@ const WECHAT = {
   captchaUrl: /(appmsgcaptcha|wappoc|\/captcha|unhuman|antispider|\/verify)/i,
 };
 
-// Chinese login interstitials. Read as data: a match only means "the page is
-// asking for credentials", never that we should try to supply them.
-const LOGIN_WALL = /扫码登录|密码登录|登录后查看|登录后继续|请先登录|请登录后/;
+// Login interstitials, in the languages the public platforms use. Read as
+// data: a match only means "the page is asking for credentials", never that we
+// should try to supply them. Phrases are deliberately longer than a bare
+// "Log in" nav label so an ordinary header link is not misread as a wall.
+const LOGIN_WALL =
+  /扫码登录|密码登录|登录后查看|登录后继续|请先登录|请登录后|log ?in to (?:continue|see|view|read)|sign ?in to (?:continue|see|view|read)|you must (?:be )?logged in|anmelden, um|inicia sesión para|connectez-vous pour|accedi per|ログインして|로그인(?:이|이 필요| 후)|войдите, чтобы/i;
 
 // Anti-bot, rate-limit and error interstitials. Checked only when a playbook
 // found nothing, so ordinary pages that merely mention these words are safe.

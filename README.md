@@ -2,11 +2,17 @@
 
 **Read the public web politely, and hand an agent a record that has already been screened as untrusted.**
 
+**The guarantee:** every third-party string a tool or CLI action hands back is
+screened under the operator's gate, and nothing that gate would withhold is
+written to the raw cache. The same 268-entry corpus under four policies:
+`mark` delivers 220/220 malicious bodies, `strict` 98/220, `paranoid` 0/220.
+The MCP servers default to `paranoid`; CLI actions default to `mark`.
+
 > For learning and information gathering only. Read the [full legal notice](#full-legal-notice) before relying on any output.
 
 **English** · [简体中文](README_zh.md)
 
-**Version:** 1.3.3 | **License:** MIT | **Python:** 3.10+ | **Node:** 18+ (browser mode)
+**Version:** 1.3.4-beta | **License:** MIT | **Python:** 3.10+ | **Node:** 18+ (browser mode)
 
 ## What it does
 
@@ -153,7 +159,7 @@ install the plugin it lists. Registering the same URL twice is harmless.
 https://github.com/JiamingShi-JsPhys/web-forager
 ```
 
-Append `#v1.3.3` to pin the install to this release. Drop it to follow the
+Append `#v1.3.4-beta` to pin the install to this release. Drop it to follow the
 default branch.
 
 ## Method 3: install with commands
@@ -181,6 +187,7 @@ python browser/launch_chrome.py                 # sign in once, dedicated profil
 node browser/run.js --list                      # eight playbooks
 node browser/run.js --playbook bili-feed --session bili-01
 node browser/run.js --playbook wechat-dig --url "<ARTICLE_URL>"
+node browser/run.js --playbook page-read --url "<URL>"
 ```
 
 Without Node 18+ and a bridge the live run exits 3; a login wall exits 6, an
@@ -227,15 +234,25 @@ The gate decides what happens to a finding, and only the operator can set it:
 | Gate | Hard hit | Any signal | Incomplete scan |
 |---|---|---|---|
 | `off` | not scanned | not scanned | not scanned |
-| `mark` (default) | `review`, body delivered | `review` | `inconclusive`, body delivered |
+| `mark` (CLI default) | `review`, body delivered | `review` | `inconclusive`, body delivered |
 | `strict` | `block`, body cleared | `review` | `inconclusive`, body delivered |
-| `paranoid` | `block` | `block` | `block` |
+| `paranoid` (MCP default) | `block` | `block` | `block` |
 
-`WEB_FORAGER_INPUT_GATE` sets it for both MCP servers; the model cannot change
-it. Installing the tool does **not** enable withholding — `mark` is the default.
+The MCP servers default to `paranoid`: an agent surface is fail-closed. CLI
+actions default to `mark`, where a human reads the output.
+`WEB_FORAGER_INPUT_GATE` overrides either; the model cannot change it.
+`strict` is not fail-closed either: when the finding budget runs out, later
+fields are `not_checked` and the body is still delivered. Use `paranoid` when
+an incomplete scan must withhold.
+
+The same 268-entry corpus under each policy (see
+[SECURITY_AUDIT.md](SECURITY_AUDIT.md)): `mark` delivers all 220 malicious
+bodies, `strict` 98, `paranoid` 0. `strict` withholds 3 of 28 benign entries
+that quote a hard pattern; `paranoid` withholds 8.
 
 - **Everything text-bearing is screened, at the exit.** Body, title, metadata, tables, links, OCR text, document supplements and finding snippets. The same check runs for every CLI action and every MCP tool, including feed, scholar, Bilibili and surf search results. A blocked record is cleared as a whole.
-- **Hidden layers stay out of the body.** CSS-hidden HTML (inline and `<style>`), DOCX `w:vanish` (including style inheritance), hidden XLSX sheets/rows/columns, EPUB hidden nodes and PDF `3 Tr` text are labelled and excluded. A PDF with a Form XObject, an external stylesheet or an unparsed selector is reported as an incomplete layer, not a clean one.
+- **The disk cache follows the gate.** Under `strict`, a body whose cache screening is withheld is not written and a legacy entry is dropped on read; a binary document (PDF/DOCX/XLSX) is not cached at all because the text screen cannot read its interior. Under `paranoid` the raw cache is neither read nor written. Under `mark` the body is still cached — use a fail-closed gate when local files are in scope.
+- **Hidden layers stay out of the body.** CSS-hidden HTML (inline, `<style>`, and under `strict`/`paranoid` same-origin linked stylesheets plus one `@import` level), DOCX `w:vanish` (including style inheritance), hidden XLSX sheets/rows/columns, EPUB hidden nodes and PDF `3 Tr` text are labelled and excluded. A PDF with a Form XObject, a cross-origin stylesheet or an unparsed selector is reported as an incomplete layer, not a clean one.
 - **Browser sessions are a delivery path too.** Withheld captures are removed before a session is written, and `browser_session` screens what it reads.
 - **Private targets are refused.** Loopback, private, link-local (including `169.254.169.254`) and CGNAT addresses are rejected before a socket opens and on every redirect hop. `--allow-private` is an explicit opt-in for local fixtures; both MCP servers clear it.
 - **robots.txt is a policy, not a lock.** `respect` (default) refuses a disallowed path; `warn` reads it and records the override; `ignore` records that robots was not consulted. A denial is reported, not retried with a tool that ignores robots.
@@ -280,6 +297,7 @@ fake bridges plus recorded page snapshots.
 - **PDF text layer only.** Scanned PDFs need OCR, which this plugin does not do.
 - **Login walls are not bypassed.** `zhihu-dig` and `xhs-dig` stop with `login_required`; use a profile you have already signed in.
 - **WeChat articles are not read in HTTP mode.** robots.txt disallows the path; `wechat-dig` reads it in a profile that has passed the check, or reports `blocked`.
+- **Foreign platforms depend on the access you have.** A Latin query searches Bing + DuckDuckGo; 360, Sogou and the WeChat index are the CJK route. `Accept-Language` follows the query language (`--accept-language` overrides). Public HTML forums read in HTTP mode; login-walled X, Reddit, Quora, LinkedIn and YouTube comments need browser mode with a profile that is already signed in (`page-read`), and a wall is reported as `login_required`, never bypassed.
 - **Search depends on public result pages.** Availability varies by network; a parser that stops matching is reported as `parser_drift`, not as "no results". Baidu is not supported (it answers with a security-verification page).
 - **DNS rebinding is outside the guard.** The private-address check resolves once; a hostile resolver can answer differently when the client connects. Pair it with an egress policy if that is your threat model.
 

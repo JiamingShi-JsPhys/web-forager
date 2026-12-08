@@ -345,7 +345,7 @@ def test_auto_keeps_bing_for_latin_queries(monkeypatch) -> None:
         engine.search("reinforcement learning", config, fetcher=fetcher)
     finally:
         fetcher.close()
-    assert calls == ["360", "bing"]
+    assert calls == ["bing", "duckduckgo"]
 
 
 def test_chinese_query_never_falls_back_to_bing(monkeypatch) -> None:
@@ -393,7 +393,7 @@ def test_character_page_detection_needs_a_longer_query() -> None:
     assert not engine.looks_like_character_page("反逆向工程的方法 - CSDN", "反逆向工程 方法")
 
 
-def test_thin_auto_results_ask_one_more_engine(monkeypatch) -> None:
+def test_thin_latin_results_do_not_add_a_china_engine(monkeypatch) -> None:
     calls: list[str] = []
 
     def fake_search_one(name, query, config, limit, fetcher, pages=1):
@@ -416,8 +416,10 @@ def test_thin_auto_results_ask_one_more_engine(monkeypatch) -> None:
         results = engine.search("reinforcement learning", config, fetcher=fetcher)
     finally:
         fetcher.close()
-    assert calls == ["360", "bing", "sogou"]
-    assert any(item["source"] == "sogou" for item in results)
+    assert calls == ["bing", "duckduckgo"]
+    assert "360" not in calls
+    assert "sogou" not in calls
+    assert any(item["source"] == "duckduckgo" for item in results)
 
 
 def test_a_full_auto_answer_does_not_ask_a_third_engine(monkeypatch) -> None:
@@ -428,7 +430,7 @@ def test_a_full_auto_answer_does_not_ask_a_third_engine(monkeypatch) -> None:
         engine.search("reinforcement learning", config, fetcher=fetcher)
     finally:
         fetcher.close()
-    assert calls == ["360", "bing"]
+    assert calls == ["bing", "duckduckgo"]
 
 
 def test_dedupe_drops_garbled_titles() -> None:

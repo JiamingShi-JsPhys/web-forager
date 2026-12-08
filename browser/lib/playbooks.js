@@ -9,6 +9,7 @@ const playbooks = {
   "xhs-dig": require("../playbooks/xhs-dig"),
   "search-dig": require("../playbooks/search-dig"),
   "wechat-dig": require("../playbooks/wechat-dig"),
+  "page-read": require("../playbooks/page-read"),
 };
 
 function getPlaybook(name) {

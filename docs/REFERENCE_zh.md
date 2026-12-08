@@ -13,7 +13,7 @@
 
 HTTP 工具：`web_fetch`、`web_search`、`web_research`、`web_surf`、`web_scholar`、`web_map`、`web_bilibili`、`web_doctor`、`web_find`、`web_feed`。浏览器工具：`browser_list`、`browser_run`、`browser_session`、`browser_doctor`。
 
-MCP 调用始终只读，并保持目标页边界：没有任何工具参数能改 `respect_robots`、`robots_policy`、`input_gate`、代理、浏览器桥命令或写开关，本地文件 `clean` 动作也不对 MCP 暴露。搜索引擎与学术查询接口有单独的用户级策略（命令行 `--query-robots`，服务进程环境变量 `WEB_FORAGER_QUERY_ROBOTS`），默认 `warn`：会读取被禁止的查询路径，并在引擎报告里写明这次覆盖；`respect` 会拒绝。模型无法通过工具调用改变它。启动 MCP 服务的操作员可以为目标页设置 `WEB_FORAGER_ROBOTS_POLICY=warn`（或 `ignore`）；默认仍是 `respect`，每条被覆盖的记录仍会写 `compliance.robots_overridden: true`。模型既不能设置这个变量，也不能通过参数传入。
+MCP 调用始终只读，并保持目标页边界：没有任何工具参数能改 `respect_robots`、`robots_policy`、`input_gate`、代理、浏览器桥命令或写开关，本地文件 `clean` 动作也不对 MCP 暴露。输入门是操作员设置（`WEB_FORAGER_INPUT_GATE`），永远不是工具参数：两个 MCP 服务默认 `paranoid`，CLI 动作默认 `mark`。搜索引擎与学术查询接口有单独的用户级策略（命令行 `--query-robots`，服务进程环境变量 `WEB_FORAGER_QUERY_ROBOTS`），默认 `warn`：会读取被禁止的查询路径，并在引擎报告里写明这次覆盖；`respect` 会拒绝。模型无法通过工具调用改变它。启动 MCP 服务的操作员可以为目标页设置 `WEB_FORAGER_ROBOTS_POLICY=warn`（或 `ignore`）；默认仍是 `respect`，每条被覆盖的记录仍会写 `compliance.robots_overridden: true`。模型既不能设置这个变量，也不能通过参数传入。
 
 </details>
 
@@ -39,6 +39,7 @@ node browser/run.js --doctor
 node browser/run.js --playbook bili-feed --session bili-01 --max-items 8 --agent
 node browser/run.js --playbook zhihu-dig --query "强化学习" --agent
 node browser/run.js --playbook wechat-dig --url "https://mp.weixin.qq.com/s/..." --agent
+node browser/run.js --playbook page-read --url "https://example.org/post" --agent
 ```
 
 | 剧本 | 作用 | 需要 |
@@ -51,6 +52,7 @@ node browser/run.js --playbook wechat-dig --url "https://mp.weixin.qq.com/s/..."
 | `xhs-dig` | 搜小红书公开笔记、排序 `/explore` 链接、捕捉一条 | `--query` |
 | `search-dig` | 搜 B 站、排序卡片、打开最佳未见结果 | `--query` |
 | `wechat-dig` | 单篇公众号文章；遇到环境校验页就如实报告，不把错误页当正文 | `--url` |
+| `page-read` | 在配置好的浏览器里读取任意 http(s) 页面；登录墙报 `login_required` | `--url` |
 
 公众号是 HTTP 模式唯一走不完的一类：`mp.weixin.qq.com` 在 robots.txt 里禁止 `/s`，即使加 `--robots-policy warn`，文章 URL 也会返回「环境异常」或跳转到验证码页，而不是正文；HTTP 记录会写成 `verification_required`（退出码 9），不会把错误页当成内容交出去。B 站视频页同样会检查：遇到 `验证码_哔哩哔哩` 拦截页时返回 `verification_required`（退出码 9），不会交出一条标题为空、统计为空的假记录。`wechat-dig` 在真实浏览器配置里打开同一个 URL：该配置已通过微信校验时能读到正文，没通过时报告 `blocked`，不会去解验证码。
 
@@ -136,7 +138,7 @@ python run.py --action bili --mode feed --max-items 10
 
 `render_fallback` 为 `true` 表示服务器只返回了极小的脚本壳，HTTP 模式在抽取前用 Playwright 重渲染了一次。`fetch --query` 每次最多允许两次这样的重渲染，每次会多花数秒。
 
-`security` 为 `{trust, scan_status, risk_level, risk_score, disposition, gate, rule_catalog, findings, coverage, provenance}`。`scan_status` 是 `completed`、`partial` 或 `skipped`；`disposition` 是 `allow`、`review`、`block` 或 `inconclusive`，由规则决定而非 `risk_score`：`--input-gate strict` 下硬命中为 `block`，硬命中或任何软/编码/隐藏/语义信号为 `review`，完整且干净的扫描为 `allow`，覆盖不完整为 `inconclusive`（绝不是 `allow`）。`coverage` 把每个被扫字段映射为 `true`、`"not_checked"`（该层无法检查）或 `"unavailable"`（可选后端缺失）；`coverage.hidden_html` 为 `{checked, nodes, chars, excluded, also_in_markdown}`。`provenance` 标明文本来自隐藏 DOCX run、隐藏 XLSX 工作表、PDF `3 Tr` 图层、批注或 OCR。`rule_catalog` 是规则目录文件 SHA-256 的前 8 位十六进制，可据此回溯具体规则集。
+`security` 为 `{trust, scan_status, risk_level, risk_score, disposition, gate, rule_catalog, findings, coverage, provenance}`。`scan_status` 是 `completed`、`partial` 或 `skipped`；`disposition` 是 `allow`、`review`、`block` 或 `inconclusive`，由规则决定而非 `risk_score`：`--input-gate strict` 下硬命中为 `block`，硬命中或任何软/编码/隐藏/语义信号为 `review`，完整且干净的扫描为 `allow`，覆盖不完整为 `inconclusive`（绝不是 `allow`）。`coverage` 把每个被扫字段映射为 `true`、`"not_checked"`（该层无法检查）或 `"unavailable"`（可选后端缺失）；`coverage.hidden_html` 为 `{checked, nodes, chars, excluded, also_in_markdown, external_stylesheets, external_fetched, import_rules, imports_fetched}`。`strict`/`paranoid` 下会读取同源外链样式表与一层 `@import`，因此外链样式里的 `display:none` 类会生效；`--no-stylesheets` 关闭该行为，跨域样式表始终不抓取（该层保持不完整）。`provenance` 标明文本来自隐藏 DOCX run、隐藏 XLSX 工作表、PDF `3 Tr` 图层、批注或 OCR。`rule_catalog` 是规则目录文件 SHA-256 的前 8 位十六进制，可据此回溯具体规则集。
 
 `injection_findings` 是一个列表，每项包含 `{code, severity, confidence, span, snippet, context, field}`。`span` 是 `field` 所指字段里的字符区间（即使经过 Unicode 折叠或位于解码载荷内，也索引原文），`severity` 为 `hard` 或 `soft`，`context` 为 `direct`、`quote`、`example`、`documentation`、`translated` 或 `semantic`。片段最多 120 字符，凭据形态替换为 `[redacted]`。硬规则描述具体动作（伪造 system 标签、外传密钥、`curl ... | sh`、`rm -rf /`），只有命中硬规则时 `--input-gate strict` 才扣留正文；软规则是“忽略之前的指令”和角色切换，只报告、不扣留，因为论文与安全文章会合法引用它们。扫描用重叠窗口覆盖每个文本字段，发生在 `max_chars` 截断之前；`warnings` 第一条会重复最多三条命中片段。`--audit-log PATH` 每页追加一行 JSON（`ts`、`url`、`disposition`、`risk_score`、`codes`、标量 `coverage`），不含正文与片段。
 
@@ -239,7 +241,16 @@ python run.py --action scholar --source doi --query 10.1234/example.2025.0001
 | `scholar` | arXiv / Crossref / PubMed / DOI 记录 |
 | `map` | 从 robots.txt 与 sitemap 发现页面 URL |
 | `doctor` | 依赖自检：装了什么，该装什么 |
-| `eval-injection` | 离线语料评测：规则精确率/召回率、处置矩阵、覆盖率；不出网 |
+| `eval-injection` | 离线语料评测：规则精确率/召回率、处置矩阵、覆盖率；`--gates` 额外输出前后对照矩阵；不出网 |
+
+`eval-injection --gates off,mark,strict,paranoid` 会在每档策略下重跑同一份冻结语料，
+输出前后对照矩阵：处置准确率、恶意正文交付数、良性正文扣留数、扫描不完整交付数。
+`--semantic-model PATH` 把操作员本地的 ONNX 分类器作为咨询信号接入；软命中最多把记录升到
+`review`，在 `strict` 下不会因此扣留。
+
+`--engine auto` 跟随查询语言：拉丁查询询问 Bing 与 DuckDuckGo，以中文为主的查询询问
+360、搜狗与微信索引。`--accept-language`（或 `WEB_FORAGER_ACCEPT_LANGUAGE`）覆盖请求头；
+不设置时，请求头跟随查询语言。
 
 | 退出码 | 含义（未在下表改写的，两种模式相同） |
 |---|---|
@@ -251,6 +262,7 @@ python run.py --action scholar --source doi --query 10.1234/example.2025.0001
 | 6 | 请求了 Playwright 但不可用 |
 | 7 | 处理 PDF 但 `pypdf` 不可用 |
 | 9 | 返回的是验证页或反爬页而不是内容（HTTP 模式为 `verification_required`，浏览器模式为 `blocked`） |
+| 11 | 动作耗尽 wall-clock 预算后停止；结果是部分结果（`budget_exhausted`） |
 | 130 | 被中断 |
 
 浏览器模式沿用这张表，只改写或新增以下含义：
@@ -264,6 +276,8 @@ python run.py --action scholar --source doi --query 10.1234/example.2025.0001
 | 9 | `blocked`：页面被反爬或错误页替换 |
 
 `--agent` 保留这些退出码，并在 stdout 输出 `{"ok":false,"error":{"code","message","hint"}}` 信封。`doctor` 逐项报告依赖的版本或安装命令；缺 Playwright 返回退出码 6，缺 `pypdf` 返回退出码 7。
+
+每个联网动作都有 wall-clock 预算：`fetch` 60 秒、`research` 150 秒、`surf` 180 秒、`bili` 90 秒，其余类推。用 `--budget 秒数` 修改，`--budget 0` 关闭。预算耗尽时返回带 `budget_exhausted: true` 的部分结果，而不是挂住；如果连操作系统的 DNS 都卡住，最后的保底定时器会在「预算 + 10 秒」停止进程并返回退出码 11。MCP 调用使用 `WEB_FORAGER_TOOL_BUDGET`（默认 150 秒），超过 `WEB_FORAGER_TOOL_TIMEOUT`（默认 180 秒）的调用由服务器直接答复 `tool_timeout`，不会阻塞后续请求。
 
 ---
 
@@ -306,7 +320,7 @@ web-forager/
 │   ├── run.js                    CLI：八个只读剧本
 │   ├── mcp_server.js             MCP stdio 服务（4 个浏览器工具）
 │   ├── lib/                      桥后端、会话、记录、安全门禁、选择器、robots、快照
-│   ├── playbooks/                bili-* / zhihu-dig / xhs-dig / search-dig / wechat-dig
+│   ├── playbooks/                bili-* / zhihu-dig / xhs-dig / search-dig / wechat-dig / page-read
 │   ├── bridges/                  可选 Playwright 参考桥
 │   └── tests/                    假后端、真实页面快照、live 冒烟
 ├── SKILL.md                      Claude Code 技能契约

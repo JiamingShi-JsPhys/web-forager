@@ -10,7 +10,7 @@ def test_config_never_lets_an_mcp_caller_relax_the_boundary() -> None:
     assert mcp_server._config({}).respect_robots is True
     assert mcp_server._config({"respect_robots": False}).respect_robots is True
     assert mcp_server._config({"robots_policy": "ignore"}).robots_policy == "respect"
-    assert mcp_server._config({"input_gate": "off"}).input_gate == "mark"
+    assert mcp_server._config({"input_gate": "off"}).input_gate == "paranoid"
     assert mcp_server._config({"proxy": "http://127.0.0.1:1"}).proxy == ""
 
 

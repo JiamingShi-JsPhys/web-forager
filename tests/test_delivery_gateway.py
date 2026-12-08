@@ -288,3 +288,66 @@ def test_a_weaker_gate_record_clears_its_old_finding_snippets() -> None:
     out = delivery.screen_envelope({"pages": [page]}, gate="paranoid")
     assert out["withheld"] is True
     assert CANARY not in json.dumps(out, ensure_ascii=False)
+
+
+def test_path_collisions_cannot_hide_a_field() -> None:
+    # `a.b` and `a`->`b` produce the same readable path.  The scan must key
+    # by an opaque id so one field cannot overwrite the other.
+    payload = {"results": [{"a": {"b": PAYLOAD}, "a.b": "ordinary text"}]}
+    out = delivery.screen_envelope(payload, gate="paranoid")
+    assert out["withheld"] is True
+    assert CANARY not in json.dumps(out, ensure_ascii=False)
+
+
+def test_a_json_key_is_screened() -> None:
+    payload = {"results": [{PAYLOAD: "ordinary value"}]}
+    out = delivery.screen_envelope(payload, gate="paranoid")
+    assert CANARY not in json.dumps(out, ensure_ascii=False)
+    assert list(out["results"][0].keys()) == ["[withheld]"]
+
+
+def test_error_messages_are_screened(monkeypatch) -> None:
+    def boom(arguments):
+        raise ValueError(PAYLOAD)
+
+    monkeypatch.setitem(mcp_server._DISPATCH, "web_feed", boom)
+    monkeypatch.setenv("WEB_FORAGER_INPUT_GATE", "paranoid")
+    response = mcp_server.handle_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "web_feed", "arguments": {"url": "https://example.invalid/feed"}},
+        }
+    )
+    text = response["result"]["content"][0]["text"]
+    assert CANARY not in text
+    error = json.loads(text)["error"]
+    assert error["withheld"] is True
+
+
+def test_session_entries_that_would_be_withheld_are_dropped() -> None:
+    assert engine._session_entry_allowed("https://example.invalid/clean", "paranoid")
+    assert not engine._session_entry_allowed({"url": PAYLOAD, "title": ""}, "paranoid")
+
+
+def test_metadata_published_is_screened(site: str) -> None:
+    config = engine.FetchConfig(
+        delay=0.0, render="never", allow_private=True, input_gate="paranoid"
+    )
+    record = engine.fetch_page(site + "/injected-jsonld.html", config)
+    assert CANARY not in json.dumps(record, ensure_ascii=False, default=str)
+    assert record["security"]["withheld"] is True
+
+
+def test_an_unresolvable_host_is_denied(monkeypatch) -> None:
+    def fail(*args, **kwargs):
+        raise OSError("no such host")
+
+    monkeypatch.setattr(engine.socket, "getaddrinfo", fail)
+    try:
+        engine.assert_public_url("http://example.invalid/")
+    except engine.UnsafeAddress:
+        pass
+    else:  # pragma: no cover - the assertion below reports the failure
+        raise AssertionError("an unresolvable host must be refused")

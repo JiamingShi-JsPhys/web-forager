@@ -1,0 +1,135 @@
+"""Wall-clock budgets: a tool call must stop, not hang, when time runs out.
+
+A search fans out across engines, redirects and retry/back-off sleeps.  Without
+an absolute deadline one slow origin held an MCP tool call open for half an
+hour.  These tests pin the three halves of the fix: the HTTP client refuses to
+start past the deadline, research returns an explicit partial result, and the
+MCP server answers the caller itself when a worker overruns.
+"""
+
+from __future__ import annotations
+
+import json
+import time
+
+import pytest
+
+import mcp_server
+import run
+from scripts import engine, research
+
+
+def _expired() -> engine.FetchConfig:
+    return engine.FetchConfig(
+        delay=0.0, timeout=5.0, deadline=time.monotonic() - 1.0
+    )
+
+
+def test_a_fetch_with_no_budget_left_never_touches_the_network():
+    fetcher = engine.HttpFetcher(_expired())
+    try:
+        with pytest.raises(engine.BudgetExceeded):
+            fetcher.fetch("http://127.0.0.1:1/never")
+    finally:
+        fetcher.close()
+
+
+def test_research_returns_an_explicit_empty_result_when_time_is_gone():
+    result = research.research("prompt injection defenses", _expired())
+    assert result["evidence"] == []
+    assert result["budget_exhausted"] is True
+    assert result["answerability"]["level"] == "none"
+    assert result["answerability"]["diagnosis"] == "budget_exhausted"
+    assert any("wall-clock" in warning for warning in result["warnings"])
+
+
+def test_an_unrelated_pool_is_not_fetched(monkeypatch):
+    """Rows the engine itself ranked as off-topic must not become focus reads."""
+
+    def fake_search(query, config, **kwargs):
+        return [
+            {
+                "title": "RC beam-column joints",
+                "url": "https://example.org/concrete",
+                "snippet": "reinforcement techniques for monolithic joints",
+                "relevance": 0.0,
+                "authority_tier": "academic",
+            }
+        ]
+
+    def explode(*args, **kwargs):
+        raise AssertionError("an unrelated row must not be fetched")
+
+    monkeypatch.setattr(engine, "search", fake_search)
+    monkeypatch.setattr(engine, "fetch_page", explode)
+    monkeypatch.setattr(engine, "search_quality", lambda *a, **k: {"relevant": 0})
+
+    result = research.research(
+        "zzzqx unrelated topic",
+        engine.FetchConfig(delay=0.0, timeout=5.0),
+    )
+    assert result["evidence"] == []
+    assert result["seeds"] == []
+
+
+def test_mcp_watchdog_answers_when_a_tool_hangs(monkeypatch):
+    def slow(request):
+        time.sleep(0.5)
+        return {"jsonrpc": "2.0", "id": request.get("id"), "result": {}}
+
+    monkeypatch.setattr(mcp_server, "handle_request", slow)
+    monkeypatch.setenv("WEB_FORAGER_TOOL_TIMEOUT", "0.05")
+    request = {
+        "jsonrpc": "2.0",
+        "id": 7,
+        "method": "tools/call",
+        "params": {"name": "web_fetch", "arguments": {}},
+    }
+
+    started = time.monotonic()
+    response = mcp_server._handle_with_budget(request)
+    elapsed = time.monotonic() - started
+
+    assert elapsed < 0.4
+    assert response["id"] == 7
+    assert response["result"]["isError"] is True
+    payload = json.loads(response["result"]["content"][0]["text"])
+    assert payload["error"]["code"] == "tool_timeout"
+
+
+def test_a_trickling_body_stops_at_the_deadline():
+    """A server that sends one byte per read defeats a per-read timeout."""
+
+    class Trickle:
+        def iter_content(self, chunk_size=65_536):
+            yield b"a" * 10
+            time.sleep(0.01)
+            yield b"b" * 10
+
+    with pytest.raises(engine.BudgetExceeded):
+        engine._read_at_most(Trickle(), 1024, time.monotonic() - 0.001)
+
+
+def test_a_bounded_read_stops_at_the_byte_limit():
+    class Trickle:
+        def iter_content(self, chunk_size=65_536):
+            yield b"a" * 10
+            yield b"b" * 10
+            yield b"c" * 10
+
+    raw = engine._read_at_most(Trickle(), 25, time.monotonic() + 5)
+    assert raw == b"a" * 10 + b"b" * 10 + b"c" * 5
+
+
+def test_cli_config_carries_a_deadline():
+    parser = run.build_parser()
+    args = parser.parse_args(
+        ["--action", "fetch", "--url", "https://example.org", "--budget", "5"]
+    )
+    config = run.build_config(args)
+    assert config.deadline > time.monotonic()
+
+    off = parser.parse_args(
+        ["--action", "fetch", "--url", "https://example.org", "--budget", "0"]
+    )
+    assert run.build_config(off).deadline == 0.0

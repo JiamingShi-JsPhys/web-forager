@@ -795,11 +795,17 @@ def _flatten(value: Any) -> str:
 
 
 def metadata_text(metadata: dict[str, Any] | None) -> dict[str, str]:
-    """Textual metadata values that a caller can read, keyed by field name."""
+    """Every textual metadata value a caller can read.
+
+    The old allowlist covered abstracts and descriptions but not fields such
+    as ``published``, ``modified`` or ``canonical_url``, which can be taken
+    straight from a page's JSON-LD or a redirect.  A record must not be
+    stamped "screened" while one of its delivered fields was never read.
+    """
 
     fields: dict[str, str] = {}
-    for key in METADATA_TEXT_KEYS:
-        text = _flatten((metadata or {}).get(key))
+    for key, value in (metadata or {}).items():
+        text = _flatten(value)
         if text.strip():
             fields[f"metadata.{key}"] = text
     return fields
@@ -837,30 +843,59 @@ _HIDDEN_STYLE = re.compile(
 _CSS_BLOCK = re.compile(r"([^{}]+)\{([^{}]*)\}", re.S)
 
 
-def _css_hidden_elements(soup: Any, stats: dict[str, int] | None = None) -> set[Any]:
+_CSS_COMMENT = re.compile(r"/\*.*?\*/", re.S)
+
+
+def _strip_css_comments(css: str) -> str:
+    """A browser ignores comments inside a declaration; so must the screen."""
+
+    return _CSS_COMMENT.sub("", css or "")
+
+
+def _css_hidden_elements(
+    soup: Any, stats: dict[str, int] | None = None, extra_css: str = ""
+) -> list[Any]:
     """Elements hidden by a ``<style>`` rule the parser can resolve.
 
-    This covers simple, class, id and descendant selectors that soupsieve can
-    match.  It cannot see an external stylesheet (that needs a renderer); the
-    hidden-HTML report counts those links instead of claiming they were read.
-    A selector soupsieve cannot parse is counted in ``stats`` for the same
-    reason: the page was not fully accounted for.
+    ``extra_css`` is stylesheet text the caller fetched from a same-origin
+    ``<link rel="stylesheet">`` (and one level of ``@import``).  Without it the
+    style layer is only the inline ``<style>`` blocks.  This covers simple,
+    class, id and descendant selectors that soupsieve can match.  It cannot see
+    a cross-origin stylesheet (that needs a renderer or a third-party request);
+    those are counted in ``stats`` instead of being claimed as read.  A selector
+    soupsieve cannot parse is counted for the same reason: the page was not
+    fully accounted for.
+
+    The result is a list, not a set: a BeautifulSoup ``Tag`` hashes by
+    serializing its whole subtree, so putting tags in a set turns every
+    membership test into an expensive pretty-print.  Callers index by ``id()``.
     """
 
-    selectors: list[str] = []
+    css_texts: list[str] = []
     for style in soup.find_all("style"):
-        css = style.string if style.string is not None else style.get_text()
-        for match in _CSS_BLOCK.finditer(css or ""):
+        css_texts.append(
+            _strip_css_comments(
+                style.string if style.string is not None else style.get_text()
+            )
+        )
+    if extra_css:
+        css_texts.append(_strip_css_comments(extra_css))
+
+    selectors: list[str] = []
+    for css in css_texts:
+        if stats is not None:
+            stats["imports"] = stats.get("imports", 0) + css.lower().count("@import")
+        for match in _CSS_BLOCK.finditer(css):
             if not _HIDDEN_STYLE.search(match.group(2)):
                 continue
             for part in match.group(1).split(","):
                 selector = part.strip()
                 if selector and not selector.startswith("@"):
                     selectors.append(selector)
-    elements: set[Any] = set()
+    elements: list[Any] = []
     for selector in selectors:
         try:
-            elements.update(soup.select(selector))
+            elements.extend(soup.select(selector))
         except Exception:
             # A selector soupsieve cannot parse is skipped; it is recorded so
             # the report does not claim the style layer was fully read.
@@ -878,6 +913,7 @@ def strip_hidden_html(
     html: str,
     *,
     max_elements: int = MAX_HIDDEN_SCAN_ELEMENTS,
+    extra_css: str = "",
 ) -> str:
     """Remove hidden nodes before extraction.
 
@@ -896,19 +932,21 @@ def strip_hidden_html(
         return html
 
     soup = BeautifulSoup(html, "html.parser")
-    css_hidden = _css_hidden_elements(soup)
+    css_hidden = {
+        id(element) for element in _css_hidden_elements(soup, extra_css=extra_css)
+    }
     removed = 0
     for index, element in enumerate(list(soup.find_all(True))):
         if index >= max_elements:
             break
         if getattr(element, "decomposed", False):
             continue
-        style = str(element.get("style") or "")
+        style = _strip_css_comments(str(element.get("style") or ""))
         hidden = (
             element.has_attr("hidden")
             or str(element.get("aria-hidden", "")).lower() == "true"
             or bool(_HIDDEN_STYLE.search(style))
-            or element in css_hidden
+            or id(element) in css_hidden
         )
         if not hidden:
             continue
@@ -922,6 +960,9 @@ def hidden_html(
     markdown: str,
     *,
     max_elements: int = MAX_HIDDEN_SCAN_ELEMENTS,
+    extra_css: str = "",
+    external_fetched: int = 0,
+    imports_fetched: int = 0,
 ) -> dict[str, Any]:
     """Count hidden HTML text that the extractor did *not* deliver.
 
@@ -939,7 +980,10 @@ def hidden_html(
         "excluded": 0,
         "also_in_markdown": 0,
         "external_stylesheets": 0,
+        "external_fetched": 0,
         "unparsed_selectors": 0,
+        "import_rules": 0,
+        "imports_fetched": 0,
     }
     if not html or len(html) > MAX_HIDDEN_SCAN_CHARS:
         return report
@@ -950,36 +994,45 @@ def hidden_html(
 
     soup = BeautifulSoup(html, "html.parser")
     css_stats: dict[str, int] = {}
-    css_hidden = _css_hidden_elements(soup, css_stats)
+    css_hidden = {
+        id(element)
+        for element in _css_hidden_elements(soup, css_stats, extra_css=extra_css)
+    }
     report["unparsed_selectors"] = css_stats.get("unparsed_selectors", 0)
-    report["external_stylesheets"] = sum(
+    report["import_rules"] = css_stats.get("imports", 0)
+    links = sum(
         1
         for link in soup.find_all("link")
         if "stylesheet" in [str(item).lower() for item in (link.get("rel") or [])]
     )
+    report["external_fetched"] = max(0, int(external_fetched))
+    # Only a stylesheet the caller actually read counts as covered; a
+    # cross-origin or failed one stays in this number and keeps `checked` false.
+    report["external_stylesheets"] = max(0, links - report["external_fetched"])
+    report["imports_fetched"] = max(0, int(imports_fetched))
     compact_markdown = re.sub(r"\s+", "", markdown or "")
-    counted: set[Any] = set()
+    counted: set[int] = set()
     for index, element in enumerate(soup.find_all(True)):
         if index >= max_elements:
             # The element budget stopped the walk: text beyond it was never
             # inspected, so this report must not claim the page was clean.
             report["truncated"] = True
             break
-        if any(parent in counted for parent in element.parents):
+        if any(id(parent) in counted for parent in element.parents):
             continue
-        style = str(element.get("style") or "")
+        style = _strip_css_comments(str(element.get("style") or ""))
         hidden = (
             element.has_attr("hidden")
             or str(element.get("aria-hidden", "")).lower() == "true"
             or bool(_HIDDEN_STYLE.search(style))
-            or element in css_hidden
+            or id(element) in css_hidden
         )
         if not hidden:
             continue
         text = " ".join(element.get_text(" ", strip=True).split())
         if not text:
             continue
-        counted.add(element)
+        counted.add(id(element))
         report["nodes"] += 1
         report["chars"] += len(text)
         if compact_markdown and re.sub(r"\s+", "", text) in compact_markdown:
@@ -994,6 +1047,7 @@ def hidden_html(
         not report["truncated"]
         and not report["external_stylesheets"]
         and not report["unparsed_selectors"]
+        and report["import_rules"] <= report["imports_fetched"]
     )
     return report
 

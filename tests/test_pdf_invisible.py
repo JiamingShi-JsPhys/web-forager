@@ -163,3 +163,45 @@ def test_form_xobject_makes_the_hidden_layer_incomplete():
     assert document["invisible_coverage"]["form_xobjects"] == 1
     assert document["invisible_checked"] is False
     assert any("Form XObject" in warning for warning in document["warnings"])
+
+
+def build_pdf_with_alpha_zero(stream: bytes) -> bytes:
+    """A one-page PDF whose resources define a fully transparent fill state."""
+
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        (
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+            b"/Contents 4 0 R /Resources << /Font << /F1 5 0 R >> "
+            b"/ExtGState << /GS1 << /ca 0 /CA 0 >> >> >> >>"
+        ),
+        b"<< /Length " + str(len(stream)).encode() + b" >>\nstream\n" + stream + b"\nendstream",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    ]
+    out = bytearray(b"%PDF-1.4\n")
+    offsets: list[int] = []
+    for index, body in enumerate(objects, start=1):
+        offsets.append(len(out))
+        out += f"{index} 0 obj\n".encode() + body + b"\nendobj\n"
+    xref_at = len(out)
+    out += f"xref\n0 {len(objects) + 1}\n".encode()
+    out += b"0000000000 65535 f \n"
+    for offset in offsets:
+        out += f"{offset:010d} 00000 n \n".encode()
+    out += (
+        f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\n"
+        f"startxref\n{xref_at}\n%%EOF\n"
+    ).encode()
+    return bytes(out)
+
+
+def test_alpha_zero_makes_the_hidden_layer_incomplete():
+    document = pdf.extract(
+        build_pdf_with_alpha_zero(
+            b"BT /GS1 gs 0 Tr 72 720 Td (hidden via alpha) Tj ET"
+        )
+    )
+    assert document["invisible_coverage"]["alpha_zero_states"] == 1
+    assert document["invisible_checked"] is False
+    assert any("alpha" in warning for warning in document["warnings"])

@@ -53,7 +53,7 @@ from bs4.element import NavigableString, Tag
 
 from . import delivery, untrusted
 
-__version__ = "1.3.3"
+__version__ = "1.3.4-beta"
 
 DEFAULT_USER_AGENT = (
     f"WebForager/{__version__} (Information Gathering; "
@@ -131,6 +131,17 @@ class PdfExtractionError(WebForagerError):
 
 class ProhibitedQuery(WebForagerError):
     """The query asks to identify a private person and is refused."""
+
+
+class BudgetExceeded(WebForagerError):
+    """The action used its whole wall-clock budget and stopped.
+
+    A search can fan out across several engines, redirects and retry/back-off
+    sleeps; without an absolute deadline one slow origin can hold a tool call
+    open far past the point where the caller would rather have a partial
+    answer.  The entry points set ``FetchConfig.deadline``; every request is
+    clamped to the time left.
+    """
 
 
 def parse_xml(text: str) -> ET.Element:
@@ -211,6 +222,14 @@ def _semantic_url_from_env() -> str:
     return os.environ.get("WEB_FORAGER_SEMANTIC_URL", "").strip()
 
 
+def _accept_language_from_env() -> str:
+    return os.environ.get("WEB_FORAGER_ACCEPT_LANGUAGE", "").strip()
+
+
+DEFAULT_ACCEPT_LANGUAGE = "en-US,en;q=0.9,zh-CN;q=0.8"
+CJK_ACCEPT_LANGUAGE = "zh-CN,zh;q=0.9,en;q=0.8"
+
+
 @dataclass
 class FetchConfig:
     """Runtime knobs for one CLI invocation."""
@@ -264,6 +283,18 @@ class FetchConfig:
     # parameters.
     semantic_model: str = ""
     semantic_url: str = ""
+    # Absolute ``time.monotonic()`` deadline for the whole action, set by the
+    # entry point.  0 means no wall-clock budget.  Every request is clamped to
+    # the time left, so a trickling origin or a long retry/back-off chain
+    # cannot hold a tool call open past the action's budget.
+    deadline: float = 0.0
+    # Fetch same-origin <link rel="stylesheet"> (and one @import level) so the
+    # hidden-CSS layer can be checked instead of reported incomplete.  Only
+    # consulted under strict/paranoid; mark/off skip the extra requests.
+    fetch_stylesheets: bool = True
+    # Accept-Language for every request in this action.  Empty means "follow
+    # the query language" at the entry point (see accept_language_for_query).
+    accept_language: str = ""
 
     @property
     def effective_robots_policy(self) -> str:
@@ -293,6 +324,8 @@ class FetchConfig:
             )
         if self.timeout <= 0:
             raise ValueError("timeout must be positive")
+        if self.deadline < 0:
+            raise ValueError("deadline must be >= 0")
         if self.delay < 0:
             raise ValueError("delay must be >= 0")
         if self.max_chars < 0:
@@ -472,6 +505,39 @@ def _host_is_local_name(host: str) -> bool:
     )
 
 
+_DNS_TIMEOUT_SECONDS = 5.0
+
+
+def _resolve_public_host(host: str, port: int) -> list[Any]:
+    """Resolve a hostname with a hard timeout.
+
+    ``socket.getaddrinfo`` has no timeout of its own; on Windows a bad resolver
+    can block a request for minutes.  Resolve in a daemon thread and give up
+    after ``_DNS_TIMEOUT_SECONDS`` so the SSRF guard itself cannot hang.  A
+    name that fails here is denied rather than handed to the HTTP client's
+    second, unseen resolver.
+    """
+
+    box: dict[str, Any] = {}
+
+    def work() -> None:
+        try:
+            box["infos"] = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        except BaseException as exc:  # reported by the caller
+            box["error"] = exc
+
+    worker = threading.Thread(target=work, daemon=True)
+    worker.start()
+    worker.join(_DNS_TIMEOUT_SECONDS)
+    if worker.is_alive():
+        raise UnsafeAddress(
+            f"DNS for {host} did not answer within {_DNS_TIMEOUT_SECONDS:g}s"
+        )
+    if "error" in box:
+        raise UnsafeAddress(f"cannot resolve {host}: {box['error']}")
+    return list(box.get("infos") or [])
+
+
 def assert_public_url(url: str, *, allow_private: bool = False) -> None:
     """Refuse URLs that resolve to this machine, the LAN or a metadata service.
 
@@ -507,9 +573,9 @@ def assert_public_url(url: str, *, allow_private: bool = False) -> None:
         return
 
     try:
-        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-    except OSError:
-        return  # unresolvable: the HTTP client reports the failure
+        infos = _resolve_public_host(host, port)
+    except UnsafeAddress:
+        raise
     for info in infos:
         address = str(info[4][0])
         try:
@@ -520,6 +586,28 @@ def assert_public_url(url: str, *, allow_private: bool = False) -> None:
             raise UnsafeAddress(f"refusing {host}: it resolves to {address}")
 
 
+def _read_at_most(
+    response: requests.Response, limit: int, deadline: float = 0.0
+) -> bytes:
+    """Read at most ``limit`` bytes, stopping at an absolute deadline.
+
+    ``requests`` applies its timeout per socket read, so a server that sends a
+    byte just inside that interval can hold a read open indefinitely.  This
+    loop checks the action deadline between chunks and raises when it passes.
+    """
+
+    buffer = bytearray()
+    for chunk in response.iter_content(chunk_size=65_536):
+        if not chunk:
+            continue
+        if deadline > 0 and time.monotonic() > deadline:
+            raise BudgetExceeded("response body exceeded the action's wall-clock budget")
+        buffer.extend(chunk[: max(0, limit - len(buffer))])
+        if len(buffer) >= limit:
+            break
+    return bytes(buffer)
+
+
 def _guarded_request(
     getter: Any,
     url: str,
@@ -527,6 +615,7 @@ def _guarded_request(
     allow_private: bool = False,
     max_redirects: int = 5,
     before_request: Any = None,
+    deadline: float = 0.0,
     **kwargs: Any,
 ) -> Any:
     """GET ``url`` and follow redirects one hop at a time, checking each target.
@@ -538,6 +627,10 @@ def _guarded_request(
 
     current = url
     for _ in range(max_redirects + 1):
+        if deadline > 0 and time.monotonic() > deadline:
+            raise BudgetExceeded(
+                "request redirect chain exceeded the action's wall-clock budget"
+            )
         assert_public_url(current, allow_private=allow_private)
         if before_request is not None:
             before_request(current)
@@ -761,6 +854,10 @@ class RobotsCache:
             "User-Agent": self.config.user_agent,
             "Accept": "text/plain,*/*;q=0.5",
         }
+        left = ensure_budget(self.config)
+        read_timeout = min(max(self.config.timeout, 1.0), 6.0)
+        if left != float("inf"):
+            read_timeout = max(0.5, min(read_timeout, left))
         try:
             response = _guarded_request(
                 requests.get,
@@ -769,8 +866,10 @@ class RobotsCache:
                 headers=headers,
                 timeout=(
                     min(max(self.config.timeout, 1.0), 3.0),
-                    min(max(self.config.timeout, 1.0), 6.0),
+                    read_timeout,
                 ),
+                deadline=self.config.deadline,
+                stream=True,
             )
         except requests.RequestException as exc:
             # RFC 9309 §2.3.1: an unreachable robots.txt is treated as a
@@ -782,9 +881,13 @@ class RobotsCache:
 
         status = response.status_code
         if status == 200:
-            raw = response.content[:512_000]
-            text = _decode_robots_bytes(raw, response)
+            try:
+                raw = _read_at_most(response, 512_000, self.config.deadline)
+                text = _decode_robots_bytes(raw, response)
+            finally:
+                response.close()
             return parse_robots(text, self.config.user_agent, source=robots_url)
+        response.close()
         if status in (401, 403):
             return RobotsPolicy.denying_all(
                 source=robots_url,
@@ -926,7 +1029,7 @@ _HTML_CONTENT_TYPES = (
     "application/rss+xml",
     "application/atom+xml",
 )
-_TEXT_CONTENT_TYPES = ("text/plain", "text/markdown", "text/csv")
+_TEXT_CONTENT_TYPES = ("text/plain", "text/markdown", "text/csv", "text/css")
 _JSON_CONTENT_TYPES = ("application/json", "application/ld+json")
 _PDF_CONTENT_TYPES = ("application/pdf",)
 _DOCUMENT_CONTENT_TYPES = (
@@ -941,6 +1044,33 @@ _DOCUMENT_EXTENSIONS = {
     ".csv": "text/csv",
 }
 _FEED_CONTENT_TYPES = ("application/rss+xml", "application/atom+xml", "application/xml", "text/xml")
+_TEXTUAL_CACHE_TYPES = (
+    _HTML_CONTENT_TYPES + _TEXT_CONTENT_TYPES + _FEED_CONTENT_TYPES + _JSON_CONTENT_TYPES
+)
+
+
+def _textual_cache_type(content_type: str) -> bool:
+    """Whether a body can be screened as text before a strict-mode cache write."""
+
+    value = (content_type or "").split(";", 1)[0].strip().lower()
+    return value.startswith(_TEXTUAL_CACHE_TYPES)
+
+
+def remaining_budget(config: FetchConfig) -> float:
+    """Seconds left in this action's wall-clock budget; ``inf`` when unbudgeted."""
+
+    if config.deadline <= 0:
+        return float("inf")
+    return config.deadline - time.monotonic()
+
+
+def ensure_budget(config: FetchConfig) -> float:
+    """Return the seconds left, or raise :class:`BudgetExceeded` when none are."""
+
+    left = remaining_budget(config)
+    if left <= 0:
+        raise BudgetExceeded("action wall-clock budget exhausted")
+    return left
 
 
 @dataclass
@@ -996,7 +1126,18 @@ def _search_cache_path(
     return _cache_root(config) / "search" / f"{key}.json"
 
 
-def _read_search_cache(path: Path) -> Optional[dict[str, Any]]:
+def _search_row_withheld(row: dict[str, Any]) -> bool:
+    """Whether a cached search result carries text the strict gate withholds."""
+
+    text = " ".join(
+        str(row.get(key) or "") for key in ("title", "snippet", "url")
+    ).strip()
+    if not text:
+        return False
+    return bool(untrusted.screen({"search_result": text}, gate="strict")["withhold"])
+
+
+def _read_search_cache(path: Path, gate: str = "mark") -> Optional[dict[str, Any]]:
     try:
         if not path.is_file():
             return None
@@ -1005,7 +1146,24 @@ def _read_search_cache(path: Path) -> Optional[dict[str, Any]]:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return None
-    return data if isinstance(data, dict) else None
+    if not isinstance(data, dict):
+        return None
+    if gate == "paranoid":
+        # A fail-closed run does not read a body it did not screen.  Remove the
+        # entry so a legacy file cannot be read around the delivery gateway,
+        # and let the caller run a fresh search.
+        try:
+            path.unlink()
+        except OSError:
+            pass
+        return None
+    if gate == "strict" and isinstance(data.get("results"), list):
+        data["results"] = [
+            row
+            for row in data["results"]
+            if isinstance(row, dict) and not _search_row_withheld(row)
+        ]
+    return data
 
 
 def _write_search_cache(
@@ -1013,7 +1171,19 @@ def _write_search_cache(
     results: list[dict[str, Any]],
     report: Optional[list[dict[str, Any]]],
     quality: Optional[dict[str, Any]],
+    gate: str = "mark",
 ) -> None:
+    if gate == "paranoid":
+        # Paranoid keeps no un-screened third-party text on disk.
+        return
+    if gate == "strict":
+        results = [
+            row
+            for row in results
+            if isinstance(row, dict) and not _search_row_withheld(row)
+        ]
+        if not results:
+            return
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         _private_path(path.parent, 0o700)
@@ -1076,7 +1246,7 @@ class HttpFetcher:
                 "User-Agent": config.user_agent,
                 "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,"
                           "text/plain;q=0.8,application/json;q=0.7,*/*;q=0.5",
-                "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+                "Accept-Language": config.accept_language or DEFAULT_ACCEPT_LANGUAGE,
                 "Accept-Encoding": "gzip, deflate",
             }
         )
@@ -1174,10 +1344,18 @@ class HttpFetcher:
             return cached
 
         extra = policy.crawl_delay if policy and policy.crawl_delay else 0.0
+        ensure_budget(self.config)
         self.limiter.wait(url, extra)
+        ensure_budget(self.config)
 
         last_error: Optional[Exception] = None
         for attempt in range(self.config.retries + 1):
+            left = ensure_budget(self.config)
+            read_timeout = (
+                self.config.timeout
+                if left == float("inf")
+                else min(self.config.timeout, max(0.5, left))
+            )
             try:
                 response = _guarded_request(
                     self.session.get,
@@ -1186,15 +1364,24 @@ class HttpFetcher:
                     max_redirects=self.session.max_redirects,
                     before_request=robots_guard if check_robots else None,
                     # A connect timeout per resolved address: a blocked
-                    # address must not consume the full read budget.
-                    timeout=(min(self.config.timeout, 3.0), self.config.timeout),
+                    # address must not consume the full read budget.  The read
+                    # timeout is also clamped to what is left of the action's
+                    # wall-clock budget.
+                    timeout=(min(self.config.timeout, 3.0), read_timeout),
+                    deadline=self.config.deadline,
                     stream=True,
                 )
             except requests.RequestException as exc:
                 last_error = exc
                 if attempt >= self.config.retries:
                     break
-                time.sleep(min(0.5 * (2**attempt), 4.0))
+                pause = min(0.5 * (2**attempt), 4.0)
+                left = remaining_budget(self.config)
+                if left != float("inf") and left <= pause:
+                    raise BudgetExceeded(
+                        f"wall-clock budget exhausted before retrying {url}"
+                    ) from exc
+                time.sleep(pause)
                 continue
 
             status = response.status_code
@@ -1205,7 +1392,17 @@ class HttpFetcher:
                     # "Too many requests" is about this origin, not this one
                     # URL: the next page from the same site starts slower too.
                     self.limiter.penalize(url)
-                time.sleep(retry_after if retry_after is not None else min(1.0 * (2**attempt), 8.0))
+                pause = (
+                    retry_after
+                    if retry_after is not None
+                    else min(1.0 * (2**attempt), 8.0)
+                )
+                left = remaining_budget(self.config)
+                if left != float("inf") and left <= pause:
+                    raise BudgetExceeded(
+                        f"wall-clock budget exhausted during {status} back-off for {url}"
+                    )
+                time.sleep(pause)
                 continue
 
             if status >= 400:
@@ -1228,6 +1425,14 @@ class HttpFetcher:
         key = _cache_key(url)
         return root / f"{key}.json", root / f"{key}.bin"
 
+    @staticmethod
+    def _drop_cache(*paths: Path) -> None:
+        for path in paths:
+            try:
+                path.unlink()
+            except OSError:
+                pass
+
     def _read_cache(self, url: str) -> Optional[HttpResponse]:
         if not self.config.cache or self.config.cache_ttl <= 0:
             return None
@@ -1245,6 +1450,23 @@ class HttpFetcher:
         content_type = str(meta.get("content_type") or "text/html")
         encoding = str(meta.get("encoding") or "utf-8")
         text = body.decode(encoding, errors="replace")
+        gate = self.config.input_gate
+        if gate == "paranoid":
+            # A fail-closed run keeps no un-screened raw body on disk: drop the
+            # entry (including one written by an older version) and re-fetch.
+            self._drop_cache(meta_path, body_path)
+            log("cache entry dropped: paranoid keeps no raw body", self.config)
+            return None
+        if gate == "strict":
+            if not _textual_cache_type(content_type):
+                self._drop_cache(meta_path, body_path)
+                log("cache entry dropped: binary document under strict", self.config)
+                return None
+            verdict = untrusted.screen({"cache_body": text}, gate="strict")
+            if verdict["withhold"]:
+                self._drop_cache(meta_path, body_path)
+                log("cache entry dropped: body would be withheld", self.config)
+                return None
         log(f"cache hit: {redact_url_for_log(url)}", self.config)
         # The override flag describes how this body was originally read. It only
         # applies while the same policy is in force; a body cached under `warn`
@@ -1271,6 +1493,23 @@ class HttpFetcher:
     def _write_cache(self, url: str, response: HttpResponse) -> None:
         if not self.config.cache or response.status != 200:
             return
+        gate = self.config.input_gate
+        if gate == "paranoid":
+            # Paranoid keeps no un-screened third-party text on disk; the next
+            # read pays the network again rather than trusting a raw body.
+            log("cache skipped: paranoid keeps no raw body", self.config)
+            return
+        if gate == "strict":
+            if not _textual_cache_type(response.content_type):
+                # A binary document's interior is not what the text screen
+                # reads; keep it out of the cache rather than claim it was
+                # checked.
+                log("cache skipped: binary document under strict", self.config)
+                return
+            verdict = untrusted.screen({"cache_body": response.text}, gate="strict")
+            if verdict["withhold"]:
+                log("cache skipped: body would be withheld", self.config)
+                return
         lowered = {str(key).lower() for key in response.headers}
         if lowered & {"set-cookie", "set-cookie2"}:
             # A response that plants a session cookie is not a neutral copy of a
@@ -1330,10 +1569,16 @@ class HttpFetcher:
         chunks: list[bytes] = []
         total = 0
         truncated = False
+        deadline = self.config.deadline
         try:
             for chunk in response.iter_content(chunk_size=65_536):
                 if not chunk:
                     continue
+                if deadline > 0 and time.monotonic() > deadline:
+                    raise BudgetExceeded(
+                        f"response body for {requested_url} exceeded the "
+                        "action's wall-clock budget"
+                    )
                 chunks.append(chunk)
                 total += len(chunk)
                 if total >= self.config.max_bytes:
@@ -1381,6 +1626,12 @@ class HttpFetcher:
 
         url = normalize_url(url)
         self.limiter.wait(url)
+        left = ensure_budget(self.config)
+        read_timeout = (
+            self.config.timeout
+            if left == float("inf")
+            else min(self.config.timeout, max(0.5, left))
+        )
         response: Optional[requests.Response] = None
         try:
             def resolve_robots_guard(target: str) -> None:
@@ -1397,14 +1648,17 @@ class HttpFetcher:
                     if self.config.query_robots != "ignore"
                     else None
                 ),
-                timeout=self.config.timeout,
+                timeout=read_timeout,
+                deadline=self.config.deadline,
                 stream=True,
             )
             final = response.url
             text = ""
             if response.status_code == 200:
                 try:
-                    text = response.content[:4096].decode("utf-8", "ignore")
+                    text = _read_at_most(
+                        response, 4096, self.config.deadline
+                    ).decode("utf-8", "ignore")
                 except Exception:
                     text = ""
             is_js_redirect = bool(
@@ -1722,6 +1976,21 @@ def prefers_chinese_engines(query: str) -> bool:
     return cjk >= len(re.findall(r"[A-Za-z]", text))
 
 
+def accept_language_for_query(query: str) -> str:
+    """The Accept-Language that matches the query, not the machine's locale.
+
+    A Chinese query asks for Chinese pages; anything else asks for English
+    first and keeps Chinese as a fallback.  The operator can override this with
+    ``WEB_FORAGER_ACCEPT_LANGUAGE`` or ``--accept-language``.
+    """
+
+    return (
+        CJK_ACCEPT_LANGUAGE
+        if prefers_chinese_engines(query)
+        else DEFAULT_ACCEPT_LANGUAGE
+    )
+
+
 def has_latin_technical_token(query: str) -> bool:
     """True when a mostly-CJK query still names something written in Latin.
 
@@ -1746,9 +2015,9 @@ def search(
 ) -> list[dict[str, str]]:
     """Return ``[{title, url, snippet, source}]`` for a keyword query.
 
-    ``engine`` is one of ``auto`` (360 + Bing, and 360 + Sogou + the WeChat
-    index for a mostly-CJK query), ``all`` (every engine), ``360``, ``bing``,
-    ``sogou``, ``weixin`` or ``duckduckgo``. ``auto`` asks one more engine when
+    ``engine`` is one of ``auto`` (Bing + DuckDuckGo for a Latin query; 360 +
+    Sogou + the WeChat index for a mostly-CJK query), ``all`` (every engine),
+    ``360``, ``bing``, ``sogou``, ``weixin`` or ``duckduckgo``. ``auto`` asks one more engine when
     the answer holds fewer than three distinct results.
 
     Pass ``report`` to collect one entry per engine tried — name, whether it
@@ -1791,11 +2060,11 @@ def search(
                 ["bing"] if has_latin_technical_token(query) else []
             )
         else:
-            engines = ["360", "bing"]
-            # A Latin query answered with a handful of results (or none) is
-            # often a narrow topic the first two engines do not index; Sogou
-            # widens the net without being asked for every query.
-            fallback_engines = ["sogou"]
+            # A Latin query starts with the two global engines.  360 and Sogou
+            # are slow or unreachable outside mainland China and their English
+            # index is thin; they stay in the CJK branch above and in `all`.
+            engines = ["bing", "duckduckgo"]
+            fallback_engines = []
     elif engine == "all":
         engines = ["360", "bing", "sogou", "weixin"]
     else:
@@ -1807,7 +2076,7 @@ def search(
         cache_path = _search_cache_path(
             config, query, engine, limit, config.search_pages, config.query_robots
         )
-        cached = _read_search_cache(cache_path)
+        cached = _read_search_cache(cache_path, config.input_gate)
         if cached is not None:
             if report is not None:
                 report.extend(cached.get("report") or [])
@@ -1897,6 +2166,14 @@ def search(
             fetcher.close()
 
     if not groups:
+        if remaining_budget(config) <= 0:
+            # Every engine died for the same reason: the action had no time
+            # left.  Report that, not a generic "all engines failed", so the
+            # caller does not retry a search that cannot finish.
+            raise BudgetExceeded(
+                "search stopped at the action's wall-clock budget: "
+                + ("; ".join(errors) or "no engine answered")
+            )
         raise FetchError("all search engines failed: " + "; ".join(errors) or "no engine available")
 
     # Rank even when only one engine answered.  The old single-group path
@@ -1943,7 +2220,7 @@ def search(
         quality["returned_before_filter"] = before_filter
         quality["dropped_off_topic"] = max(0, before_filter - len(final))
     if cache_path is not None:
-        _write_search_cache(cache_path, final, report, quality)
+        _write_search_cache(cache_path, final, report, quality, config.input_gate)
     return final
 
 
@@ -4515,6 +4792,24 @@ def save_session(name: str, data: dict[str, Any]) -> Path:
     return path
 
 
+def _session_entry_allowed(entry: Any, gate: str) -> bool:
+    """False when a session entry would be withheld by the current gate."""
+
+    texts: list[str] = []
+    if isinstance(entry, str):
+        texts = [entry]
+    elif isinstance(entry, dict):
+        texts = [
+            str(value)
+            for key, value in entry.items()
+            if isinstance(value, str) and key in ("url", "from", "title", "error")
+        ]
+    fields = {f"f{index}": text for index, text in enumerate(texts) if text.strip()}
+    if not fields:
+        return True
+    return not untrusted.screen(fields, gate=gate)["withhold"]
+
+
 def surf_web(
     seed: str,
     config: Optional[FetchConfig] = None,
@@ -4635,7 +4930,20 @@ def surf_web(
         }
     finally:
         if session:
-            save_session(session, {"visited": sorted(visited), "trail": trail})
+            # The session file is a delivery path of its own: dropping the
+            # strings from the returned payload does not clean the copy on
+            # disk.  Remove entries the gate would withhold before saving.
+            gate = config.input_gate
+            visited_saved = sorted(visited)
+            trail_saved = list(trail)
+            if gate != "off":
+                visited_saved = [
+                    url for url in visited_saved if _session_entry_allowed(url, gate)
+                ]
+                trail_saved = [
+                    entry for entry in trail_saved if _session_entry_allowed(entry, gate)
+                ]
+            save_session(session, {"visited": visited_saved, "trail": trail_saved})
         if own_fetcher:
             fetcher.close()
 
@@ -4719,6 +5027,138 @@ def _initial_security(gate: str) -> dict[str, Any]:
         "provenance": {},
         "rule_catalog": untrusted.CATALOG_DIGEST,
     }
+
+
+_MAX_STYLESHEETS = 3
+_MAX_STYLESHEET_IMPORTS = 2
+_MAX_STYLESHEET_BYTES = 256_000
+_IMPORT_RE = re.compile(
+    r"@import\s+(?:url\(\s*)?['\"]?([^'\")\s;]+)", re.I
+)
+
+
+def _same_origin_stylesheets(html: str, base_url: str) -> list[str]:
+    soup = make_soup(html)
+    origin = origin_of(base_url)
+    urls: list[str] = []
+    for link in soup.find_all("link"):
+        rel = {str(item).lower() for item in (link.get("rel") or [])}
+        if "stylesheet" not in rel:
+            continue
+        href = str(link.get("href") or "").strip()
+        if not href:
+            continue
+        try:
+            candidate = normalize_url(urllib.parse.urljoin(base_url, href))
+        except Exception:
+            continue
+        if origin_of(candidate) == origin:
+            urls.append(candidate)
+    return urls
+
+
+def _inline_imports(html: str, base_url: str) -> list[str]:
+    soup = make_soup(html)
+    origin = origin_of(base_url)
+    urls: list[str] = []
+    for style in soup.find_all("style"):
+        css = style.string if style.string is not None else style.get_text()
+        for target in _IMPORT_RE.findall(css or ""):
+            try:
+                candidate = normalize_url(urllib.parse.urljoin(base_url, target))
+            except Exception:
+                continue
+            if origin_of(candidate) == origin:
+                urls.append(candidate)
+    return urls
+
+
+def fetch_stylesheets(
+    html: str,
+    base_url: str,
+    config: FetchConfig,
+    fetcher: Optional[HttpFetcher] = None,
+) -> tuple[str, dict[str, int]]:
+    """Read same-origin stylesheets so the hidden-CSS layer can be checked.
+
+    Cross-origin stylesheets (CDNs, font services) are deliberately not
+    fetched: that would turn a page read into third-party requests the caller
+    did not ask for.  They stay in ``external_stylesheets`` and keep the layer
+    incomplete, which is what ``paranoid`` acts on.
+    """
+
+    stats = {"fetched": 0, "failed": 0, "imports_fetched": 0, "imports_failed": 0}
+    if (
+        not html
+        or fetcher is None
+        or not config.fetch_stylesheets
+        or config.input_gate not in ("strict", "paranoid")
+    ):
+        return "", stats
+
+    origin = origin_of(base_url)
+    texts: list[str] = []
+
+    def pull(target: str) -> str:
+        # A stylesheet is a target page, not a query endpoint: it always uses
+        # `respect` even when the operator set `warn` for the page.  Reading a
+        # disallowed sheet would be an override this record does not carry;
+        # denying it keeps the layer honestly incomplete instead.
+        stylesheet = fetcher.fetch(target, robots_policy="respect")
+        if stylesheet.status != 200:
+            raise FetchError(
+                f"HTTP {stylesheet.status} for stylesheet {target}",
+                status=stylesheet.status,
+            )
+        text = stylesheet.text or ""
+        if len(text) > _MAX_STYLESHEET_BYTES:
+            raise FetchError(f"stylesheet too large: {target}")
+        return text
+
+    for url in _same_origin_stylesheets(html, base_url)[: _MAX_STYLESHEETS]:
+        try:
+            text = pull(url)
+        except BudgetExceeded:
+            stats["failed"] += 1
+            break
+        except Exception:
+            stats["failed"] += 1
+            continue
+        texts.append(text)
+        stats["fetched"] += 1
+        for target in _IMPORT_RE.findall(text):
+            if stats["imports_fetched"] >= _MAX_STYLESHEET_IMPORTS:
+                stats["imports_failed"] += 1
+                continue
+            try:
+                imported = normalize_url(urllib.parse.urljoin(url, target))
+            except Exception:
+                stats["imports_failed"] += 1
+                continue
+            if origin_of(imported) != origin:
+                stats["imports_failed"] += 1
+                continue
+            try:
+                imported_text = pull(imported)
+            except Exception:
+                stats["imports_failed"] += 1
+                continue
+            texts.append(imported_text)
+            stats["imports_fetched"] += 1
+
+    for target in _inline_imports(html, base_url):
+        if stats["imports_fetched"] >= _MAX_STYLESHEET_IMPORTS:
+            stats["imports_failed"] += 1
+            continue
+        try:
+            imported_text = pull(target)
+        except Exception:
+            stats["imports_failed"] += 1
+            continue
+        texts.append(imported_text)
+        stats["imports_fetched"] += 1
+
+    return "\n".join(texts), stats
 
 
 def fetch_page(
@@ -4826,6 +5266,13 @@ def fetch_page(
         # HTML with hidden nodes removed; OCR reads images from this copy so a
         # hidden image cannot re-enter the record through its text.
         visible_html = ""
+        stylesheet_css = ""
+        stylesheet_stats = {
+            "fetched": 0,
+            "failed": 0,
+            "imports_fetched": 0,
+            "imports_failed": 0,
+        }
 
         if is_pdf_payload and response is not None:
             try:
@@ -4905,7 +5352,21 @@ def fetch_page(
             # the Markdown body would put a whispered instruction in front of
             # the agent.  ``untrusted.hidden_html`` still counts them on the
             # original HTML, so the record says how much was excluded.
-            visible_html = untrusted.strip_hidden_html(html)
+            # Same-origin stylesheets are read first when the gate is
+            # fail-closed, so a `display:none` class from a linked sheet is
+            # applied instead of leaving the layer unread.
+            stylesheet_css, stylesheet_stats = fetch_stylesheets(
+                html, final_url, config, fetcher
+            )
+            if stylesheet_stats["failed"] or stylesheet_stats["imports_failed"]:
+                warnings.append(
+                    "style layer incomplete: "
+                    f"{stylesheet_stats['failed']} stylesheet(s) and "
+                    f"{stylesheet_stats['imports_failed']} @import(s) were not read"
+                )
+            visible_html = untrusted.strip_hidden_html(
+                html, extra_css=stylesheet_css
+            )
             markdown = html_to_markdown(
                 visible_html,
                 url=final_url,
@@ -5014,7 +5475,13 @@ def fetch_page(
                 # rather than a "not checked" sentinel: absence means the layer
                 # does not apply, and only a present-but-incomplete report may
                 # downgrade the record to `partial`.
-                capabilities["hidden_html"] = untrusted.hidden_html(html, markdown)
+                capabilities["hidden_html"] = untrusted.hidden_html(
+                    html,
+                    markdown,
+                    extra_css=stylesheet_css,
+                    external_fetched=stylesheet_stats["fetched"],
+                    imports_fetched=stylesheet_stats["imports_fetched"],
+                )
             if is_pdf_payload:
                 # Hidden text is detected from the content stream when pypdf
                 # can read it; when it cannot, say "not_checked" instead of
@@ -5032,6 +5499,14 @@ def fetch_page(
             if document_supplementary:
                 extra_fields["document.supplementary"] = document_supplementary
                 provenance["document.supplementary"] = "comment_or_note"
+            # Record-level fields are delivered too: a redirect can decide
+            # final_url and a header or JSON-LD can decide content_type.  The
+            # record must not be marked "screened" while they went unread.
+            extra_fields["url"] = url
+            extra_fields["final_url"] = final_url
+            extra_fields["content_type"] = content_type
+            if warnings:
+                extra_fields["warnings"] = chr(10).join(str(item) for item in warnings)
             for index, item in enumerate(ocr_texts, start=1):
                 name = f"ocr.{index}"
                 extra_fields[name] = item["text"]

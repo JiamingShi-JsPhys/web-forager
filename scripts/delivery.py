@@ -95,12 +95,18 @@ _PROTOCOL_KEYS = frozenset(
 def _collect(
     node: Any,
     path: str,
-    out: list[tuple[str, Any, Any]],
+    out: list[dict[str, Any]],
     *,
     gate: str,
     depth: int = 0,
 ) -> None:
-    """Collect ``(path, container, key)`` for every third-party string."""
+    """Collect every third-party string, keys included.
+
+    Each entry gets an opaque id.  The readable path is only a label: JSON
+    keys can contain dots and brackets, so two different fields can produce
+    the same path.  Screening is keyed by id, never by the path, so one field
+    cannot overwrite another in the scan dictionary.
+    """
 
     if isinstance(node, dict):
         if _is_screened(node, gate):
@@ -111,9 +117,31 @@ def _collect(
             if depth == 0 and name in _PROTOCOL_KEYS:
                 continue
             child = f"{path}.{name}" if path else name
+            if name.strip() and depth > 0:
+                # Root keys are this codebase's envelope schema, not
+                # third-party data; only nested keys can come from a page.
+                out.append(
+                    {
+                        "id": f"f{len(out)}",
+                        "kind": "key",
+                        "path": f"{child} (key)",
+                        "container": node,
+                        "key": key,
+                        "text": name,
+                    }
+                )
             if isinstance(value, str):
                 if value.strip():
-                    out.append((child, node, key))
+                    out.append(
+                        {
+                            "id": f"f{len(out)}",
+                            "kind": "value",
+                            "path": child,
+                            "container": node,
+                            "key": key,
+                            "text": value,
+                        }
+                    )
             else:
                 _collect(value, child, out, gate=gate, depth=depth + 1)
     elif isinstance(node, list):
@@ -121,9 +149,33 @@ def _collect(
             child = f"{path}[{index}]"
             if isinstance(value, str):
                 if value.strip():
-                    out.append((child, node, index))
+                    out.append(
+                        {
+                            "id": f"f{len(out)}",
+                            "kind": "value",
+                            "path": child,
+                            "container": node,
+                            "key": index,
+                            "text": value,
+                        }
+                    )
             else:
                 _collect(value, child, out, gate=gate, depth=depth + 1)
+
+
+def _rename_key(container: dict[Any, Any], old: Any, new: str) -> None:
+    """Replace a key that carried a finding, keeping the other entries."""
+
+    items = list(container.items())
+    container.clear()
+    used = {key for key in items if key != old}
+    candidate = new
+    suffix = 2
+    while candidate in used:
+        candidate = f"{new}_{suffix}"
+        suffix += 1
+    for key, value in items:
+        container[candidate if key == old else key] = value
 
 
 def withheld_reason(screened: dict[str, Any]) -> str:
@@ -177,21 +229,51 @@ def screen_envelope(
 
     if not isinstance(payload, dict) or gate == "off":
         return payload
-    collected: list[tuple[str, Any, Any]] = []
+    collected: list[dict[str, Any]] = []
     _collect(payload, "", collected, gate=gate)
     if not collected:
         return payload
 
-    fields = {path: str(container[key]) for path, container, key in collected}
+    by_id = {item["id"]: item for item in collected}
+    fields = {item["id"]: item["text"] for item in collected}
     screened = untrusted.screen(fields, gate=gate, capabilities={"gateway": True})
+    bad_key_ids = {
+        str(finding.get("field", ""))
+        for finding in screened["findings"]
+        if by_id.get(str(finding.get("field", "")), {}).get("kind") == "key"
+    }
+    bad_key_texts = {
+        str(by_id[ident].get("key", "")) for ident in bad_key_ids if ident in by_id
+    }
+
+    def safe_path(path: str) -> str:
+        # A display path is built from keys; a withheld key must not survive
+        # in the finding or coverage labels either.
+        for text in bad_key_texts:
+            if text:
+                path = path.replace(text, "[withheld]")
+        return path
+
+    for finding in screened["findings"]:
+        ident = str(finding.get("field", ""))
+        finding["field"] = safe_path(by_id.get(ident, {}).get("path", ident))
+    screened["coverage"] = {
+        safe_path(by_id.get(str(name), {}).get("path", str(name))): value
+        for name, value in screened["coverage"].items()
+    }
     reason = withheld_reason(screened)
 
     if screened["withhold"]:
         # Clearing only the fields that matched would leave the same payload in
         # a neighbouring field (a feed's item title beside its description).
         # Withholding is a decision about the whole payload.
-        for _, container, key in collected:
-            container[key] = ""
+        for item in collected:
+            if item["kind"] == "value":
+                item["container"][item["key"]] = ""
+        for ident in bad_key_ids:
+            item = by_id.get(ident)
+            if item is not None:
+                _rename_key(item["container"], item["key"], "[withheld]")
         findings = untrusted.redacted(screened["findings"])
         message = untrusted.withheld(
             screened["hard"] or screened["flags"] or ["INCOMPLETE_SCAN"],
@@ -228,3 +310,43 @@ def screen_envelope(
         else:
             payload["warnings"] = [message]
     return payload
+
+
+def screen_error(error: dict[str, Any], *, gate: str = "mark") -> dict[str, Any]:
+    """Sanitise an error payload that may quote remote text.
+
+    A tool failure can carry a ``final_url`` (possibly after a redirect) or a
+    page marker.  The model gets the code and a fixed message; when the text
+    screens positive, the diagnostic detail stays out of the envelope.
+    """
+
+    if gate == "off":
+        return error
+    parts = [
+        str(error.get(name, ""))
+        for name in ("message", "hint")
+        if str(error.get(name, "")).strip()
+    ]
+    if not parts:
+        return error
+    screened = untrusted.screen(
+        {f"error.{index}": text for index, text in enumerate(parts)},
+        gate=gate,
+    )
+    if not screened["withhold"] and not screened["findings"]:
+        return error
+    blocked = dict(error)
+    blocked["message"] = (
+        f"request failed ({error.get('code', 'error')}); diagnostic text withheld"
+    )
+    blocked["hint"] = ""
+    blocked["withheld"] = True
+    blocked["withheld_reason"] = withheld_reason(screened)
+    blocked["security"] = _security_block(
+        screened,
+        gate=gate,
+        findings=untrusted.redacted(screened["findings"]),
+        withheld=True,
+        reason=withheld_reason(screened),
+    )
+    return blocked

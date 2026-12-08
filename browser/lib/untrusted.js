@@ -350,11 +350,16 @@ const PROTOCOL_KEYS = new Set([
 ]);
 
 function collectUntrustedStrings(node, prefix = "", out = [], gate = "mark", depth = 0) {
+  // Every entry gets an opaque id.  The readable path is a label only: JSON
+  // keys may contain dots and brackets, so two fields can share a path and a
+  // path-keyed scan dictionary would let one overwrite the other.
   if (Array.isArray(node)) {
     node.forEach((value, index) => {
       const child = `${prefix}[${index}]`;
       if (typeof value === "string") {
-        if (value.trim()) out.push({ path: child, container: node, key: index, value });
+        if (value.trim()) {
+          out.push({ id: `f${out.length}`, kind: "value", path: child, container: node, key: index, value });
+        }
       } else {
         collectUntrustedStrings(value, child, out, gate, depth + 1);
       }
@@ -369,14 +374,34 @@ function collectUntrustedStrings(node, prefix = "", out = [], gate = "mark", dep
     for (const [key, value] of Object.entries(node)) {
       if (depth === 0 && PROTOCOL_KEYS.has(key)) continue;
       const child = prefix ? `${prefix}.${key}` : key;
+      if (String(key).trim() && depth > 0) {
+        // Root keys are the envelope schema; only nested keys can be
+        // third-party data.
+        out.push({ id: `f${out.length}`, kind: "key", path: `${child} (key)`, container: node, key, value: String(key) });
+      }
       if (typeof value === "string") {
-        if (value.trim()) out.push({ path: child, container: node, key, value });
+        if (value.trim()) {
+          out.push({ id: `f${out.length}`, kind: "value", path: child, container: node, key, value });
+        }
       } else {
         collectUntrustedStrings(value, child, out, gate, depth + 1);
       }
     }
   }
   return out;
+}
+
+function renameKey(container, oldKey, newKey) {
+  const entries = Object.entries(container);
+  for (const key of Object.keys(container)) delete container[key];
+  const used = new Set(entries.map(([key]) => key).filter((key) => key !== oldKey));
+  let candidate = newKey;
+  let suffix = 2;
+  while (used.has(candidate)) {
+    candidate = `${newKey}_${suffix}`;
+    suffix += 1;
+  }
+  for (const [key, value] of entries) container[key === oldKey ? candidate : key] = value;
 }
 
 function withheldReason(screened) {
@@ -393,16 +418,47 @@ function screenPayload(payload, options = {}) {
   if (gate === "off" || !payload || typeof payload !== "object") return empty;
   const collected = collectUntrustedStrings(payload, "", [], gate, 0);
   if (!collected.length) return empty;
+  const byId = new Map(collected.map((item) => [item.id, item]));
   const fields = {};
-  for (const item of collected) fields[item.path] = item.value;
+  for (const item of collected) fields[item.id] = item.value;
   const screened = screenFields(fields, {
     gate,
     capabilities: options.capabilities,
     provenance: options.provenance,
   });
+  const badKeyIds = new Set(
+    screened.findings
+      .map((finding) => String(finding.field || ""))
+      .filter((id) => (byId.get(id) || {}).kind === "key"),
+  );
+  const badKeyTexts = [...badKeyIds]
+    .map((id) => String((byId.get(id) || {}).key || ""))
+    .filter(Boolean);
+  const safePath = (path) => {
+    let value = String(path);
+    for (const text of badKeyTexts) value = value.split(text).join("[withheld]");
+    return value;
+  };
+  for (const finding of screened.findings) {
+    const source = byId.get(String(finding.field || ""));
+    if (source) finding.field = safePath(source.path);
+  }
+  if (screened.coverage) {
+    const coverage = {};
+    for (const [name, value] of Object.entries(screened.coverage)) {
+      coverage[safePath((byId.get(String(name)) || {}).path || name)] = value;
+    }
+    screened.coverage = coverage;
+  }
   const reason = withheldReason(screened);
   if (screened.withhold) {
-    for (const item of collected) item.container[item.key] = "";
+    for (const item of collected) {
+      if (item.kind === "value") item.container[item.key] = "";
+    }
+    for (const id of badKeyIds) {
+      const item = byId.get(id);
+      if (item) renameKey(item.container, item.key, "[withheld]");
+    }
   }
   return { screened, withheld: screened.withhold, reason, collected };
 }

@@ -81,42 +81,43 @@ function textResult(value, isError = false) {
   };
 }
 
+function playbookArgv(args) {
+  const argv = [path.join(__dirname, "run.js"), "--agent", "--playbook", String(args.playbook)];
+  const textual = [
+    "url",
+    "bvid",
+    "query",
+    "session",
+    "maxItems",
+    "maxScreens",
+    "commentScrolls",
+    "observeMs",
+    "minInterval",
+    "backend",
+  ];
+  for (const key of textual) {
+    if (args[key] === undefined || args[key] === null || args[key] === "") continue;
+    const flag = key.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`);
+    argv.push(`--${flag}`, String(args[key]));
+  }
+  if (args.dryRun) argv.push("--dry-run");
+  if (args.core === true) argv.push("--core");
+  // MCP runs are always read-only and always check robots.txt. The model
+  // cannot turn either boundary off; a user who needs an override uses the
+  // CLI directly.
+  argv.push("--strict-robots");
+
+  // The injection gate is an operator decision, not a tool argument.  The
+  // server's own default is paranoid, so pass it even when the environment
+  // is unset: letting run.js fall back to mark would silently weaken the
+  // agent surface.
+  argv.push("--input-gate", operatorInputGate());
+  return argv;
+}
+
 function runPlaybook(args) {
   return new Promise((resolve) => {
-    const argv = [path.join(__dirname, "run.js"), "--agent", "--playbook", String(args.playbook)];
-    const textual = [
-      "url",
-      "bvid",
-      "query",
-      "session",
-      "maxItems",
-      "maxScreens",
-      "commentScrolls",
-      "observeMs",
-      "minInterval",
-      "backend",
-    ];
-    for (const key of textual) {
-      if (args[key] === undefined || args[key] === null || args[key] === "") continue;
-      const flag = key.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`);
-      argv.push(`--${flag}`, String(args[key]));
-    }
-    if (args.dryRun) argv.push("--dry-run");
-    if (args.core === true) argv.push("--core");
-    // MCP runs are always read-only and always check robots.txt. The model
-    // cannot turn either boundary off; a user who needs an override uses the
-    // CLI directly.
-    argv.push("--strict-robots");
-
-    // The injection gate is an operator decision, not a tool argument. Read
-    // it from the server process so a security-first deployment can run the
-    // browser scanner in strict mode without exposing the switch to a model.
-    const gate = String(process.env.WEB_FORAGER_INPUT_GATE || "")
-      .trim()
-      .toLowerCase();
-    if (["off", "mark", "strict", "paranoid"].includes(gate)) {
-      argv.push("--input-gate", gate);
-    }
+    const argv = playbookArgv(args);
 
     // Clear the private-address opt-in inherited from the operator's shell:
     // MCP runs never reach loopback or the LAN, even when the same person set
@@ -164,8 +165,11 @@ function runPlaybook(args) {
 }
 
 function operatorInputGate() {
+  // The agent surface is fail-closed by default; the browser CLI keeps `mark`
+  // for a human reading the output.  An invalid value also falls back to
+  // paranoid rather than silently weakening the gate.
   const raw = String(process.env.WEB_FORAGER_INPUT_GATE || "").trim().toLowerCase();
-  return ["off", "mark", "strict", "paranoid"].includes(raw) ? raw : "mark";
+  return ["off", "mark", "strict", "paranoid"].includes(raw) ? raw : "paranoid";
 }
 
 function sessionSummary(args) {
@@ -319,4 +323,4 @@ function main() {
 
 if (require.main === module) main();
 
-module.exports = { TOOLS, callTool, handle, sessionSummary };
+module.exports = { TOOLS, callTool, handle, sessionSummary, playbookArgv };
