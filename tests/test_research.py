@@ -244,6 +244,11 @@ def test_a_wechat_result_returns_a_partial_snippet_not_a_fake_full_read(
             [dict(wechat)], query
         ),
     )
+    # The news-intent branch otherwise reads a public RSS feed; keep the test
+    # offline so the result set is exactly the one this test supplies.
+    monkeypatch.setattr(
+        research, "_news_feed_results", lambda fetcher, query: []
+    )
     payload = research.research(
         "2026年11月 国内重要财经新闻", engine.FetchConfig(delay=0.0), focus=1
     )

@@ -10,6 +10,7 @@ const { BACKENDS } = require("./lib/backend");
 const { doctorReport } = require("./lib/doctor");
 const {
   screenPayload,
+  screenError,
   redactedFindings,
   warning: untrustedWarning,
   withheld,
@@ -155,7 +156,16 @@ function runPlaybook(args) {
         payload = null;
       }
       if (!payload) {
-        resolve(textResult({ ok: false, error: { code: "protocol", message: stderr || "no JSON envelope" } }, true));
+        // The bridge's stderr is third-party diagnostic text.  Keep it out of
+        // the model's context; a local operator can read the log.
+        resolve(textResult({
+          ok: false,
+          error: {
+            code: "bridge_error",
+            message: "the browser bridge produced no JSON envelope; see local diagnostics",
+            hint: "run the same playbook from the CLI to see the full error",
+          },
+        }, true));
         return;
       }
       const isError = payload.ok === false || code !== 0;
@@ -241,7 +251,11 @@ async function callTool(name, args = {}) {
     try {
       return textResult(sessionSummary(args));
     } catch (error) {
-      return textResult({ ok: false, error: { code: "argument", message: error.message } }, true);
+      const safe = screenError(
+        { code: "argument", message: error.message, hint: "" },
+        { gate: operatorInputGate() },
+      );
+      return textResult({ ok: false, error: safe }, true);
     }
   }
   if (name === "browser_doctor") {
@@ -293,7 +307,13 @@ async function handle(message) {
       send({ jsonrpc: "2.0", id, error: { code: -32601, message: `method not found: ${method}` } });
     }
   } catch (error) {
-    if (isRequest) send({ jsonrpc: "2.0", id, error: { code: -32603, message: error.message } });
+    if (isRequest) {
+      const safe = screenError(
+        { code: "internal", message: error.message, hint: "" },
+        { gate: operatorInputGate() },
+      );
+      send({ jsonrpc: "2.0", id, error: { code: -32603, message: safe.message } });
+    }
   }
 }
 

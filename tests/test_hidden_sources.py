@@ -424,3 +424,27 @@ def test_hidden_scan_never_hashes_a_tag(monkeypatch):
     stripped = untrusted.strip_hidden_html(html)
     assert report["nodes"] >= 1
     assert "hidden" not in stripped
+
+
+def test_a_broken_styles_file_is_not_a_clean_check():
+    data = docx_bytes(
+        "<w:p><w:r><w:t>visible</w:t></w:r></w:p>",
+        {"word/styles.xml": "<styles"},
+    )
+    document = documents.extract(data, "docx")
+    assert document["styles_checked"] is False
+
+
+def test_an_unread_styles_layer_is_incomplete():
+    unread = untrusted.screen(
+        {},
+        gate="paranoid",
+        capabilities={"document_styles": {"checked": False}},
+    )
+    assert unread["withhold"] is True
+    read = untrusted.screen(
+        {},
+        gate="paranoid",
+        capabilities={"document_styles": {"checked": True}},
+    )
+    assert read["withhold"] is False

@@ -98,21 +98,21 @@ function loadCatalog() {
 const { catalog: RULE_CATALOG, digest: CATALOG_DIGEST, mismatches: CATALOG_MISMATCHES } =
   loadCatalog();
 
-const METADATA_TEXT_KEYS = [
-  "abstract",
-  "description",
-  "subject",
-  "headline",
-  "site_name",
-  "journal",
-  "keywords",
-  "authors",
-  "creator",
-];
-
 function flattenValue(value) {
   if (typeof value === "string") return value;
-  if (Array.isArray(value)) return value.filter(Boolean).map(String).join(" ; ");
+  if (typeof value === "number" || typeof value === "boolean") return String(value);
+  if (Array.isArray(value)) {
+    return value.map(flattenValue).filter(Boolean).join(" ; ");
+  }
+  if (value && typeof value === "object") {
+    return Object.entries(value)
+      .map(([key, item]) => {
+        const text = flattenValue(item);
+        return text ? `${key}: ${text}` : "";
+      })
+      .filter(Boolean)
+      .join("\n");
+  }
   return "";
 }
 
@@ -126,8 +126,10 @@ function recordTextFields(record = {}) {
   const metadata = record.metadata && typeof record.metadata === "object" ? record.metadata : {};
   const title = record.title || metadata.title;
   if (title) fields.title = String(title);
-  for (const key of METADATA_TEXT_KEYS) {
-    const text = flattenValue(metadata[key]);
+  // Every metadata value, not a whitelist: `published`, `canonical_url`,
+  // `language`, `og_type` and a nested object are all third-party text.
+  for (const [key, value] of Object.entries(metadata)) {
+    const text = flattenValue(value);
     if (text.trim()) fields[`metadata.${key}`] = text;
   }
   const tables = Array.isArray(record.tables) ? record.tables : [];
@@ -193,6 +195,9 @@ function screenFields(fields = {}, options = {}) {
   const maxFindings = options.maxFindings || MAX_FINDINGS;
   const result = {
     findings: [],
+    // Every field with at least one finding, before the display list is
+    // deduplicated.  Key cleanup needs all of them, not only the first.
+    field_hits: [],
     flags: [],
     hard: [],
     soft: [],
@@ -223,6 +228,9 @@ function screenFields(fields = {}, options = {}) {
     result.coverage[name] = true;
     const before = result.findings.length;
     const scanned = scanFindingsWithMeta(value, { maxFindings: remaining });
+    if (scanned.findings.length && !result.field_hits.includes(name)) {
+      result.field_hits.push(name);
+    }
     if (scanned.decode_exhausted) {
       // Candidates were left undecoded; the encoded layer is not complete.
       result.coverage.encoded = "not_checked";
@@ -404,6 +412,63 @@ function renameKey(container, oldKey, newKey) {
   for (const [key, value] of entries) container[key === oldKey ? candidate : key] = value;
 }
 
+function scrubResidual(node, needles) {
+  // Last line after key renaming: a duplicate key, an unchecked key or a key
+  // inside a nested object must not survive anywhere in the payload.
+  if (typeof node === "string") {
+    let value = node;
+    for (const needle of needles) {
+      if (needle) value = value.split(needle).join("[withheld]");
+    }
+    return value;
+  }
+  if (!node || typeof node !== "object") return node;
+  if (Array.isArray(node)) {
+    for (let index = 0; index < node.length; index += 1) {
+      node[index] = scrubResidual(node[index], needles);
+    }
+    return node;
+  }
+  for (const key of Object.keys(node)) {
+    const name = String(key);
+    if (needles.some((needle) => needle && name.includes(needle))) {
+      const value = node[key];
+      delete node[key];
+      let candidate = "[withheld]";
+      let index = 2;
+      while (Object.prototype.hasOwnProperty.call(node, candidate)) {
+        candidate = `[withheld]_${index}`;
+        index += 1;
+      }
+      node[candidate] = scrubResidual(value, needles);
+    } else {
+      node[key] = scrubResidual(node[key], needles);
+    }
+  }
+  return node;
+}
+
+function screenError(error, options = {}) {
+  // Error text can quote a redirect target or a page marker; it crosses the
+  // same boundary as a body.  A hit becomes a fixed message, with the detail
+  // left to the local log.
+  const gate = options.gate || "mark";
+  const code = String((error && error.code) || "unexpected");
+  const message = String((error && error.message) || "");
+  const hint = String((error && error.hint) || "");
+  const screened = screenFields({ message, hint }, { gate });
+  // Match the Python gateway: any finding withholds the diagnostic, not only
+  // a hard hit.  The model gets the code and a fixed message.
+  if (screened.withhold || screened.findings.length) {
+    return {
+      code,
+      message: "the browser run failed; details are in the local log",
+      hint: "",
+    };
+  }
+  return { code, message, hint };
+}
+
 function withheldReason(screened) {
   if (screened.hard && screened.hard.length) return "hard_rule";
   if (Object.keys(screened.provenance || {}).length) return "hidden_provenance";
@@ -425,12 +490,23 @@ function screenPayload(payload, options = {}) {
     gate,
     capabilities: options.capabilities,
     provenance: options.provenance,
+    maxFindings: options.maxFindings,
   });
+  const hitIds = (
+    screened.field_hits && screened.field_hits.length
+      ? screened.field_hits
+      : screened.findings.map((finding) => finding.field)
+  ).map(String);
   const badKeyIds = new Set(
-    screened.findings
-      .map((finding) => String(finding.field || ""))
-      .filter((id) => (byId.get(id) || {}).kind === "key"),
+    hitIds.filter((id) => (byId.get(id) || {}).kind === "key"),
   );
+  // A field the budget never reached has no finding to dedupe, but under a
+  // fail-closed gate its key is just as untrusted.
+  for (const [id, state] of Object.entries(screened.coverage || {})) {
+    if (state !== true && (byId.get(String(id)) || {}).kind === "key") {
+      badKeyIds.add(String(id));
+    }
+  }
   const badKeyTexts = [...badKeyIds]
     .map((id) => String((byId.get(id) || {}).key || ""))
     .filter(Boolean);
@@ -459,6 +535,7 @@ function screenPayload(payload, options = {}) {
       const item = byId.get(id);
       if (item) renameKey(item.container, item.key, "[withheld]");
     }
+    scrubResidual(payload, badKeyTexts);
   }
   return { screened, withheld: screened.withhold, reason, collected };
 }
@@ -1004,6 +1081,7 @@ module.exports = {
   scanFindingsWithMeta,
   screenFields,
   screenPayload,
+  screenError,
   collectUntrustedStrings,
   markScreened,
   isScreenedAt,

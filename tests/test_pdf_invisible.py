@@ -205,3 +205,44 @@ def test_alpha_zero_makes_the_hidden_layer_incomplete():
     assert document["invisible_coverage"]["alpha_zero_states"] == 1
     assert document["invisible_checked"] is False
     assert any("alpha" in warning for warning in document["warnings"])
+
+
+def test_unreadable_resources_are_not_a_clean_zero():
+    class BadPage:
+        def get(self, key):
+            raise ValueError("broken resources")
+
+    assert pdf._form_xobjects(BadPage()) == (0, False)
+    assert pdf._alpha_zero_states(BadPage()) == (0, False)
+
+
+def test_unreadable_resources_keep_the_layer_incomplete():
+    import time
+
+    class Contents:
+        def get_data(self):
+            return b"BT /F1 12 Tf (visible) Tj ET"
+
+    class Page:
+        def get_contents(self):
+            return Contents()
+
+        def get(self, key):
+            raise ValueError("broken resources")
+
+    class Reader:
+        pages = [Page()]
+
+    texts, coverage = pdf._invisible_text(Reader(), time.monotonic() + 5)
+    assert texts == []
+    assert coverage["resources_checked"] is False
+    assert coverage["checked"] is False
+
+
+def test_non_dictionary_resources_are_not_checked():
+    class ListPage:
+        def get(self, key):
+            return [1, 2, 3]
+
+    assert pdf._form_xobjects(ListPage()) == (0, False)
+    assert pdf._alpha_zero_states(ListPage()) == (0, False)

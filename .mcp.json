@@ -2,11 +2,15 @@
   "mcpServers": {
     "web-forager": {
       "command": "python",
-      "args": ["${CLAUDE_PLUGIN_ROOT}/mcp_server.py"]
+      "args": ["${CLAUDE_PLUGIN_ROOT}/mcp_server.py"],
+      "description": "HTTP-mode public-web search, fetch, research and document extraction; every record is screened under the operator input gate.",
+      "timeout": 300000
     },
     "web-forager-browser": {
       "command": "node",
-      "args": ["${CLAUDE_PLUGIN_ROOT}/browser/mcp_server.js"]
+      "args": ["${CLAUDE_PLUGIN_ROOT}/browser/mcp_server.js"],
+      "description": "Read-only browser playbooks (Bilibili, Zhihu, Xiaohongshu, WeChat, page-read) with robots checked and the operator input gate.",
+      "timeout": 300000
     }
   }
 }

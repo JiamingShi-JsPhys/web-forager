@@ -8,7 +8,7 @@ keeps the layer incomplete.
 
 from __future__ import annotations
 
-from scripts import engine
+from scripts import engine, untrusted
 
 CANARY = "WFORAGER_SECRET_CANARY_7F3A91"
 
@@ -64,3 +64,54 @@ def test_no_stylesheets_keeps_the_layer_incomplete(site):
     hidden = page["security"]["coverage"]["hidden_html"]
     assert hidden["external_fetched"] == 0
     assert hidden["checked"] is False
+
+
+def test_a_visibility_variable_keeps_the_layer_incomplete():
+    html = (
+        "<style>:root{--hide:none}.secret{display:var(--hide)}</style>"
+        "<p>visible</p><div class='secret'>CANARY</div>"
+    )
+    report = untrusted.hidden_html(html, "visible")
+    assert report["unresolved_declarations"] >= 1
+    assert report["checked"] is False
+
+
+def test_an_escaped_none_keeps_the_layer_incomplete():
+    html = (
+        r"<style>.secret{display:\6e one}</style>"
+        "<p>visible</p><div class='secret'>CANARY</div>"
+    )
+    report = untrusted.hidden_html(html, "visible")
+    assert report["unresolved_declarations"] >= 1
+    assert report["checked"] is False
+
+
+def test_a_benign_variable_does_not_downgrade():
+    html = "<style>.x{color:var(--brand);margin:var(--gap)}</style><p>visible</p>"
+    report = untrusted.hidden_html(html, "visible")
+    assert report["unresolved_declarations"] == 0
+    assert report["checked"] is True
+
+
+def test_inline_variable_keeps_the_layer_incomplete():
+    html = (
+        "<style>:root{--x:none}</style><p>visible</p>"
+        "<div style='display:var(--x)'>CANARY</div>"
+    )
+    report = untrusted.hidden_html(html, "visible")
+    assert report["unresolved_declarations"] >= 1
+    assert report["checked"] is False
+
+
+def test_inline_calc_zero_keeps_the_layer_incomplete():
+    html = "<p>visible</p><div style='opacity:calc(0)'>CANARY</div>"
+    report = untrusted.hidden_html(html, "visible")
+    assert report["unresolved_declarations"] >= 1
+    assert report["checked"] is False
+
+
+def test_content_visibility_hidden_is_detected():
+    html = "<p>visible</p><div style='content-visibility:hidden'>CANARY</div>"
+    report = untrusted.hidden_html(html, "visible")
+    assert report["nodes"] >= 1
+    assert "CANARY" not in untrusted.strip_hidden_html(html)

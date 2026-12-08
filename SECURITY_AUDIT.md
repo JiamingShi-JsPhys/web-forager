@@ -1,7 +1,7 @@
-# Security audit — 1.3.4-beta
+# Security audit — 1.3.4-beta.2
 
 **Date:** 2026-12-08  
-**Baseline:** the `1.3.4-beta` tree, carrying the `1.3.3` stable-release
+**Baseline:** the `1.3.4-beta.2` tree, carrying the `1.3.3` stable-release
 review (delivery completeness, CSS/PDF coverage, DNS guard, error and
 session paths) on top of the `1.3.3-beta` through `1.3.3-beta.4` work  
 **Scope:** every delivery path in the repository — HTTP fetch, the Python and
@@ -34,6 +34,12 @@ support it.
 | A delivered metadata field was never scanned (`published`, `modified`, `canonical_url`, …) | `metadata_text()` scans every metadata value; the page scan also covers `url`, `final_url`, `content_type` and `warnings` | `tests/test_delivery_gateway.py::test_metadata_published_is_screened` |
 | Two fields could collide on one path and hide a value | The gateway keys the scan by an opaque id; paths are labels only and are sanitized before delivery | `tests/test_delivery_gateway.py::test_path_collisions_cannot_hide_a_field`, `browser/tests/session-security.test.js` |
 | A JSON key could carry the payload | Nested keys are scanned; a matching key is renamed to `[withheld]` and removed from finding/coverage labels | `tests/test_delivery_gateway.py::test_a_json_key_is_screened`, `browser/tests/session-security.test.js` |
+| A repeated bad key survived because findings are deduplicated | `untrusted.screen()` records `field_hits` before dedupe; the gateway renames every hit and every unchecked key, then scrubs any surviving copy | `tests/test_key_withholding.py`, `browser/tests/gateway-gaps.test.js` |
+| Browser metadata used a whitelist | `recordTextFields` flattens every metadata value; `browser_run` screens the whole record with `screenPayload` before sealing | `browser/tests/gateway-gaps.test.js` |
+| Browser errors bypassed the gate | `screenError()` in `run.js fail()`; the MCP bridge fallback returns a fixed `bridge_error` instead of stderr | `browser/tests/gateway-gaps.test.js` |
+| CSS variables or escapes could hide text with `checked: true` | `unresolved_declarations` on visibility-relevant properties keeps the layer incomplete; inline styles and `calc()` values are included | `tests/test_stylesheets.py` |
+| A PDF resource parse failure looked like a clean zero | The helpers return `(count, checked)`; a non-dictionary `/Resources` is unreadable and `resources_checked` is part of the coverage | `tests/test_pdf_invisible.py` |
+| A broken DOCX `styles.xml` was silently ignored | `styles_checked: false` becomes `document_styles.checked: false` | `tests/test_hidden_sources.py` |
 | Error envelopes quoted remote text | `delivery.screen_error()` replaces a positive diagnostic with a fixed message in both MCP and CLI paths | `tests/test_delivery_gateway.py::test_error_messages_are_screened` |
 | HTML `@import` and CSS comments hid coverage gaps | `@import` sets `import_rules` and `checked: false`; comments are stripped before hidden-node matching | `tests/test_hidden_sources.py` |
 | PDF transparency-based hiding was unverified | `ExtGState` with `ca`/`CA` 0 sets `alpha_zero_states` and `checked: false` | `tests/test_pdf_invisible.py::test_alpha_zero_makes_the_hidden_layer_incomplete` |
@@ -44,6 +50,26 @@ support it.
 
 These are known and documented; they are not silent.
 
+- **DNS pinning is not implemented.** The guard resolves and checks the
+  addresses, then the HTTP client resolves the name again to connect. A
+  rebinding resolver can answer differently the second time; the 5 s DNS cap
+  and the CLI deadline fence bound the wait, not the target. Full pinning needs
+  the TCP connection bound to a verified IP while Host and TLS SNI stay the
+  original name, re-checked on every redirect and in browser mode.
+- **The MCP watchdog timeout is an answer, not a cancellation.** The worker is
+  a daemon thread; after `tool_timeout` it may still be inside a blocked call.
+  The 150 s action budget normally ends it first, but a disabled budget or a
+  blocking C call can outlive the response. `child.kill()` in the browser MCP
+  stops the CLI child but does not reap a bridge or Chromium it spawned.
+- **Browser `compliance.checks` older than the last 20 are not copied into the
+  record** (pre-existing); those URLs are page-influenced. The in-tree
+  playbooks return object summaries, so the primitive-summary path is not
+  reachable.
+- **CSS `color: var(--x)` is not treated as a hiding declaration.** Only
+  visibility-relevant properties (`display`, `visibility`, `opacity`,
+  `font-size`, `clip`, `clip-path`, `transform`, `left`, `top`, `text-indent`,
+  `content-visibility`) are checked for unresolved values; a variable used to
+  paint text transparent is still not modelled.
 - **PDF Form XObject state is reported, not isolated.** The splitter tracks
   `Tr` and `q`/`Q` inside a content stream, but pypdf reuses the visitor across
   Form XObject boundaries. A PDF containing a form reports
@@ -97,8 +123,8 @@ has no row, so the table cannot drift from the code.
 ## Verification
 
 ```bash
-python -m pytest                      # 635 collected: 632 passed, 3 skipped
-node --test "browser/tests/*.test.js" # 118 passed
+python -m pytest                      # 648 collected: 645 passed, 3 skipped
+node --test "browser/tests/*.test.js" # 123 passed
 python run.py --action eval-injection --gates off,mark,strict,paranoid
 ```
 

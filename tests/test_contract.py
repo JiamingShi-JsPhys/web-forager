@@ -33,6 +33,7 @@ SECURITY_KEYS = {
     "risk_level",
     "disposition",
     "rule_catalog",
+    "field_hits",
 }
 
 

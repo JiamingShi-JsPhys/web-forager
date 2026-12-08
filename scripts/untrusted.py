@@ -837,7 +837,27 @@ _HIDDEN_STYLE = re.compile(
     r"|clip\s*:\s*rect\(\s*0(?:[,\s]+0){3}\s*\)"
     r"|clip-path\s*:\s*inset\(\s*(?:50|100)%"
     r"|transform\s*:\s*scale\(\s*0\s*\)"
+    r"|content-visibility\s*:\s*hidden"
     r"|(?:left|top|text-indent)\s*:\s*-\d{3,}(?:px|em|%)",
+    re.I,
+)
+# A visibility-relevant declaration whose value the static regex cannot
+# resolve: a custom property, an environment/attribute value, or a CSS escape
+# that may spell `none`.  Only properties that can hide content are counted; a
+# `color: var(--brand)` is not a hidden-text signal, and treating it as one
+# would make every modern stylesheet incomplete.
+_CSS_UNRESOLVED = re.compile(
+    r"(?:display|visibility|opacity|font-size|clip|clip-path|transform"
+    r"|left|top|text-indent|content-visibility)\s*:\s*[^;}]*?"
+    r"(?:var\s*\(|env\s*\(|attr\s*\(|\\[0-9a-fA-F]{1,6})",
+    re.I,
+)
+# A function-valued hiding declaration (`opacity:calc(0)`,
+# `transform:scale(calc(0))`, `clip-path:inset(calc(50%))`).  Only a zero in
+# the expression is counted; a layout `left:calc(10px)` is not a hiding signal.
+_CSS_UNRESOLVED_FN = re.compile(
+    r"(?:opacity|font-size|transform|clip|clip-path|content-visibility)\s*:\s*"
+    r"[^;}]*?(?:calc|min|max|clamp)\s*\([^)]*?0",
     re.I,
 )
 _CSS_BLOCK = re.compile(r"([^{}]+)\{([^{}]*)\}", re.S)
@@ -885,6 +905,9 @@ def _css_hidden_elements(
     for css in css_texts:
         if stats is not None:
             stats["imports"] = stats.get("imports", 0) + css.lower().count("@import")
+            stats["unresolved"] = stats.get("unresolved", 0) + len(
+                _CSS_UNRESOLVED.findall(css)
+            )
         for match in _CSS_BLOCK.finditer(css):
             if not _HIDDEN_STYLE.search(match.group(2)):
                 continue
@@ -984,6 +1007,7 @@ def hidden_html(
         "unparsed_selectors": 0,
         "import_rules": 0,
         "imports_fetched": 0,
+        "unresolved_declarations": 0,
     }
     if not html or len(html) > MAX_HIDDEN_SCAN_CHARS:
         return report
@@ -1000,6 +1024,7 @@ def hidden_html(
     }
     report["unparsed_selectors"] = css_stats.get("unparsed_selectors", 0)
     report["import_rules"] = css_stats.get("imports", 0)
+    report["unresolved_declarations"] = css_stats.get("unresolved", 0)
     links = sum(
         1
         for link in soup.find_all("link")
@@ -1011,6 +1036,7 @@ def hidden_html(
     report["external_stylesheets"] = max(0, links - report["external_fetched"])
     report["imports_fetched"] = max(0, int(imports_fetched))
     compact_markdown = re.sub(r"\s+", "", markdown or "")
+    inline_unresolved = 0
     counted: set[int] = set()
     for index, element in enumerate(soup.find_all(True)):
         if index >= max_elements:
@@ -1021,6 +1047,8 @@ def hidden_html(
         if any(id(parent) in counted for parent in element.parents):
             continue
         style = _strip_css_comments(str(element.get("style") or ""))
+        if _CSS_UNRESOLVED.search(style) or _CSS_UNRESOLVED_FN.search(style):
+            inline_unresolved += 1
         hidden = (
             element.has_attr("hidden")
             or str(element.get("aria-hidden", "")).lower() == "true"
@@ -1039,6 +1067,9 @@ def hidden_html(
             report["also_in_markdown"] += 1
         else:
             report["excluded"] += 1
+    # An inline style is the same style layer as a <style> block; a
+    # `display:var(--x)` there must downgrade the report too.
+    report["unresolved_declarations"] += inline_unresolved
     # An external stylesheet, or a selector soupsieve could not parse, means
     # the style layer was not fully read: a hidden class may still be in the
     # body.  Reporting `checked: true` here would let a paranoid run treat an
@@ -1047,6 +1078,7 @@ def hidden_html(
         not report["truncated"]
         and not report["external_stylesheets"]
         and not report["unparsed_selectors"]
+        and not report["unresolved_declarations"]
         and report["import_rules"] <= report["imports_fetched"]
     )
     return report
@@ -1161,6 +1193,11 @@ def screen(
 
     result: dict[str, Any] = {
         "findings": [],
+        # Every field that produced at least one finding, before the display
+        # list is deduplicated.  The output gateway needs this to clean every
+        # occurrence of a bad JSON key, not only the first one that survived
+        # dedupe.
+        "field_hits": [],
         "flags": [],
         "hard": [],
         "soft": [],
@@ -1190,6 +1227,8 @@ def screen(
         result["coverage"][name] = True
         before = len(result["findings"])
         scanned, meta = scan_findings_with_meta(value, max_findings=remaining)
+        if scanned and name not in result["field_hits"]:
+            result["field_hits"].append(name)
         if meta.get("decode_exhausted"):
             # Some encoded candidates were never decoded.  Saying the encoded
             # layer was checked would report an incomplete scan as clean.

@@ -16,6 +16,7 @@ const { doctorReport } = require("./lib/doctor");
 const {
   screenFields,
   screenPayload,
+  screenError,
   markScreened,
   withheldReason,
   recordTextFields,
@@ -25,6 +26,8 @@ const {
   CATALOG_DIGEST,
   CATALOG_MISMATCHES,
 } = require("./lib/untrusted");
+
+let ACTIVE_GATE = "";
 
 const EXIT = {
   argument: 2,
@@ -184,6 +187,7 @@ async function main() {
     return 0;
   }
 
+  ACTIVE_GATE = options.inputGate || "";
   if (options.list) {
     const items = listPlaybooks();
     if (options.agent) process.stdout.write(`${JSON.stringify({ ok: true, data: items })}\n`);
@@ -319,7 +323,10 @@ async function main() {
     const originalUrls = [record.url, record.final_url]
       .filter(Boolean)
       .map((value) => String(value));
-    const screened = screenFields(recordTextFields(record), { gate });
+    // The whole record, not a field whitelist: metadata, nested objects and
+    // third-party keys all cross the same boundary.
+    const gateway = screenPayload(record, { gate });
+    const screened = gateway.screened || screenFields(recordTextFields(record), { gate });
     record.trust = "untrusted";
     record.injection_flags = screened.flags;
     record.injection_findings = screened.findings;
@@ -536,19 +543,26 @@ async function main() {
   return 0;
 }
 
-function fail(error, agent) {
+function fail(error, agent, gate) {
   const actorError = asActorError(error);
+  const selected = gate || ACTIVE_GATE || process.env.WEB_FORAGER_INPUT_GATE || "mark";
+  const safeGate = ["off", "mark", "strict", "paranoid"].includes(selected)
+    ? selected
+    : "mark";
+  // A failure can quote a redirect target or a page marker; the error path is
+  // a delivery path too.
+  const safe = screenError(actorError, { gate: safeGate });
   if (agent) {
     process.stdout.write(
       `${JSON.stringify({
         ok: false,
-        error: { code: actorError.code, message: actorError.message, hint: actorError.hint },
+        error: { code: safe.code, message: safe.message, hint: safe.hint },
       })}\n`,
     );
   } else {
     process.stderr.write(
-      `web-forager-browser: ${actorError.code}: ${actorError.message}` +
-        `${actorError.hint ? `\nhint: ${actorError.hint}` : ""}\n`,
+      `web-forager-browser: ${safe.code}: ${safe.message}` +
+        `${safe.hint ? `\nhint: ${safe.hint}` : ""}\n`,
     );
   }
   return EXIT[actorError.code] || EXIT.unexpected;

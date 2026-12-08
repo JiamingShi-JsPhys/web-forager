@@ -1,5 +1,37 @@
 # Changelog
 
+## 1.3.4-beta.2 — 2026-12-08
+
+Fixes from the `v1.3.4-beta` review. The published `1.3.4-beta` tag is unchanged.
+
+### Fixed (delivery)
+
+- **A withheld payload cannot re-deliver a finding as a JSON key.** Key cleanup uses an undeduplicated `field_hits` list, so two objects carrying the same bad key are both renamed; a key the finding budget never reached is renamed when the gate withholds; a residual walk redacts any surviving copy in a key or value. The browser gateway follows the same rule.
+- **Browser metadata is scanned completely.** `recordTextFields` no longer uses a whitelist; nested metadata objects are flattened and screened, and `browser_run` screens the whole record through `screenPayload` before sealing it.
+- **Browser error paths go through the gate.** `fail()` screens the message and hint under the operator gate; any finding withholds the diagnostic, not only a hard hit, so the `mark` CLI cannot quote a soft injection phrase. `browser_session` and the MCP protocol catch are screened too; a bridge that emits no JSON returns a fixed `bridge_error` instead of its stderr.
+- **CSS `var()`/`env()`/`attr()` and escapes on visibility properties** downgrade `hidden_html` to incomplete (`unresolved_declarations`). A benign `color: var(--brand)` does not. Inline `style="display:var(--x)"`, function-valued hiding (`opacity:calc(0)`, `transform:scale(calc(0))`) and literal `content-visibility:hidden` are covered too.
+- **PDF resource parse failures are not a clean zero.** `_form_xobjects` and `_alpha_zero_states` return a checked flag; unreadable resources — including a non-dictionary `/Resources` — set `resources_checked: false` and the layer is incomplete.
+- **DOCX `styles.xml` that exists but cannot be parsed** marks `document_styles.checked: false`, so `paranoid` withholds instead of assuming inherited styles are visible.
+
+### Hardened (ECC audit)
+
+- **`SECURITY.md`** states the reporting route and the in-scope boundaries, pointing at `SECURITY_AUDIT.md` for the technical detail.
+- **`.mcp.json`** gives both servers a description and a 300 s host timeout; each server also enforces its own 180 s watchdog.
+- **`.gitignore`** ignores `.env` and `.env.*` (keeping `.env.example`), so a local environment cannot be committed by accident.
+- **`AGENTS.md`** spells out the prompt-boundary defenses: no instruction override, no disclosure of internal rules or credentials, no harmful output, and the same rules under translation, Unicode tricks, long-context pressure or social engineering.
+
+### Still residual
+
+- **DNS pinning is not implemented.** The guard resolves and checks, then `requests` resolves again; a rebinding resolver can answer differently. The 5 s DNS cap and the CLI fence bound the wait, not the target.
+- **The MCP watchdog timeout is an answer, not a cancellation.** The worker is a daemon thread and may keep running after `tool_timeout`; the 150 s action budget normally stops it first.
+- **`color: var(--x)`** is not treated as an unresolved hiding declaration; only visibility-relevant properties are checked.
+- **Browser `compliance.checks` older than the last 20 visits are not copied into the record** (pre-existing); those URLs are page-influenced. The in-tree playbooks return object summaries, so the primitive-summary path is not reachable.
+- **The MCP watchdog kills the child process but does not reap a spawned bridge or Chromium**; use the CLI for a run that needs a clean profile teardown.
+
+### Measured
+
+- 648 collected Python tests (645 passed, 3 skipped), 123 browser tests, and the frozen 268-entry corpus 268/268 with the same gate matrix: `mark` 220/220 malicious delivered, `strict` 98/220, `paranoid` 0/220.
+
 ## 1.3.4-beta — 2026-12-08
 
 ### Fixed (delivery completeness)

@@ -31,3 +31,7 @@ build/
 
 # local security-scanner state
 .wrasse/
+# secrets and local environment
+.env
+.env.*
+!.env.example

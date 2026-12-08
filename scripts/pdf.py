@@ -109,51 +109,58 @@ def _strings_in(segment: bytes) -> list[str]:
     return values
 
 
-def _form_xobjects(page: Any) -> int:
-    """Count Form XObjects in a page's resources.
+def _form_xobjects(page: Any) -> tuple[int, bool]:
+    """Count Form XObjects and whether the resource dictionary was readable.
 
     pypdf reuses the text visitor across form boundaries without telling it
     where one form ends, so a rendering mode set inside a form can leak into
     the operator that follows it.  The layer is reported as not fully checked
-    rather than claiming the separation is exact.
+    rather than claiming the separation is exact.  A resource dictionary that
+    cannot be parsed is ``checked: False``, not a clean count of zero.
     """
 
     try:
         resources = page.get("/Resources")
         if resources is None:
-            return 0
+            return 0, True
         resources = resources.get_object() if hasattr(resources, "get_object") else resources
+        if not hasattr(resources, "get"):
+            # A non-dictionary `/Resources` (an array or a bare object) does
+            # not expose /XObject; that is unreadable, not "nothing there".
+            return 0, False
         xobjects = resources.get("/XObject") if hasattr(resources, "get") else None
         if xobjects is None:
-            return 0
+            return 0, True
         xobjects = xobjects.get_object() if hasattr(xobjects, "get_object") else xobjects
         count = 0
         for item in xobjects.values():
             obj = item.get_object() if hasattr(item, "get_object") else item
             if str(obj.get("/Subtype", "")) == "/Form":
                 count += 1
-        return count
+        return count, True
     except Exception:
-        return 0
+        return 0, False
 
 
-def _alpha_zero_states(page: Any) -> int:
-    """Count ExtGState entries that make text fully transparent.
+def _alpha_zero_states(page: Any) -> tuple[int, bool]:
+    """Count transparent ExtGState entries and whether they were readable.
 
     ``3 Tr`` is not the only way to hide text: a page can draw ordinary text
     and set the fill alpha to zero through ``gs``.  Until the full visual
     state is computed, the presence of such a state means the invisible-text
-    layer was not fully verified.
+    layer was not fully verified.  A parse failure is ``checked: False``.
     """
 
     try:
         resources = page.get("/Resources")
         if resources is None:
-            return 0
+            return 0, True
         resources = resources.get_object() if hasattr(resources, "get_object") else resources
+        if not hasattr(resources, "get"):
+            return 0, False
         states = resources.get("/ExtGState") if hasattr(resources, "get") else None
         if states is None:
-            return 0
+            return 0, True
         states = states.get_object() if hasattr(states, "get_object") else states
         count = 0
         for item in states.values():
@@ -166,9 +173,9 @@ def _alpha_zero_states(page: Any) -> int:
                         break
                 except (TypeError, ValueError):
                     continue
-        return count
+        return count, True
     except Exception:
-        return 0
+        return 0, False
 
 
 def _invisible_text(reader: Any, deadline: float) -> tuple[list[str], dict[str, Any]]:
@@ -188,6 +195,7 @@ def _invisible_text(reader: Any, deadline: float) -> tuple[list[str], dict[str, 
     char_limit_hit = False
     form_xobjects = 0
     alpha_zero = 0
+    resources_checked = True
     for page in reader.pages:
         if time.monotonic() > deadline:
             timed_out = True
@@ -200,8 +208,12 @@ def _invisible_text(reader: Any, deadline: float) -> tuple[list[str], dict[str, 
         if not data:
             continue
         pages_read += 1
-        form_xobjects += _form_xobjects(page)
-        alpha_zero += _alpha_zero_states(page)
+        forms, forms_checked = _form_xobjects(page)
+        alphas, alphas_checked = _alpha_zero_states(page)
+        form_xobjects += forms
+        alpha_zero += alphas
+        if not forms_checked or not alphas_checked:
+            resources_checked = False
         modes = [(match.start(), int(match.group(1))) for match in _TR_SET.finditer(data)]
         if not modes:
             continue
@@ -237,6 +249,7 @@ def _invisible_text(reader: Any, deadline: float) -> tuple[list[str], dict[str, 
         and pages_read == total_pages
         and form_xobjects == 0
         and alpha_zero == 0
+        and resources_checked
     )
     return texts, {
         "checked": complete,
@@ -246,6 +259,7 @@ def _invisible_text(reader: Any, deadline: float) -> tuple[list[str], dict[str, 
         "char_limit_hit": char_limit_hit,
         "form_xobjects": form_xobjects,
         "alpha_zero_states": alpha_zero,
+        "resources_checked": resources_checked,
     }
 
 

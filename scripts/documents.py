@@ -253,6 +253,7 @@ def extract_docx(data: bytes) -> dict[str, Any]:
         names = set(archive.namelist())
         document = engine.parse_xml(_read_member(archive, "word/document.xml").decode("utf-8", "replace"))
         styles = _DocxStyles(None)
+        styles_checked = True
         if "word/styles.xml" in names:
             try:
                 styles = _DocxStyles(
@@ -261,8 +262,10 @@ def extract_docx(data: bytes) -> dict[str, Any]:
                     )
                 )
             except Exception:
-                # An unreadable style table must not turn every run into
-                # "visible"; keep the direct-run check and say nothing extra.
+                # The file exists but cannot be read: a hidden style may be in
+                # it, so the inherited-style layer is not "checked".  Keep the
+                # direct-run check and report the layer as incomplete.
+                styles_checked = False
                 styles = _DocxStyles(None)
         metadata: dict[str, str] = {}
         if "docProps/core.xml" in names:
@@ -368,6 +371,7 @@ def extract_docx(data: bytes) -> dict[str, Any]:
         "tables": tables,
         "hidden_text": "\n\n".join(dict.fromkeys(hidden_blocks)),
         "provenance": "hidden_run" if hidden_blocks else "",
+        "styles_checked": styles_checked,
         "supplementary": supplementary,
         "metadata": {
             "title": title,

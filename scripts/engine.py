@@ -53,7 +53,7 @@ from bs4.element import NavigableString, Tag
 
 from . import delivery, untrusted
 
-__version__ = "1.3.4-beta"
+__version__ = "1.3.4-beta.2"
 
 DEFAULT_USER_AGENT = (
     f"WebForager/{__version__} (Information Gathering; "
@@ -5482,6 +5482,12 @@ def fetch_page(
                     external_fetched=stylesheet_stats["fetched"],
                     imports_fetched=stylesheet_stats["imports_fetched"],
                 )
+            if document_kind == "docx":
+                # A styles.xml that exists but cannot be parsed may carry a
+                # hidden run; the inherited-style layer is not checked.
+                capabilities["document_styles"] = {
+                    "checked": bool(document.get("styles_checked", True))
+                }
             if is_pdf_payload:
                 # Hidden text is detected from the content stream when pypdf
                 # can read it; when it cannot, say "not_checked" instead of

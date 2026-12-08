@@ -26,6 +26,7 @@ Two rules keep the boundary honest:
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 from . import untrusted
@@ -178,6 +179,41 @@ def _rename_key(container: dict[Any, Any], old: Any, new: str) -> None:
         container[candidate if key == old else key] = value
 
 
+def _scrub_residual(node: Any, needles: tuple[str, ...]) -> Any:
+    """Redact any surviving copy of a withheld key, whatever field holds it.
+
+    The deduplicated finding list decides *that* a payload is withheld; it does
+    not enumerate every key that carried the text.  This walk is the last line:
+    it depends on neither field ids nor coverage states, so a duplicate key, an
+    unchecked key, or a key inside a nested object is still cleaned.
+    """
+
+    if isinstance(node, dict):
+        for key in list(node.keys()):
+            name = str(key)
+            if any(needle and needle in name for needle in needles):
+                value = node.pop(key)
+                candidate = "[withheld]"
+                index = 2
+                while candidate in node:
+                    candidate = f"[withheld]_{index}"
+                    index += 1
+                node[candidate] = _scrub_residual(value, needles)
+            else:
+                node[key] = _scrub_residual(node[key], needles)
+        return node
+    if isinstance(node, list):
+        for index, item in enumerate(node):
+            node[index] = _scrub_residual(item, needles)
+        return node
+    if isinstance(node, str):
+        for needle in needles:
+            if needle and needle in node:
+                node = node.replace(needle, "[withheld]")
+        return node
+    return node
+
+
 def withheld_reason(screened: dict[str, Any]) -> str:
     """Why the gate withheld, kept apart from what the scan concluded."""
 
@@ -219,7 +255,7 @@ def _security_block(
 
 
 def screen_envelope(
-    payload: dict[str, Any], *, gate: str = "mark"
+    payload: dict[str, Any], *, gate: str = "mark", max_findings: int | None = None
 ) -> dict[str, Any]:
     """Screen every unscreened string in a tool payload before it is returned.
 
@@ -236,11 +272,24 @@ def screen_envelope(
 
     by_id = {item["id"]: item for item in collected}
     fields = {item["id"]: item["text"] for item in collected}
-    screened = untrusted.screen(fields, gate=gate, capabilities={"gateway": True})
+    screen_kwargs: dict[str, Any] = {}
+    if max_findings is not None:
+        screen_kwargs["max_findings"] = max_findings
+    screened = untrusted.screen(
+        fields, gate=gate, capabilities={"gateway": True}, **screen_kwargs
+    )
+    hit_ids = [str(item) for item in screened.get("field_hits", [])]
+    if not hit_ids:
+        hit_ids = [str(finding.get("field", "")) for finding in screened["findings"]]
     bad_key_ids = {
-        str(finding.get("field", ""))
-        for finding in screened["findings"]
-        if by_id.get(str(finding.get("field", "")), {}).get("kind") == "key"
+        ident for ident in hit_ids if by_id.get(ident, {}).get("kind") == "key"
+    }
+    # A field the finding budget never reached has no finding to dedupe, but
+    # under a fail-closed gate its key is just as untrusted.  Clean it too.
+    bad_key_ids |= {
+        str(ident)
+        for ident, state in screened["coverage"].items()
+        if state is not True and by_id.get(str(ident), {}).get("kind") == "key"
     }
     bad_key_texts = {
         str(by_id[ident].get("key", "")) for ident in bad_key_ids if ident in by_id
@@ -295,7 +344,9 @@ def screen_envelope(
             withheld=True,
             reason=reason,
         )
-        return payload
+        return _scrub_residual(
+            payload, tuple(text for text in bad_key_texts if text)
+        )
 
     findings = screened["findings"]
     payload["withheld"] = False
