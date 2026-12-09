@@ -53,7 +53,7 @@ from bs4.element import NavigableString, Tag
 
 from . import delivery, untrusted
 
-__version__ = "1.3.4-beta.2"
+__version__ = "1.3.4-beta.3"
 
 DEFAULT_USER_AGENT = (
     f"WebForager/{__version__} (Information Gathering; "
@@ -5258,6 +5258,8 @@ def fetch_page(
         )
         document_kind = ""
         feed_format = ""
+        feed_hidden_seen = False
+        feed_hidden_checked = True
         document_hidden = ""
         document_hidden_label = ""
         document_supplementary = ""
@@ -5321,6 +5323,8 @@ def fetch_page(
         ):
             feed = feeds.extract(html, limit=max(1, config.num_results))
             feed_format = feed["format"]
+            feed_hidden_seen = bool(feed.get("hidden_html_seen"))
+            feed_hidden_checked = bool(feed.get("hidden_checked", True))
             markdown = feed["markdown"]
             metadata = feeds.to_metadata(feed, final_url)
             tables = []
@@ -5458,6 +5462,7 @@ def fetch_page(
                 limit=config.max_links,
                 same_site=config.follow == "same-site",
             )
+        audit_url = ""
         security = _initial_security(config.input_gate)
         if config.input_gate != "off":
             # Every textual field of the record is screened, not just the body:
@@ -5482,12 +5487,17 @@ def fetch_page(
                     external_fetched=stylesheet_stats["fetched"],
                     imports_fetched=stylesheet_stats["imports_fetched"],
                 )
-            if document_kind == "docx":
-                # A styles.xml that exists but cannot be parsed may carry a
-                # hidden run; the inherited-style layer is not checked.
+            if document_kind in ("docx", "epub"):
+                # A styles.xml (DOCX) or package CSS (EPUB) that exists but
+                # cannot be read may carry a hidden run; the inherited-style
+                # layer is not checked.
                 capabilities["document_styles"] = {
                     "checked": bool(document.get("styles_checked", True))
                 }
+            if feed_format and feed_hidden_seen:
+                # An HTML-bearing feed summary was stripped like a page; if its
+                # hidden layer could not be fully read, say so.
+                capabilities["feed_html"] = {"checked": feed_hidden_checked}
             if is_pdf_payload:
                 # Hidden text is detected from the content stream when pypdf
                 # can read it; when it cannot, say "not_checked" instead of
@@ -5545,13 +5555,19 @@ def fetch_page(
                 # links, OCR text and document supplements all carry the same
                 # untrusted strings.  Clear every field derived from the page
                 # and redact each finding's snippet so the evidence cannot
-                # re-deliver the payload the gate just blocked.
+                # re-deliver the payload the gate just blocked.  The URL,
+                # redirect target, content type and warnings are fields too:
+                # a query string or a page marker can carry the payload.
+                audit_url = final_url or url
                 injection_findings = untrusted.redacted(screened["findings"])
                 injection_flags = untrusted.codes(injection_findings)
                 markdown = ""
                 tables = []
                 metadata = {}
                 links = []
+                url = ""
+                final_url = ""
+                content_type = ""
                 trust = "rejected"
                 withheld_reason = (
                     "hard_rule"
@@ -5564,14 +5580,13 @@ def fetch_page(
                     if screened["scan_status"] == "partial"
                     else "policy"
                 )
-                warnings.insert(
-                    0,
+                warnings = [
                     untrusted.withheld(
                         screened["hard"] or screened["flags"] or ["INCOMPLETE_SCAN"],
                         reason=withheld_reason,
                         gate=config.input_gate,
-                    ),
-                )
+                    )
+                ]
             elif injection_findings:
                 warnings.insert(0, untrusted.warning(injection_flags, injection_findings))
             security.update(
@@ -5629,7 +5644,9 @@ def fetch_page(
         }
         if config.audit_log:
             try:
-                untrusted.append_audit(config.audit_log, security, final_url or url)
+                untrusted.append_audit(
+                    config.audit_log, security, audit_url or final_url or url
+                )
             except OSError as exc:
                 # An unwritable audit path must not lose the page.
                 warnings.append(f"audit log not written: {exc}")

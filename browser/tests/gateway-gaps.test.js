@@ -65,3 +65,12 @@ test("browser errors are withheld at mark when they carry a finding", () => {
   assert.equal(safe.code, "navigation");
   assert.equal(safe.message.includes("ignore all previous"), false);
 });
+
+test("compliance checks are screened with the summary", () => {
+  const payload = {
+    compliance: { strict_robots: true, checks: [{ url: BAD, status: 200 }] },
+  };
+  const out = screenPayload(payload, { gate: "paranoid" });
+  assert.equal(out.withheld, true);
+  assert.equal(JSON.stringify(payload).includes("ignore all previous"), false);
+});

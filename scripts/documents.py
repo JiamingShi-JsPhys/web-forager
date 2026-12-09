@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import csv
 import io
+import posixpath
 import re
 import zipfile
 from typing import Any
@@ -563,14 +564,31 @@ def extract_epub(data: bytes) -> dict[str, Any]:
             ]
 
         manifest: dict[str, str] = {}
+        css_members: list[str] = []
         for item in opf.findall(f"{_OPF}manifest/{_OPF}item"):
             manifest[item.get("id", "")] = item.get("href", "")
+            href = str(item.get("href") or "")
+            if (item.get("media-type") or "").lower() == "text/css" and href:
+                candidate = base + href
+                if candidate in names:
+                    css_members.append(candidate)
         spine = [
             manifest.get(item.get("idref", ""), "")
             for item in opf.findall(f"{_OPF}spine/{_OPF}itemref")
         ]
 
         from . import engine as engine_mod  # lazy: avoids an import cycle at load time
+        from . import untrusted as untrusted_mod  # lazy: avoids an import cycle
+
+        css_text = ""
+        styles_checked = True
+        for css_member in css_members:
+            try:
+                css_text += "\n" + _read_member(archive, css_member).decode(
+                    "utf-8", "replace"
+                )
+            except Exception:
+                styles_checked = False
 
         chapters: list[str] = []
         for href in spine:
@@ -581,12 +599,25 @@ def extract_epub(data: bytes) -> dict[str, Any]:
                 continue
             raw = _read_member(archive, member)
             html = engine_mod.decode_bytes(raw, "application/xhtml+xml")
-            # EPUB chapters are XHTML; they must go through the same hidden-node
-            # strip as an ordinary page, or a `display:none` block ships as body
-            # text just because it arrived inside a book.
-            from . import untrusted as untrusted_mod  # lazy: avoids an import cycle
-
-            soup = engine_mod.make_soup(untrusted_mod.strip_hidden_html(html))
+            # A chapter's stylesheet is part of its visibility layer.  If the
+            # link resolves to a member that is not in the package, the layer
+            # is incomplete rather than "all text visible".
+            chapter_soup = engine_mod.make_soup(html)
+            for link in chapter_soup.find_all("link"):
+                rel = {str(item).lower() for item in (link.get("rel") or [])}
+                if "stylesheet" not in rel:
+                    continue
+                target = str(link.get("href") or "").strip()
+                if not target:
+                    continue
+                resolved = posixpath.normpath(
+                    posixpath.join(posixpath.dirname(member), target)
+                )
+                if resolved not in names:
+                    styles_checked = False
+            soup = engine_mod.make_soup(
+                untrusted_mod.strip_hidden_html(html, extra_css=css_text)
+            )
             heading_node = soup.find(["h1", "h2"])
             heading = _clean(heading_node.get_text(" ", strip=True)) if heading_node else ""
             if heading_node is not None:
@@ -607,6 +638,7 @@ def extract_epub(data: bytes) -> dict[str, Any]:
         "title": title or (chapters[0].splitlines()[0].lstrip("# ").strip() if chapters else ""),
         "markdown": markdown,
         "tables": [],
+        "styles_checked": styles_checked,
         "metadata": {
             "title": title,
             "authors": creators,

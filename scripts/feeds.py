@@ -27,6 +27,28 @@ def _clean(value: Any, limit: int = 1200) -> str:
     return text[:limit]
 
 
+def _clean_html(value: Any, limit: int = 1200) -> tuple[str, bool, bool]:
+    """Clean an HTML-bearing summary and say whether it was fully checked.
+
+    Stripping tags alone would leave a `display:none` span in the summary and
+    erase the evidence that it was hidden.  Returns ``(text, checked, seen)``:
+    ``seen`` is whether the value carried HTML at all, and ``checked`` is the
+    hidden-node layer's own completeness report.
+    """
+
+    text = html_lib.unescape(str(value or ""))
+    if "<" not in text:
+        text = re.sub(r"\s+", " ", text).strip()
+        return text[:limit], True, False
+    from . import untrusted
+
+    report = untrusted.hidden_html(text, "")
+    visible = untrusted.strip_hidden_html(text)
+    visible = re.sub(r"<[^>]+>", " ", visible)
+    visible = re.sub(r"\s+", " ", visible).strip()
+    return visible[:limit], bool(report.get("checked")), True
+
+
 def _text(node: Any, path: str = "") -> str:
     target = node.find(path) if path else node
     return (target.text or "").strip() if target is not None else ""
@@ -43,13 +65,16 @@ def _atom_link(entry: Any) -> str:
 
 
 def _atom_entry(entry: Any) -> dict[str, Any]:
+    summary, summary_checked, summary_html = _clean_html(
+        _text(entry, f"{_ATOM}summary") or _text(entry, f"{_ATOM}content")
+    )
     return {
         "title": _clean(_text(entry, f"{_ATOM}title"), 300),
         "url": _atom_link(entry),
         "published": _text(entry, f"{_ATOM}published") or _text(entry, f"{_ATOM}updated"),
-        "summary": _clean(
-            _text(entry, f"{_ATOM}summary") or _text(entry, f"{_ATOM}content")
-        ),
+        "summary": summary,
+        "_summary_checked": summary_checked,
+        "_summary_html": summary_html,
         "authors": [
             _clean(_text(author, f"{_ATOM}name"), 120)
             for author in entry.findall(f"{_ATOM}author")
@@ -69,11 +94,14 @@ def _rss_item(item: Any, rss1: bool = False) -> dict[str, Any]:
     if not summary:
         summary = _text(item, f"{_CONTENT}encoded")
     author = _text(item, f"{_DC}creator") or _text(item, f"{ns}author")
+    summary_text, summary_checked, summary_html = _clean_html(summary)
     return {
         "title": _clean(_text(item, f"{ns}title"), 300),
         "url": _text(item, f"{ns}link") or _text(item, f"{ns}guid"),
         "published": _text(item, f"{ns}pubDate") or _text(item, f"{_DC}date"),
-        "summary": _clean(summary),
+        "summary": summary_text,
+        "_summary_checked": summary_checked,
+        "_summary_html": summary_html,
         "authors": [_clean(author, 120)] if author else [],
         "categories": [
             _clean(category.text, 80)
@@ -109,7 +137,9 @@ def extract(xml_text: str, limit: int = 50) -> dict[str, Any]:
         items = [_atom_entry(entry) for entry in entries]
         title = _clean(_text(channel, f"{_ATOM}title"), 300)
         site_url = _atom_link(channel)
-        description = _clean(_text(channel, f"{_ATOM}subtitle"))
+        description, desc_checked, desc_html = _clean_html(
+            _text(channel, f"{_ATOM}subtitle")
+        )
     elif tag == "rss":
         feed_format = "rss"
         channel = root.find("channel")
@@ -118,16 +148,26 @@ def extract(xml_text: str, limit: int = 50) -> dict[str, Any]:
         items = [_rss_item(item) for item in channel.findall("item")[:limit]]
         title = _clean(_text(channel, "title"), 300)
         site_url = _text(channel, "link")
-        description = _clean(_text(channel, "description"))
+        description, desc_checked, desc_html = _clean_html(
+            _text(channel, "description")
+        )
     elif tag.endswith("}rdf"):
         feed_format = "rss1"
         channel = root.find(f"{_RSS1}channel")
         items = [_rss_item(item, rss1=True) for item in root.findall(f"{_RSS1}item")[:limit]]
         title = _clean(_text(channel, f"{_RSS1}title") if channel is not None else "", 300)
         site_url = _text(channel, f"{_RSS1}link") if channel is not None else ""
-        description = _clean(_text(channel, f"{_RSS1}description") if channel is not None else "")
+        description, desc_checked, desc_html = _clean_html(
+            _text(channel, f"{_RSS1}description") if channel is not None else ""
+        )
     else:
         raise engine.ExtractionError(f"not a feed: unexpected root element {root.tag}")
+
+    html_seen = desc_html
+    html_checked = desc_checked
+    for item in items:
+        html_seen = bool(item.pop("_summary_html", False)) or html_seen
+        html_checked = bool(item.pop("_summary_checked", True)) and html_checked
 
     lines = [f"# {title or 'Feed'}", ""]
     if description:
@@ -155,6 +195,8 @@ def extract(xml_text: str, limit: int = 50) -> dict[str, Any]:
         "count": len(items),
         "items": items,
         "markdown": "\n".join(lines).strip(),
+        "hidden_html_seen": html_seen,
+        "hidden_checked": html_checked,
     }
 
 

@@ -1,5 +1,33 @@
 # Changelog
 
+## 1.3.4-beta.3 — 2026-12-09
+
+Fixes from the `v1.3.4-beta.2` review.
+
+### Fixed (withhold completeness)
+
+- **A withheld Python record no longer keeps `url`, `final_url`, `content_type` or the original warnings.** The record is cleared field by field and then sealed, so a query string, a redirect target or a page marker cannot re-deliver the payload through a field the gateway trusts. The audit log keeps the URL locally. A redirect-to-injected-query test asserts the serialized record contains no canary.
+
+### Fixed (format coverage)
+
+- **EPUB chapters use the package CSS.** Stylesheets declared in the OPF manifest are read and passed to `strip_hidden_html`; a chapter `<link rel="stylesheet">` that is not in the package sets `styles_checked: false`, which becomes `document_styles.checked: false` and `paranoid` withholds.
+- **RSS/Atom summaries use the HTML hidden-node pass**, not just tag removal. Items report `hidden_html_seen`/`hidden_checked`; an unresolved hidden style sets `feed_html.checked: false` and `paranoid` withholds instead of delivering hidden text as a visible summary.
+
+### Fixed (browser persistence and output)
+
+- **The session is saved once, after screening.** Records, the run summary, warnings, compliance checks and the withheld-capture scrub all run first; a failed playbook does not save the unscreened session or storage state.
+- **`compliance.checks` is part of the summary scan.** A withheld check list is cleared before the final payload is assembled, so a degraded run with no records cannot leak a page-influenced URL.
+
+### Measured
+
+- 654 collected Python tests (651 passed, 3 skipped), 124 browser tests, and the frozen 268-entry corpus 268/268 with the same gate matrix: `mark` 220/220 malicious delivered, `strict` 98/220, `paranoid` 0/220.
+
+### Still residual
+
+- An EPUB stylesheet link that resolves outside the package marks the layer incomplete; it is not fetched.
+- A feed summary's external stylesheet is not fetched; only inline and `<style>` hidden nodes are applied.
+- A failed browser run drops that run's session state instead of persisting unscreened entries.
+
 ## 1.3.4-beta.2 — 2026-12-08
 
 Fixes from the `v1.3.4-beta` review. The published `1.3.4-beta` tag is unchanged.

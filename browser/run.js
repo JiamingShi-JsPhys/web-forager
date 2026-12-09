@@ -285,14 +285,16 @@ async function main() {
   let capabilities = null;
   let storageStateResult = null;
   let storageStateError = "";
+  let failure = null;
   try {
     capabilities = await backend.capabilities();
     result = await playbook.run(ctx);
   } catch (error) {
-    return fail(error, options.agent);
+    // Do not persist a session that still contains records captured before
+    // the failure: the screening loop below never ran for them.
+    failure = error;
   } finally {
-    saveSession(session);
-    if (options.saveStorageState) {
+    if (options.saveStorageState && !failure) {
       try {
         storageStateResult = await backend.request(
           "storage_state",
@@ -308,6 +310,7 @@ async function main() {
     }
     await backend.close();
   }
+  if (failure) return fail(failure, options.agent);
   const summary = result && result.summary !== undefined ? result.summary : result;
   const status = (summary && summary.status) || "ok";
 
@@ -388,13 +391,9 @@ async function main() {
     const blockedUrls = new Set(withheldKeys.flatMap((item) => item.urls));
     const keep = (entry) =>
       !blockedIds.has(String(entry.id)) && !blockedUrls.has(String(entry.url));
-    const before = session.captured.length + session.visited.length + session.chain.length;
     session.captured = session.captured.filter(keep);
     session.visited = session.visited.filter((url) => !blockedUrls.has(String(url)));
     session.chain = session.chain.filter((value) => !blockedUrls.has(String(value)));
-    if (before !== session.captured.length + session.visited.length + session.chain.length) {
-      saveSession(session);
-    }
   }
 
   // The top-level summary and the run warnings are built by the playbook from
@@ -422,13 +421,23 @@ async function main() {
       : []),
   ];
   const sessionView = { chain: session.chain, visited: session.visited };
+  const complianceView = {
+    strict_robots: ctx.compliance.strict_robots,
+    robots_checked: ctx.compliance.checks.length > 0,
+    checks: ctx.compliance.checks,
+  };
   const summaryScan = screenPayload(
-    { summary, warnings: runWarnings, session: sessionView },
+    {
+      summary,
+      warnings: runWarnings,
+      session: sessionView,
+      compliance: complianceView,
+    },
     { gate },
   );
   if (summaryScan.withheld) {
     // The scan cleared any session string it saw; persist that change.
-    saveSession(session);
+    ctx.compliance.checks = [];
   }
   let summarySecurity = null;
   let summaryWarning = "";
@@ -457,6 +466,11 @@ async function main() {
       summaryWarning = withheld(summaryCodes, [], summaryScan.reason, gate);
     }
   }
+
+  // Persist only after records, the run summary, warnings, compliance checks
+  // and the withheld-capture scrub have all run. A session written earlier
+  // would briefly hold the raw titles and URLs this run is about to remove.
+  saveSession(session);
 
   const outputs = writeRecords(ctx.records, options.root);
   const payload = {
