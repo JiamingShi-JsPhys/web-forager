@@ -84,6 +84,15 @@ const METHODS = {
   },
   async storage_state(params) {
     const target = params && params.path ? String(params.path) : "";
+    if (params && params.returnData) {
+      // The secure contract: the CLI writes through its own descriptor.
+      return {
+        saved: true,
+        state: { cookies: [], origins: [] },
+        cookies: 0,
+        origins: 0,
+      };
+    }
     if (target) {
       fs.writeFileSync(target, JSON.stringify({ cookies: [], origins: [] }));
     }

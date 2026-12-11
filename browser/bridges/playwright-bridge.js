@@ -14,10 +14,12 @@
 // Protocol: one JSON-RPC 2.0 request per line on stdin, one response per line
 // on stdout. Methods: goto, snapshot, click, scroll, screenshot, tabs, observe.
 
+const crypto = require("node:crypto");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { startPinningProxy } = require("../lib/pinning-proxy");
+const { restrictPath } = require("../lib/permissions");
 
 let playwright;
 try {
@@ -105,6 +107,8 @@ const LAUNCH_ARGS = [
   // reader does not need it, so the launched browser disables it.
   "--disable-webtransport",
   "--disable-features=WebTransport",
+  // WebRTC must not open non-proxied UDP around the egress proxy.
+  "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
 ];
 const LAUNCH_OPTIONS = {
   ignoreDefaultArgs: ["--enable-automation"],
@@ -113,18 +117,21 @@ const LAUNCH_OPTIONS = {
 };
 
 function launchOptions(proxyPort) {
-  const args = [...LAUNCH_ARGS];
+  const args = [...LAUNCH_ARGS, "--proxy-bypass-list=<-loopback>"];
   if (proxyPort) {
-    // Every connection goes through the local pinning proxy, including
-    // loopback (the default bypass list is subtracted). QUIC is disabled so a
-    // WebTransport/HTTP3 path cannot skip the TCP proxy.
-    args.push(
-      `--proxy-server=http://127.0.0.1:${proxyPort}`,
-      "--proxy-bypass-list=<-loopback>",
-      "--disable-quic",
-    );
+    args.push("--disable-quic");
   }
   return { ...LAUNCH_OPTIONS, args };
+}
+
+function allowedProxyPorts() {
+  const raw = String(process.env.WEB_FORAGER_BROWSER_ALLOWED_PORTS || "").trim();
+  if (!raw) return [80, 443];
+  const ports = raw
+    .split(",")
+    .map((item) => Number(item.trim()))
+    .filter((item) => Number.isInteger(item) && item > 0 && item < 65536);
+  return ports.length ? ports : [80, 443];
 }
 
 function profilePath() {
@@ -171,6 +178,12 @@ async function start() {
   let closeContextOnFailure = false;
   try {
     if (process.env.WEB_FORAGER_BROWSER_CDP) {
+      if (process.env.WEB_FORAGER_BROWSER_STRICT_ISOLATION === "1") {
+        throw new Error(
+          "CDP attach is disabled by WEB_FORAGER_BROWSER_STRICT_ISOLATION=1: " +
+            "an existing browser cannot be pinned or given launch flags",
+        );
+      }
       if (process.env.WEB_FORAGER_BROWSER_ALLOW_UNSAFE_CDP !== "1") {
         throw new Error(
           "CDP attach is not a private-network boundary: existing service " +
@@ -192,10 +205,18 @@ async function start() {
         );
       }
     } else {
+      const proxyToken = crypto.randomBytes(16).toString("hex");
       proxyHandle = await startPinningProxy({
         allowPrivate:
           String(process.env.WEB_FORAGER_ALLOW_PRIVATE || "").trim() === "1",
+        token: proxyToken,
+        allowedPorts: allowedProxyPorts(),
       });
+      const proxy = {
+        server: `http://127.0.0.1:${proxyHandle.port}`,
+        username: "wf",
+        password: proxyToken,
+      };
       const headless = process.env.WEB_FORAGER_BROWSER_HEADFUL !== "1";
       // A fresh context per run has no cookies, and Bilibili, Sogou and Zhihu
       // turn that into a risk-control page immediately. The profile persists by
@@ -203,16 +224,18 @@ async function start() {
       const profile = profilePath();
       if (profile) {
         fs.mkdirSync(profile, { recursive: true, mode: 0o700 });
-        if (process.platform !== "win32") {
-          try {
-            fs.chmodSync(profile, 0o700);
-          } catch (error) {
-            // Best effort: the profile still works without POSIX modes.
+        if (!restrictPath(profile, { directory: true })) {
+          if (process.env.WEB_FORAGER_BROWSER_STRICT_ISOLATION === "1") {
+            throw new Error("could not restrict the browser profile permissions");
           }
+          process.stderr.write(
+            "playwright-bridge: browser profile permissions were not restricted\n",
+          );
         }
         candidateContext = await playwright.chromium.launchPersistentContext(profile, {
           headless,
           serviceWorkers: "block",
+          proxy,
           ...(storageState ? { storageState } : {}),
           ...launchOptions(proxyHandle.port),
         });
@@ -225,6 +248,7 @@ async function start() {
         candidateContext = await candidateBrowser.newContext({
           viewport: { width: 1280, height: 900 },
           serviceWorkers: "block",
+          proxy,
           ...(storageState ? { storageState } : {}),
         });
       }
@@ -325,8 +349,19 @@ async function screenshot() {
   const page = await getPage();
   const dir = path.join(os.homedir(), ".web-forager/browser", "screenshots");
   fs.mkdirSync(dir, { recursive: true });
+  if (!restrictPath(dir, { directory: true })) {
+    throw new Error("could not restrict the screenshot directory permissions");
+  }
   const file = path.join(dir, `${Date.now()}.png`);
   await page.screenshot({ path: file, fullPage: false });
+  if (!restrictPath(file)) {
+    try {
+      fs.rmSync(file, { force: true });
+    } catch {
+      // The file is still covered by the failed permission report.
+    }
+    throw new Error("could not restrict the screenshot permissions");
+  }
   return { path: file };
 }
 

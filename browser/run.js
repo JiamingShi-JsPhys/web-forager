@@ -13,6 +13,7 @@ const { makeContext } = require("./lib/context");
 const { ActorError, asActorError } = require("./lib/errors");
 const { resolveBridge } = require("./lib/bridge");
 const { doctorReport } = require("./lib/doctor");
+const { restrictPath } = require("./lib/permissions");
 const {
   tempPathFor,
   isInsideRealPath,
@@ -322,7 +323,13 @@ async function main() {
             const { state, ...rest } = storageStateResult;
             storageStateResult = { ...rest, path: temp };
           } else if (storageStateResult && storageStateResult.saved) {
-            // A bridge that only writes by path: the file already exists.
+            // A bridge that only writes by path reopens the file; that is not
+            // the safe contract. Require the data unless the operator opts in.
+            if (process.env.WEB_FORAGER_BROWSER_ALLOW_PATH_STATE !== "1") {
+              throw new Error(
+                "bridge did not return storage state data; refusing a path-only write",
+              );
+            }
             storageStateResult = { ...storageStateResult, path: temp };
           } else {
             discardStorageState(temp);
@@ -332,14 +339,8 @@ async function main() {
           }
           fs.closeSync(descriptor);
           descriptor = null;
-          if (process.platform !== "win32") {
-            try {
-              fs.chmodSync(temp, 0o600);
-            } catch (error) {
-              throw new Error(
-                `could not restrict storage state permissions: ${error.message}`,
-              );
-            }
+          if (!restrictPath(temp)) {
+            throw new Error("could not restrict storage state permissions");
           }
         } catch (error) {
           if (descriptor !== null) {
@@ -455,6 +456,9 @@ async function main() {
           "this run attached to an existing browser over CDP: every cookie and " +
             "login in that profile is reachable by the pages it opens. Use the " +
             "dedicated profile for anything you would not hand to a stranger.",
+          "CDP attach is an unsafe network-isolation mode: its egress is not " +
+            "pinned and existing workers, WebSockets and WebTransport are not " +
+            "retroactively controlled.",
         ]
       : []),
     ...(options.storageState
@@ -566,6 +570,8 @@ async function main() {
       strict_robots: ctx.compliance.strict_robots,
       robots_checked: ctx.compliance.checks.length > 0,
       checks: ctx.compliance.checks,
+      network_isolated: !process.env.WEB_FORAGER_BROWSER_CDP,
+      unsafe_cdp: Boolean(process.env.WEB_FORAGER_BROWSER_CDP),
       // The bundled bridge keeps its own profile under ~/.web-forager. A CDP
       // attach reuses whatever browser the user pointed at, with all its logins.
       dedicated_profile: !process.env.WEB_FORAGER_BROWSER_CDP,

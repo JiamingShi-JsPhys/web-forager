@@ -110,3 +110,15 @@ test("an unresolvable host is refused instead of allowed", async () => {
     (error) => error.code === "unsafe_url",
   );
 });
+
+test("IPv6 transition and special ranges are blocked", () => {
+  for (const ip of [
+    "2001:0:4136:e378:8000:63bf:3fff:fdd2", // Teredo
+    "2001:2::1", // benchmarking
+    "2001:10::1", // ORCHID
+    "2002:7f00:1::", // 6to4
+    "100::1", // discard-only
+  ]) {
+    assert.equal(isBlockedIp(ip), true, ip);
+  }
+});

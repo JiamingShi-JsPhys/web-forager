@@ -48,7 +48,7 @@ test("an allowed private target is proxied and pinned", async () => {
     hits += 1;
     res.end("hello from target");
   });
-  const proxy = await startPinningProxy({ allowPrivate: true });
+  const proxy = await startPinningProxy({ allowPrivate: true, allowedPorts: null });
   try {
     const response = await proxyRequest(proxy.port, target.port);
     assert.equal(response.status, 200);
@@ -66,7 +66,7 @@ test("a private target is refused before it is contacted", async () => {
     hits += 1;
     res.end("should not happen");
   });
-  const proxy = await startPinningProxy({ allowPrivate: false });
+  const proxy = await startPinningProxy({ allowPrivate: false, allowedPorts: null });
   try {
     const response = await proxyRequest(proxy.port, target.port);
     assert.equal(response.status, 403);
@@ -83,7 +83,7 @@ test("CONNECT is tunneled when allowed and refused when private", async () => {
   });
   const echoPort = await listen(echo);
 
-  const allowed = await startPinningProxy({ allowPrivate: true });
+  const allowed = await startPinningProxy({ allowPrivate: true, allowedPorts: null });
   try {
     const response = await new Promise((resolve, reject) => {
       const socket = net.connect(allowed.port, "127.0.0.1", () => {
@@ -109,7 +109,7 @@ test("CONNECT is tunneled when allowed and refused when private", async () => {
     await allowed.close();
   }
 
-  const denied = await startPinningProxy({ allowPrivate: false });
+  const denied = await startPinningProxy({ allowPrivate: false, allowedPorts: null });
   try {
     const response = await new Promise((resolve, reject) => {
       const socket = net.connect(denied.port, "127.0.0.1", () => {
@@ -139,4 +139,124 @@ test("connect targets parse IPv4, IPv6 and a bare host", () => {
 test("the address resolver refuses a private literal and honours allowPrivate", async () => {
   assert.equal(await resolvePublicAddress("127.0.0.1", 80), null);
   assert.equal(await resolvePublicAddress("127.0.0.1", 80, { allowPrivate: true }), "127.0.0.1");
+});
+
+test("a proxy token is required when configured", async () => {
+  const target = await startTarget((req, res) => res.end("ok"));
+  const token = "secret-token";
+  const proxy = await startPinningProxy({
+    allowPrivate: true,
+    allowedPorts: null,
+    token,
+  });
+  try {
+    const denied = await proxyRequest(proxy.port, target.port);
+    assert.equal(denied.status, 407);
+    const auth = Buffer.from(`wf:${token}`).toString("base64");
+    const allowed = await new Promise((resolve, reject) => {
+      const request = http.request(
+        {
+          host: "127.0.0.1",
+          port: proxy.port,
+          path: `http://127.0.0.1:${target.port}/`,
+          headers: {
+            host: `127.0.0.1:${target.port}`,
+            "proxy-authorization": `Basic ${auth}`,
+          },
+        },
+        (response) => {
+          let body = "";
+          response.setEncoding("utf8");
+          response.on("data", (chunk) => {
+            body += chunk;
+          });
+          response.on("end", () => resolve({ status: response.statusCode, body }));
+        },
+      );
+      request.on("error", reject);
+      request.end();
+    });
+    assert.equal(allowed.status, 200);
+    assert.equal(allowed.body, "ok");
+  } finally {
+    await proxy.close();
+    target.server.close();
+  }
+});
+
+test("a target port outside the allowlist is refused", async () => {
+  const target = await startTarget((req, res) => res.end("nope"));
+  const proxy = await startPinningProxy({
+    allowPrivate: true,
+    allowedPorts: [80],
+  });
+  try {
+    const response = await proxyRequest(proxy.port, target.port);
+    assert.equal(response.status, 403);
+  } finally {
+    await proxy.close();
+    target.server.close();
+  }
+});
+
+test("every request is resolved and checked again", async () => {
+  let hits = 0;
+  const target = await startTarget((req, res) => {
+    hits += 1;
+    res.end("ok");
+  });
+  const seen = [];
+  const proxy = await startPinningProxy({
+    allowPrivate: true,
+    allowedPorts: null,
+    resolve: async (host) => {
+      seen.push(host);
+      return host === "public.test" ? "127.0.0.1" : null;
+    },
+  });
+  try {
+    const allowed = await new Promise((resolve, reject) => {
+      const request = http.request(
+        {
+          host: "127.0.0.1",
+          port: proxy.port,
+          path: `http://public.test:${target.port}/`,
+          headers: { host: `public.test:${target.port}` },
+        },
+        (response) => {
+          let body = "";
+          response.setEncoding("utf8");
+          response.on("data", (chunk) => {
+            body += chunk;
+          });
+          response.on("end", () => resolve({ status: response.statusCode, body }));
+        },
+      );
+      request.on("error", reject);
+      request.end();
+    });
+    assert.equal(allowed.status, 200);
+    assert.equal(allowed.body, "ok");
+    assert.equal(hits, 1);
+
+    const blocked = await new Promise((resolve, reject) => {
+      const request = http.request(
+        {
+          host: "127.0.0.1",
+          port: proxy.port,
+          path: `http://blocked.test:${target.port}/`,
+          headers: { host: `blocked.test:${target.port}` },
+        },
+        (response) => resolve(response.statusCode),
+      );
+      request.on("error", reject);
+      request.end();
+    });
+    assert.equal(blocked, 403);
+    assert.equal(hits, 1);
+    assert.deepEqual(seen, ["public.test", "blocked.test"]);
+  } finally {
+    await proxy.close();
+    target.server.close();
+  }
 });

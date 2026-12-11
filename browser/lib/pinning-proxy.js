@@ -1,17 +1,24 @@
 "use strict";
 
 // A local egress proxy that pins every connection to the IP the guard checked.
-// Chromium is launched with --proxy-server pointing here, so HTTP, HTTPS
+// Chromium is launched with a proxy config pointing here, so HTTP, HTTPS
 // CONNECT, redirects, subresources and WebSockets all pass through one place;
 // the proxy resolves once, checks every answer and connects to that address.
 // The Host header and TLS SNI stay in the client's bytes, so pinning does not
 // break certificate verification.
 
+const crypto = require("node:crypto");
 const http = require("node:http");
 const net = require("node:net");
 const { URL } = require("node:url");
 
 const { resolvePublicAddress } = require("./netguard");
+
+const DEFAULT_PORTS = [80, 443];
+const DEFAULT_MAX_ACTIVE = 64;
+const DEFAULT_UPSTREAM_TIMEOUT_MS = 30_000;
+const DEFAULT_TUNNEL_IDLE_MS = 120_000;
+const DEFAULT_TUNNEL_MAX_MS = 600_000;
 
 function connectTarget(raw) {
   const value = String(raw || "");
@@ -24,8 +31,51 @@ function connectTarget(raw) {
 
 function startPinningProxy(options = {}) {
   const allowPrivate = Boolean(options.allowPrivate);
+  const resolver = options.resolve || resolvePublicAddress;
+  const token = options.token ? String(options.token) : "";
+  const expectedAuth = token
+    ? `Basic ${Buffer.from(`wf:${token}`).toString("base64")}`
+    : "";
+  const allowedPorts =
+    options.allowedPorts === null
+      ? null
+      : new Set((options.allowedPorts || DEFAULT_PORTS).map(Number));
+  const maxActive = Number(options.maxActive || DEFAULT_MAX_ACTIVE);
+  const upstreamTimeoutMs = Number(
+    options.upstreamTimeoutMs || DEFAULT_UPSTREAM_TIMEOUT_MS,
+  );
+  const tunnelIdleMs = Number(options.tunnelIdleMs || DEFAULT_TUNNEL_IDLE_MS);
+  const tunnelMaxMs = Number(options.tunnelMaxMs || DEFAULT_TUNNEL_MAX_MS);
+
   const sockets = new Set();
   const tunnels = new Set();
+  const upstreams = new Set();
+  let active = 0;
+
+  function authorized(req) {
+    if (!expectedAuth) return true;
+    const value = String(req.headers["proxy-authorization"] || "");
+    const left = Buffer.from(value);
+    const right = Buffer.from(expectedAuth);
+    return left.length === right.length && crypto.timingSafeEqual(left, right);
+  }
+
+  function portAllowed(port) {
+    return allowedPorts === null || allowedPorts.has(Number(port));
+  }
+
+  function challenge(res) {
+    res.writeHead(407, {
+      "Proxy-Authenticate": 'Basic realm="web-forager"',
+      "Content-Length": "0",
+    });
+    res.end();
+  }
+
+  function limited(res) {
+    res.writeHead(503, { "Content-Length": "0" });
+    res.end();
+  }
 
   const server = http.createServer((req, res) => {
     let target;
@@ -41,18 +91,43 @@ function startPinningProxy(options = {}) {
       res.end("only absolute http:// proxy requests are supported");
       return;
     }
+    if (!authorized(req)) {
+      challenge(res);
+      return;
+    }
     const host = target.hostname;
     const port = Number(target.port || 80);
-    resolvePublicAddress(host, port, { allowPrivate })
+    if (!portAllowed(port)) {
+      res.writeHead(403);
+      res.end("port not allowed");
+      return;
+    }
+    if (active >= maxActive) {
+      limited(res);
+      return;
+    }
+    active += 1;
+    let upstream = null;
+    let finished = false;
+    const finish = () => {
+      if (finished) return;
+      finished = true;
+      active -= 1;
+      if (upstream) upstreams.delete(upstream);
+    };
+
+    resolver(host, port, { allowPrivate })
       .then((address) => {
         if (!address) {
           res.writeHead(403);
           res.end("blocked by web-forager");
+          finish();
           return;
         }
         const headers = { ...req.headers, host: target.host };
+        delete headers["proxy-authorization"];
         delete headers["proxy-connection"];
-        const upstream = http.request(
+        upstream = http.request(
           {
             host: address,
             port,
@@ -65,31 +140,80 @@ function startPinningProxy(options = {}) {
             upstreamResponse.pipe(res);
           },
         );
+        upstreams.add(upstream);
+        upstream.setTimeout(upstreamTimeoutMs, () => upstream.destroy());
         upstream.on("error", () => {
           if (!res.headersSent) res.writeHead(502);
           res.end("upstream failed");
+        });
+        upstream.on("close", finish);
+        res.on("close", () => {
+          if (upstream) upstream.destroy();
+          finish();
+        });
+        req.on("aborted", () => {
+          if (upstream) upstream.destroy();
+          finish();
         });
         req.pipe(upstream);
       })
       .catch(() => {
         res.writeHead(502);
         res.end("resolution failed");
+        finish();
       });
   });
 
   server.on("connect", (req, clientSocket, head) => {
-    const { host, port } = connectTarget(req.url);
     sockets.add(clientSocket);
     clientSocket.on("close", () => sockets.delete(clientSocket));
-    resolvePublicAddress(host, port, { allowPrivate })
+    if (!authorized(req)) {
+      clientSocket.end(
+        'HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm="web-forager"\r\nContent-Length: 0\r\n\r\n',
+      );
+      return;
+    }
+    const { host, port } = connectTarget(req.url);
+    if (!portAllowed(port)) {
+      clientSocket.end("HTTP/1.1 403 Forbidden\r\n\r\n");
+      return;
+    }
+    if (active >= maxActive) {
+      clientSocket.end("HTTP/1.1 503 Service Unavailable\r\n\r\n");
+      return;
+    }
+    active += 1;
+    let upstream = null;
+    let closed = false;
+    const finish = () => {
+      if (closed) return;
+      closed = true;
+      active -= 1;
+      if (upstream) tunnels.delete(upstream);
+    };
+
+    resolver(host, port, { allowPrivate })
       .then((address) => {
         if (!address) {
           clientSocket.end("HTTP/1.1 403 Forbidden\r\n\r\n");
+          finish();
           return;
         }
-        const upstream = net.connect(port, address, () => {
+        upstream = net.connect(port, address, () => {
           tunnels.add(upstream);
-          upstream.on("close", () => tunnels.delete(upstream));
+          upstream.setTimeout(tunnelIdleMs, () => {
+            upstream.destroy();
+            clientSocket.destroy();
+          });
+          const lifetime = setTimeout(() => {
+            upstream.destroy();
+            clientSocket.destroy();
+          }, tunnelMaxMs);
+          lifetime.unref();
+          upstream.on("close", () => {
+            clearTimeout(lifetime);
+            finish();
+          });
           clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
           if (head && head.length) upstream.write(head);
           clientSocket.pipe(upstream);
@@ -97,8 +221,15 @@ function startPinningProxy(options = {}) {
         });
         upstream.on("error", () => clientSocket.destroy());
         clientSocket.on("error", () => upstream.destroy());
+        clientSocket.on("close", () => {
+          if (upstream) upstream.destroy();
+          finish();
+        });
       })
-      .catch(() => clientSocket.end("HTTP/1.1 502 Bad Gateway\r\n\r\n"));
+      .catch(() => {
+        clientSocket.end("HTTP/1.1 502 Bad Gateway\r\n\r\n");
+        finish();
+      });
   });
 
   server.on("connection", (socket) => {
@@ -113,8 +244,9 @@ function startPinningProxy(options = {}) {
         port: server.address().port,
         close: () =>
           new Promise((done) => {
-            for (const socket of sockets) socket.destroy();
+            for (const upstream of upstreams) upstream.destroy();
             for (const tunnel of tunnels) tunnel.destroy();
+            for (const socket of sockets) socket.destroy();
             if (typeof server.closeAllConnections === "function") {
               server.closeAllConnections();
             }
@@ -125,4 +257,8 @@ function startPinningProxy(options = {}) {
   });
 }
 
-module.exports = { startPinningProxy, connectTarget };
+module.exports = {
+  startPinningProxy,
+  connectTarget,
+  DEFAULT_PORTS,
+};

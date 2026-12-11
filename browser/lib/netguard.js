@@ -88,6 +88,11 @@ function isBlockedIpv6(raw) {
   if (/^f[cd][0-9a-f]{2}:/.test(ip)) return true; // fc00::/7
   if (/^ff[0-9a-f]{2}:/.test(ip)) return true; // ff00::/8
   if (ip.startsWith("2001:db8")) return true;
+  if (/^2001:0:/.test(ip)) return true; // Teredo 2001::/32
+  if (/^2001:2:/.test(ip)) return true; // benchmarking 2001:2::/48
+  if (/^2001:1[0-9a-f]:/.test(ip)) return true; // ORCHID 2001:10::/28
+  if (/^2002:/.test(ip)) return true; // 6to4
+  if (/^100:/.test(ip)) return true; // discard-only 100::/64
   if (ip.startsWith("64:ff9b")) return true;
   return false;
 }

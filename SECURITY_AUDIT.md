@@ -1,7 +1,7 @@
-# Security audit — 1.3.4-beta.8
+# Security audit — 1.3.4-beta.9
 
 **Date:** 2026-12-11  
-**Baseline:** the `1.3.4-beta.8` tree, carrying the `1.3.3` stable-release
+**Baseline:** the `1.3.4-beta.9` tree, carrying the `1.3.3` stable-release
 review (delivery completeness, CSS/PDF coverage, DNS guard, error and
 session paths) on top of the `1.3.3-beta` through `1.3.3-beta.4` work  
 **Scope:** every delivery path in the repository — HTTP fetch, the Python and
@@ -60,6 +60,12 @@ support it.
 | DNS was checked but the connection resolved again | Python pins the checked IP through urllib3's resolver; a launched browser uses a local HTTP/CONNECT pinning proxy | `tests/test_dns_pinning.py`, `browser/tests/pinning-proxy.test.js` |
 | Storage state was reopened by path after O_EXCL creation | The bridge returns the state and the CLI writes it through the 0600 descriptor | `browser/tests/storage.test.js` |
 | EPUB followed only one `@import` level | Nested imports are followed to depth 3 / 16 files; an unread level marks the layer incomplete | `tests/test_epub_styles.py` |
+| The pinning proxy was reachable by any local process and any port | Per-run Basic auth token; default ports 80/443 with `WEB_FORAGER_BROWSER_ALLOWED_PORTS` | `browser/tests/pinning-proxy.test.js` |
+| Proxy upstreams could outlive a request or a client abort | 30 s upstream timeout, 120 s idle / 10 min max tunnel, 64 concurrent, unified teardown | `browser/lib/pinning-proxy.js` |
+| CDP could be used with no isolation switch | `WEB_FORAGER_BROWSER_STRICT_ISOLATION=1` refuses attach; records mark `network_isolated: false` and warn | `browser/run.js` |
+| Windows credential files relied on POSIX modes | `icacls` owner-only ACL for storage, profile and screenshots; storage fails closed | `browser/tests/permissions.test.js` |
+| A custom bridge could fall back to path-only storage writes | Refused unless `WEB_FORAGER_BROWSER_ALLOW_PATH_STATE=1` | browser suite |
+| IPv6 special ranges were a hand-written subset | Teredo, benchmarking, ORCHID, 6to4 and discard-only added | `browser/tests/netguard.test.js` |
 | Error envelopes quoted remote text | `delivery.screen_error()` replaces a positive diagnostic with a fixed message in both MCP and CLI paths | `tests/test_delivery_gateway.py::test_error_messages_are_screened` |
 | HTML `@import` and CSS comments hid coverage gaps | `@import` sets `import_rules` and `checked: false`; comments are stripped before hidden-node matching | `tests/test_hidden_sources.py` |
 | PDF transparency-based hiding was unverified | `ExtGState` with `ca`/`CA` 0 sets `alpha_zero_states` and `checked: false` | `tests/test_pdf_invisible.py::test_alpha_zero_makes_the_hidden_layer_incomplete` |
@@ -97,11 +103,19 @@ These are known and documented; they are not silent.
   0600**; the reference bridge returns the state object and the CLI writes it,
   so Playwright no longer reopens the path. Windows ACLs are still not set:
   POSIX modes do not map to Windows permissions.
-- **WebRTC ICE is not constrained.** The route layer does not cover UDP/ICE
-  candidates; block UDP/TCP egress at the OS layer for a private-network
-  threat model.
-- **Windows ACLs are not set** for storage state, the browser profile or
-  screenshots; POSIX modes do not map to Windows permissions.
+- **WebRTC is best-effort.** Launched browsers use
+  `--force-webrtc-ip-handling-policy=disable_non_proxied_udp`, but full UDP
+  isolation needs an OS/container egress policy.
+- **Windows ACLs are applied with `icacls`** for storage state, the profile and
+  screenshots; a non-Windows owner-only mode is not a Windows DACL, and ACL
+  inheritance on an existing shared directory is not audited.
+- **Real Chromium redirect/rebinding integration tests were not run** in this
+  environment; Playwright and Chromium are not installed. The proxy tests cover
+  per-request re-resolution, auth, ports and teardown, not Chromium's actual
+  use of the proxy on a redirect chain.
+- **The proxy token is in the process environment**; a same-user process can
+  read it. The token is a boundary against other local users, not against the
+  same user.
 - **The storage-state temp file is created with `O_EXCL`, then reopened by
   path** by Playwright; random names reduce but do not remove that race.
 - **CDP attach remains incomplete even with
@@ -175,7 +189,7 @@ has no row, so the table cannot drift from the code.
 
 ```bash
 python -m pytest                      # 666 collected: 663 passed, 3 skipped
-node --test "browser/tests/*.test.js" # 135 passed
+node --test "browser/tests/*.test.js" # 140 passed
 python run.py --action eval-injection --gates off,mark,strict,paranoid
 ```
 

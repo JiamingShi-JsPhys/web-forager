@@ -1,5 +1,34 @@
 # Changelog
 
+## 1.3.4-beta.9 — 2026-12-11
+
+### Hardened (browser egress proxy)
+
+- **The proxy requires a per-run Basic auth token.** A random token is generated for every run, passed to Playwright's proxy credentials, and checked with `timingSafeEqual`; a request without it gets `407`. This keeps other local processes from borrowing the temporary proxy port.
+- **Target ports are allowlisted.** The default is 80 and 443; an operator can extend it with `WEB_FORAGER_BROWSER_ALLOWED_PORTS`.
+- **The proxy has a bounded lifecycle.** Upstream HTTP requests time out after 30 s, CONNECT tunnels idle out after 120 s and live at most 10 minutes, at most 64 requests are active, and client aborts destroy the upstream. `close()` tears down every upstream, tunnel and socket.
+- **WebRTC is pushed onto the proxy path.** Launched browsers use `--force-webrtc-ip-handling-policy=disable_non_proxied_udp`; UDP/ICE still needs OS/container egress control.
+- **CDP has a strict-isolation switch.** `WEB_FORAGER_BROWSER_STRICT_ISOLATION=1` refuses CDP attach even when the unsafe flag is set; records mark `compliance.network_isolated: false` and warn on every unsafe CDP run.
+
+### Hardened (files and bridges)
+
+- **Windows ACLs are applied with `icacls`** to storage state, the browser profile and screenshots. Storage fails closed if the restriction fails; a screenshot is deleted if its ACL cannot be set.
+- **A bridge that only writes storage state by path is refused** unless `WEB_FORAGER_BROWSER_ALLOW_PATH_STATE=1`; the reference bridge returns the state object and the CLI writes it through its own descriptor.
+- **IPv6 special ranges are wider**: Teredo, benchmarking, ORCHID, 6to4 and discard-only addresses are blocked in addition to loopback, ULA, link-local, multicast, NAT64 and documentation ranges.
+
+### Measured
+
+- 666 collected Python tests (663 passed, 3 skipped), 140 browser tests, and the frozen 268-entry corpus 268/268 with the same gate matrix: `mark` 220/220 malicious delivered, `strict` 98/220, `paranoid` 0/220.
+
+### Still residual
+
+- **CDP attach remains unpinned**; a run that opts in gets a record warning and `network_isolated: false`.
+- **WebRTC is best-effort**: the launch policy disables non-proxied UDP, but full UDP isolation requires an OS/container egress policy.
+- **The Python MCP watchdog timeout is an answer, not cancellation.**
+- **Real Chromium redirect/rebinding integration tests were not run** in this environment (Playwright/Chromium is not installed); the proxy-level tests cover per-request re-resolution, auth, ports and teardown.
+- `color: var(--x)`, cross-origin CSS, images, PDF Form XObject and screenshot content remain text-screen boundaries.
+- The proxy token lives in the process environment; a same-user process can read it.
+
 ## 1.3.4-beta.8 — 2026-12-11
 
 ### Implemented (DNS pinning)
