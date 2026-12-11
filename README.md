@@ -12,7 +12,7 @@ The MCP servers default to `paranoid`; CLI actions default to `mark`.
 
 **English** · [简体中文](README_zh.md)
 
-**Version:** 1.3.4-beta.5 | **License:** MIT | **Python:** 3.10+ | **Node:** 18+ (browser mode)
+**Version:** 1.3.4-beta.6 | **License:** MIT | **Python:** 3.10+ | **Node:** 18+ (browser mode)
 
 ## What it does
 
@@ -159,7 +159,7 @@ install the plugin it lists. Registering the same URL twice is harmless.
 https://github.com/JiamingShi-JsPhys/web-forager
 ```
 
-Append `#v1.3.4-beta.5` to pin the install to this release. Drop it to follow the
+Append `#v1.3.4-beta.6` to pin the install to this release. Drop it to follow the
 default branch.
 
 ## Method 3: install with commands
@@ -270,7 +270,8 @@ that quote a hard pattern; `paranoid` withholds 8.
 
 Python 3.10+ and the packages in `requirements.txt` (`requests`,
 `beautifulsoup4`, `trafilatura`). Optional: `playwright` for rendering,
-`pypdf` for PDF text. Browser mode needs Node.js 18+ and a bridge command.
+`pypdf` for PDF text. Browser mode needs Node.js 18+, Playwright 1.48+
+(for `routeWebSocket`) and a bridge command.
 
 ```bash
 pip install playwright && playwright install chromium

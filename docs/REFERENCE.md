@@ -34,7 +34,7 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
 The browser layer lives in `browser/` and needs Node.js 18 or newer. It is read-only by default: like, coin, favourite, follow, share, comment, danmaku and publish are denied unless `--allow-write` is passed after the user authorises that single action.
 
 ```bash
-npm install playwright && npx playwright install chromium
+npm install playwright@^1.48.0 && npx playwright install chromium
 node browser/run.js --doctor
 node browser/run.js --playbook bili-feed --session bili-01 --max-items 8 --agent
 node browser/run.js --playbook zhihu-dig --query "reinforcement learning" --agent

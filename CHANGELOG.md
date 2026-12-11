@@ -1,5 +1,41 @@
 # Changelog
 
+## 1.3.4-beta.6 — 2026-12-11
+
+Fixes from the `v1.3.4-beta.5` review.
+
+### Fixed (browser network guard)
+
+- **DNS failure is fail-closed.** An unresolvable host is refused instead of being treated as public; the browser would resolve the name again on its own.
+- **WebSockets are closed.** `routeWebSocket` closes every `ws:`/`wss:` connection; Playwright 1.48+ is required for the API, and the bridge refuses to start without it.
+- **Service workers are blocked.** Every new context sets `serviceWorkers: "block"`; a CDP-attached context that already has a service worker is refused.
+- **WebTransport is disabled in launched browsers.** The launch args include `--disable-webtransport` and `--disable-features=WebTransport`; `route()` and `routeWebSocket()` cannot see QUIC.
+- **DNS failures are negatively cached for a minute**, so a hostile page cannot force a fresh lookup for every request.
+- **A failed guard install aborts the browser.** The route error is no longer logged and ignored; the bridge fails to start.
+
+### Fixed (storage state)
+
+- **The temporary file is private from creation.** It is pre-created with `O_EXCL` and mode 0600 before the bridge writes, the name includes random bytes, and a `chmod` failure fails closed.
+- **`--root` containment uses `realpath`.** A symlinked or junction parent cannot place credentials inside the workspace.
+- **Replacement is atomic on POSIX; Windows keeps a backup.** A failed install restores the previous storage state instead of leaving none.
+
+### Fixed (process tree)
+
+- Windows checks the `taskkill` result and falls back to `SIGKILL`; POSIX escalates `SIGTERM` to `SIGKILL` after a short delay.
+
+### Measured
+
+- 660 collected Python tests (657 passed, 3 skipped), 130 browser tests, and the frozen 268-entry corpus 268/268 with the same gate matrix: `mark` 220/220 malicious delivered, `strict` 98/220, `paranoid` 0/220.
+
+### Still residual
+
+- **DNS pinning is not implemented.** The browser still resolves the name again; the guard inspects a resolution, not the socket. Use an OS or network egress policy for private targets.
+- **A CDP-attached context can register a service worker after the attach check.** `context.route()` does not see service-worker requests; the check only rejects workers present at attach. Use a clean profile or an egress policy for CDP runs.
+- **WebTransport in a CDP-attached browser is not disabled by our launch args.** Start that browser with `--disable-webtransport` or enforce egress at the OS/container layer.
+- The Python MCP watchdog timeout is an answer, not cancellation.
+- `color: var(--x)`, cross-origin CSS and images remain outside the visual screen.
+- Screenshot directory permissions are not hardened.
+
 ## 1.3.4-beta.5 — 2026-12-11
 
 Fixes from the `v1.3.4-beta.4` review.

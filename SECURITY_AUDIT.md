@@ -1,7 +1,7 @@
-# Security audit — 1.3.4-beta.5
+# Security audit — 1.3.4-beta.6
 
 **Date:** 2026-12-11  
-**Baseline:** the `1.3.4-beta.5` tree, carrying the `1.3.3` stable-release
+**Baseline:** the `1.3.4-beta.6` tree, carrying the `1.3.3` stable-release
 review (delivery completeness, CSS/PDF coverage, DNS guard, error and
 session paths) on top of the `1.3.3-beta` through `1.3.3-beta.4` work  
 **Scope:** every delivery path in the repository — HTTP fetch, the Python and
@@ -47,7 +47,12 @@ support it.
 | Atom HTML titles bypassed the hidden-node pass | Channel and item titles use `_clean_html` and join `hidden_html_seen`/`hidden_checked`; unresolved titles downgrade the feed | `tests/test_feed_titles.py` |
 | EPUB `../` manifest paths were not normalized and CSS parsing was not in coverage | Manifest and chapter paths use `posixpath.normpath`; one-level `@import` is read and `hidden_html` coverage feeds `styles_checked` | `tests/test_epub_styles.py` |
 | A withheld run could leave a storage-state file | It is written to a `.tmp-` file beside the target and only moved into place after screening; a withheld run deletes the temp and never creates the target | `browser/tests/storage.test.js` |
-| A browser MCP timeout killed only the CLI child | Windows uses `taskkill /T /F`; POSIX signals the child's process group | browser suite (lifecycle) |
+| A browser MCP timeout killed only the CLI child | Windows uses `taskkill /T /F` and checks the result; POSIX escalates SIGTERM to SIGKILL | browser suite (lifecycle) |
+| Browser DNS failure was treated as public | An unresolvable host is refused (`isPublicRequestUrl` false and `assertPublicUrl` throws) | `browser/tests/netguard.test.js` |
+| WebSockets bypassed the HTTP route | Every `ws:`/`wss:` connection is closed via `routeWebSocket`; missing API refuses to start | browser suite (bridge) |
+| Service workers bypassed `context.route` | New contexts set `serviceWorkers: "block"`; a CDP context with an existing worker is refused | browser suite (bridge) |
+| A failed guard install was ignored | The error propagates and the bridge does not start | browser suite (bridge) |
+| Storage state was created with default permissions and a predictable name | `O_EXCL` 0600 pre-creation, random name, chmod failure fails closed; realpath containment; POSIX atomic replace, Windows backup/rollback | `browser/tests/storage.test.js` |
 | Error envelopes quoted remote text | `delivery.screen_error()` replaces a positive diagnostic with a fixed message in both MCP and CLI paths | `tests/test_delivery_gateway.py::test_error_messages_are_screened` |
 | HTML `@import` and CSS comments hid coverage gaps | `@import` sets `import_rules` and `checked: false`; comments are stripped before hidden-node matching | `tests/test_hidden_sources.py` |
 | PDF transparency-based hiding was unverified | `ExtGState` with `ca`/`CA` 0 sets `alpha_zero_states` and `checked: false` | `tests/test_pdf_invisible.py::test_alpha_zero_makes_the_hidden_layer_incomplete` |
@@ -59,11 +64,12 @@ support it.
 These are known and documented; they are not silent.
 
 - **DNS pinning is not implemented.** The guard resolves and checks the
-  addresses, then the HTTP client resolves the name again to connect. A
-  rebinding resolver can answer differently the second time; the 5 s DNS cap
-  and the CLI deadline fence bound the wait, not the target. Full pinning needs
-  the TCP connection bound to a verified IP while Host and TLS SNI stay the
-  original name, re-checked on every redirect and in browser mode.
+  addresses, then the HTTP client or the browser resolves the name again to
+  connect. A rebinding resolver can answer differently the second time; the
+  5 s DNS cap and the CLI deadline fence bound the wait, not the target. Full
+  pinning needs the TCP connection bound to a verified IP while Host and TLS
+  SNI stay the original name, re-checked on every redirect and in browser mode.
+  For a private-network threat model, enforce egress at the OS/container layer.
 - **The MCP watchdog timeout is an answer, not a cancellation.** The worker is
   a daemon thread; after `tool_timeout` it may still be inside a blocked call.
   The 150 s action budget normally ends it first, but a disabled budget or a
@@ -85,6 +91,15 @@ These are known and documented; they are not silent.
   deletes the temp and never creates the target. A crash in that window can
   leave a `.tmp-` file; the next `--save-storage-state` run removes stale ones
   after an hour.
+- **A CDP-attached context can register a service worker after the attach
+  check.** `context.route()` does not see service-worker requests; the check
+  only rejects workers present at attach. For CDP runs, use a clean profile or
+  an OS/container egress policy. WebTransport in a CDP-attached browser is not
+  disabled by this project's launch args; start it with
+  `--disable-webtransport` or enforce egress at the network layer.
+- **Screenshot directory permissions are not hardened.** A screenshot can hold
+  page text; the directory follows the operator's umask rather than a fixed
+  private mode.
 - **An EPUB second-level `@import` is not followed**; the layer is marked
   incomplete and `paranoid` withholds. A feed summary's external stylesheet is
   likewise not fetched.
@@ -147,7 +162,7 @@ has no row, so the table cannot drift from the code.
 
 ```bash
 python -m pytest                      # 660 collected: 657 passed, 3 skipped
-node --test "browser/tests/*.test.js" # 127 passed
+node --test "browser/tests/*.test.js" # 130 passed
 python run.py --action eval-injection --gates off,mark,strict,paranoid
 ```
 

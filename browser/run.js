@@ -15,6 +15,7 @@ const { resolveBridge } = require("./lib/bridge");
 const { doctorReport } = require("./lib/doctor");
 const {
   tempPathFor,
+  isInsideRealPath,
   cleanupStaleStorageTemps,
   finalizeStorageState,
   discardStorageState,
@@ -263,21 +264,18 @@ async function main() {
   }
   if (options.saveStorageState) {
     const target = path.resolve(options.saveStorageState);
-    if (options.root) {
-      const root = path.resolve(options.root);
-      if (target === root || target.startsWith(root + path.sep)) {
-        return fail(
-          new ActorError(
-            "argument",
-            "refusing to write storage state inside --root",
-            "Storage state contains cookies and logins; write it outside the workspace.",
-          ),
-          options.agent,
-        );
-      }
-    }
     options.saveStorageState = target;
     fs.mkdirSync(path.dirname(target), { recursive: true, mode: 0o700 });
+    if (options.root && isInsideRealPath(path.resolve(options.root), target)) {
+      return fail(
+        new ActorError(
+          "argument",
+          "refusing to write storage state inside --root",
+          "Storage state contains cookies and logins; write it outside the workspace.",
+        ),
+        options.agent,
+      );
+    }
     cleanupStaleStorageTemps(target);
   }
   const ctx = makeContext({
@@ -303,27 +301,45 @@ async function main() {
   } finally {
     if (options.saveStorageState && !failure) {
       const temp = tempPathFor(options.saveStorageState);
+      let created = false;
       try {
-        storageStateResult = await backend.request(
-          "storage_state",
-          { path: temp },
-          10000,
-        );
-        if (process.platform !== "win32") {
-          try {
-            fs.chmodSync(temp, 0o600);
-          } catch {
-            // The directory mode still restricts the file.
-          }
-        }
-        storageStateResult = {
-          ...storageStateResult,
-          path:
-            storageStateResult && storageStateResult.saved ? temp : "",
-        };
+        // O_EXCL: a pre-placed symlink or file cannot be followed, and the
+        // mode is set when the file is created, not after Playwright writes it.
+        const fd = fs.openSync(temp, "wx", 0o600);
+        fs.closeSync(fd);
+        created = true;
       } catch (error) {
-        discardStorageState(temp);
         storageStateError = error && error.message ? error.message : String(error);
+      }
+      if (created) {
+        try {
+          storageStateResult = await backend.request(
+            "storage_state",
+            { path: temp },
+            10000,
+          );
+          if (process.platform !== "win32") {
+            try {
+              fs.chmodSync(temp, 0o600);
+            } catch (error) {
+              throw new Error(
+                `could not restrict storage state permissions: ${error.message}`,
+              );
+            }
+          }
+          if (!storageStateResult || !storageStateResult.saved) {
+            discardStorageState(temp);
+            storageStateResult = storageStateResult
+              ? { ...storageStateResult, path: "" }
+              : null;
+          } else {
+            storageStateResult = { ...storageStateResult, path: temp };
+          }
+        } catch (error) {
+          discardStorageState(temp);
+          storageStateResult = null;
+          storageStateError = error && error.message ? error.message : String(error);
+        }
       }
     }
     await backend.close();

@@ -34,7 +34,7 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
 浏览器层位于 `browser/`，需要 Node.js 18 或更新。它默认只读：点赞、投币、收藏、关注、分享、评论、弹幕与发布一律拒绝，除非用户明确授权某一次动作后传入 `--allow-write`。
 
 ```bash
-npm install playwright && npx playwright install chromium
+npm install playwright@^1.48.0 && npx playwright install chromium
 node browser/run.js --doctor
 node browser/run.js --playbook bili-feed --session bili-01 --max-items 8 --agent
 node browser/run.js --playbook zhihu-dig --query "强化学习" --agent

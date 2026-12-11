@@ -102,3 +102,11 @@ test("IPv6-mapped loopback is blocked after URL normalisation", async () => {
     );
   }
 });
+
+test("an unresolvable host is refused instead of allowed", async () => {
+  assert.equal(await isPublicRequestUrl("http://does-not-resolve.invalid/"), false);
+  await assert.rejects(
+    () => assertPublicUrl("http://does-not-resolve.invalid/"),
+    (error) => error.code === "unsafe_url",
+  );
+});

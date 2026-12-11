@@ -1,6 +1,6 @@
 ---
 name: web-forager
-version: 1.3.4-beta.5
+version: 1.3.4-beta.6
 description: >
   Polite, robots-aware public-web reading for agents: fetch, search and
   research; HTML/PDF/Office/EPUB/CSV/feeds; sitemaps, Bilibili and scholarly
@@ -8,7 +8,7 @@ description: >
   delivery, and an optional browser mode handles pages that need scripts or
   a login.
 metadata:
-  version: 1.3.4-beta.5
+  version: 1.3.4-beta.6
   author: Jiaming Shi
   license: MIT
   entry_point: python run.py
@@ -139,8 +139,10 @@ node browser/run.js --playbook page-read --url "<URL>" --agent
 node browser/run.js --playbook zhihu-dig --query "<KEYWORDS>" --agent
 ```
 
-The bridge needs Playwright and its Chromium binary:
-`pip install playwright && playwright install chromium`. Without a bridge a
+HTTP rendering uses Python Playwright:
+`pip install playwright && playwright install chromium`. The browser bridge
+needs Node Playwright 1.48+ and its Chromium binary:
+`npm install playwright@^1.48.0 && npx playwright install chromium`. Without a bridge a
 live run uses exit code 3; a login wall is exit code 6, an empty read is exit
 code 8, and an anti-bot page is exit code 9. `--strict-robots` checks
 robots.txt before every navigation; the record states whether the check was

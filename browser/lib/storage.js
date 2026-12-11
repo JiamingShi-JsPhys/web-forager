@@ -6,11 +6,29 @@
 
 const fs = require("node:fs");
 const path = require("node:path");
+const crypto = require("node:crypto");
 
 const STALE_MS = 60 * 60 * 1000;
 
 function tempPathFor(target) {
-  return `${target}.tmp-${process.pid}-${Date.now()}`;
+  return `${target}.tmp-${process.pid}-${Date.now()}-${crypto
+    .randomBytes(6)
+    .toString("hex")}`;
+}
+
+function isInsideRealPath(root, target) {
+  // String prefixes miss symlinks and Windows junctions: resolve the parent
+  // and the root first, then compare path components.
+  try {
+    const realRoot = fs.realpathSync(root);
+    const realParent = fs.realpathSync(path.dirname(target));
+    const left = process.platform === "win32" ? realRoot.toLowerCase() : realRoot;
+    const right = process.platform === "win32" ? realParent.toLowerCase() : realParent;
+    const relative = path.relative(left, right);
+    return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
+  } catch {
+    return false;
+  }
 }
 
 function cleanupStaleStorageTemps(target, maxAgeMs = STALE_MS, now = Date.now()) {
@@ -38,20 +56,39 @@ function cleanupStaleStorageTemps(target, maxAgeMs = STALE_MS, now = Date.now())
 }
 
 function finalizeStorageState(temp, target) {
-  // The temporary file lives in the target directory, so rename is atomic on
-  // the same volume. Remove an existing target first: on Windows rename does
-  // not replace one.
-  try {
-    fs.rmSync(target, { force: true });
-  } catch {
-    // Keep going; rename reports the real error.
-  }
-  fs.renameSync(temp, target);
   if (process.platform !== "win32") {
+    // POSIX rename replaces an existing target atomically; a failure leaves
+    // both the old target and the temporary file in place.
+    fs.renameSync(temp, target);
     try {
       fs.chmodSync(target, 0o600);
     } catch {
-      // The file is still restricted by the directory mode.
+      // The directory mode still restricts the file; the caller reports it.
+    }
+    return target;
+  }
+  // Windows rename does not replace an existing target. Keep the old state as
+  // a backup and restore it if the new one cannot be installed.
+  const backup = `${target}.bak-${process.pid}-${Date.now()}`;
+  const existed = fs.existsSync(target);
+  if (existed) fs.renameSync(target, backup);
+  try {
+    fs.renameSync(temp, target);
+  } catch (error) {
+    if (existed && fs.existsSync(backup)) {
+      try {
+        fs.renameSync(backup, target);
+      } catch {
+        // The error below names the failed install; the backup remains.
+      }
+    }
+    throw error;
+  }
+  if (existed) {
+    try {
+      fs.rmSync(backup, { force: true });
+    } catch {
+      // A leftover backup is still restricted by the directory mode.
     }
   }
   return target;
@@ -68,6 +105,7 @@ function discardStorageState(temp) {
 
 module.exports = {
   tempPathFor,
+  isInsideRealPath,
   cleanupStaleStorageTemps,
   finalizeStorageState,
   discardStorageState,

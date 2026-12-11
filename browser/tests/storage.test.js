@@ -56,3 +56,35 @@ test("discard removes the temporary file and leaves no target", () => {
   assert.equal(fs.existsSync(target), false);
   fs.rmSync(directory, { recursive: true, force: true });
 });
+
+const { isInsideRealPath } = require("../lib/storage");
+
+test("finalize replaces an existing target and removes the backup", () => {
+  const directory = tempDir();
+  const target = path.join(directory, "state.json");
+  const temp = tempPathFor(target);
+  fs.writeFileSync(target, "old");
+  fs.writeFileSync(temp, "new");
+
+  finalizeStorageState(temp, target);
+  assert.equal(fs.readFileSync(target, "utf8"), "new");
+  assert.equal(
+    fs.readdirSync(directory).some((name) => name.includes(".bak-")),
+    false,
+  );
+  fs.rmSync(directory, { recursive: true, force: true });
+});
+
+test("realpath containment catches a symlinked parent", () => {
+  const directory = tempDir();
+  const root = path.join(directory, "root");
+  const other = path.join(directory, "other");
+  const link = path.join(directory, "link");
+  fs.mkdirSync(root);
+  fs.mkdirSync(other);
+  fs.symlinkSync(root, link, process.platform === "win32" ? "junction" : "dir");
+
+  assert.equal(isInsideRealPath(root, path.join(link, "state.json")), true);
+  assert.equal(isInsideRealPath(root, path.join(other, "state.json")), false);
+  fs.rmSync(directory, { recursive: true, force: true });
+});

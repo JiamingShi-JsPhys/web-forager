@@ -122,14 +122,16 @@ function terminateTree(child) {
   // process tree; on POSIX the child is its own process-group leader.
   if (!child || child.killed) return;
   if (process.platform === "win32") {
+    const result = spawnSync("taskkill", ["/pid", String(child.pid), "/T", "/F"], {
+      stdio: "ignore",
+    });
+    if (result && !result.error && result.status === 0) return;
     try {
-      spawnSync("taskkill", ["/pid", String(child.pid), "/T", "/F"], {
-        stdio: "ignore",
-      });
-      return;
+      child.kill("SIGKILL");
     } catch {
-      // Fall through to a direct kill.
+      // Already gone.
     }
+    return;
   }
   try {
     process.kill(-child.pid, "SIGTERM");
@@ -140,6 +142,14 @@ function terminateTree(child) {
       // The process may already be gone.
     }
   }
+  const hard = setTimeout(() => {
+    try {
+      process.kill(-child.pid, "SIGKILL");
+    } catch {
+      // The group is already gone.
+    }
+  }, 1000);
+  hard.unref();
 }
 
 function runPlaybook(args) {

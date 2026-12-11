@@ -96,7 +96,13 @@ async function getPage() {
 const DEFAULT_PROFILE = path.join(os.homedir(), ".web-forager", "browser", "profile");
 // Sites fingerprint the default automation flags; drop the loudest one and
 // keep navigator.webdriver from being set where the browser allows it.
-const LAUNCH_ARGS = ["--disable-blink-features=AutomationControlled"];
+const LAUNCH_ARGS = [
+  "--disable-blink-features=AutomationControlled",
+  // WebTransport (QUIC) is not visible to route() or routeWebSocket(); a
+  // reader does not need it, so the launched browser disables it.
+  "--disable-webtransport",
+  "--disable-features=WebTransport",
+];
 const LAUNCH_OPTIONS = {
   ignoreDefaultArgs: ["--enable-automation"],
   args: LAUNCH_ARGS,
@@ -110,20 +116,25 @@ function profilePath() {
 }
 
 async function installNetGuard(active) {
-  try {
-    await active.route("**/*", async (route) => {
-      const url = route.request().url();
-      if (/^https?:/i.test(url) && !(await isPublicRequestUrl(url))) {
-        return route.abort("blockedbyclient");
-      }
-      return route.continue();
-    });
-  } catch (error) {
-    process.stderr.write(
-      `playwright-bridge: could not install the private-address guard (${error.message}); ` +
-        "navigation checks in the caller still apply.\n",
+  await active.route("**/*", async (route) => {
+    const url = route.request().url();
+    if (/^https?:/i.test(url) && !(await isPublicRequestUrl(url))) {
+      return route.abort("blockedbyclient");
+    }
+    return route.continue();
+  });
+  // `route("**/*")` sees HTTP(S) requests only.  A WebSocket is a separate
+  // network channel and needs its own route; a reader does not need one, so
+  // every connection is closed rather than handed to the page.
+  if (typeof active.routeWebSocket !== "function") {
+    throw new Error(
+      "Playwright 1.48 or newer is required for WebSocket isolation; " +
+        "the private-address guard cannot run without it",
     );
   }
+  await active.routeWebSocket(/.*/, (ws) => {
+    ws.close({ code: 1008, reason: "blocked by web-forager" });
+  });
 }
 
 async function start() {
@@ -131,7 +142,13 @@ async function start() {
   const storageState = process.env.WEB_FORAGER_STORAGE_STATE || undefined;
   if (process.env.WEB_FORAGER_BROWSER_CDP) {
     browser = await playwright.chromium.connectOverCDP(process.env.WEB_FORAGER_BROWSER_CDP);
-    context = browser.contexts()[0] || (await browser.newContext());
+    context = browser.contexts()[0] || (await browser.newContext({ serviceWorkers: "block" }));
+    if (context.serviceWorkers().length) {
+      throw new Error(
+        "the attached CDP context already has service workers, which bypass " +
+          "request routing; use a clean profile instead",
+      );
+    }
     await installNetGuard(context);
     return;
   }
@@ -151,6 +168,7 @@ async function start() {
     }
     context = await playwright.chromium.launchPersistentContext(profile, {
       headless,
+      serviceWorkers: "block",
       ...(storageState ? { storageState } : {}),
       ...LAUNCH_OPTIONS,
     });
@@ -160,6 +178,7 @@ async function start() {
   browser = await playwright.chromium.launch({ headless, ...LAUNCH_OPTIONS });
   context = await browser.newContext({
     viewport: { width: 1280, height: 900 },
+    serviceWorkers: "block",
     ...(storageState ? { storageState } : {}),
   });
   await installNetGuard(context);

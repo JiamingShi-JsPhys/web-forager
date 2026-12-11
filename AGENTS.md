@@ -1,4 +1,4 @@
-# web-forager — agent operating rules (v1.3.4-beta.5)
+# web-forager — agent operating rules (v1.3.4-beta.6)
 
 web-forager is a clean-room, robots-aware public-web intelligence layer. It
 searches, fetches, extracts and browses the open web to collect public information; it
@@ -70,9 +70,9 @@ the `@deepseek-ai/dsh-mcp-client` entries in `cordis.patch.yml`.
 
 The bridge is found automatically at `browser/bridges/playwright-bridge.js`;
 `--bridge` or `WEB_FORAGER_BRIDGE` overrides it (an empty value disables
-discovery). The bridge needs the `playwright` package and its Chromium binary
-installed separately; `--doctor` names whichever is missing. Without a bridge a
-live run exits 3.
+discovery). The bridge needs Playwright 1.48+ (for WebSocket routing) and its
+Chromium binary installed separately; `--doctor` names whichever is missing.
+Without a bridge a live run exits 3.
 
 Exit 8 means `degraded`: the page was read but the playbook found nothing it
 looks for, and the records are still attached. Exit 9 means `blocked`: an

@@ -14,7 +14,7 @@ test("page-read captures a public page", async () => {
       nodes: [{ role: "content", name: "A long enough body about the subject." }],
     },
   ]);
-  const ctx = contextFor(backend, { url: "https://example.org/post" });
+  const ctx = contextFor(backend, { url: "https://example.org/post", allowPrivate: true });
   const result = await pageRead.run(ctx);
 
   assert.equal(result.summary.status, "ok");
@@ -30,7 +30,7 @@ test("page-read reports an English login wall as login_required", async () => {
       nodes: [{ role: "content", name: "Log in to continue" }],
     },
   ]);
-  const ctx = contextFor(backend, { url: "https://x.com/home" });
+  const ctx = contextFor(backend, { url: "https://x.com/home", allowPrivate: true });
   await assert.rejects(
     () => pageRead.run(ctx),
     (error) => error.code === "login_required",

@@ -11,7 +11,7 @@
 
 **简体中文** · [English](README.md)
 
-**版本：** 1.3.4-beta.5 ｜ **许可：** MIT ｜ **Python：** 3.10+ ｜ **Node：** 18+（浏览器模式）
+**版本：** 1.3.4-beta.6 ｜ **许可：** MIT ｜ **Python：** 3.10+ ｜ **Node：** 18+（浏览器模式）
 
 ## 它能做什么
 
@@ -150,7 +150,7 @@ MCP 调用不能放宽边界：没有任何工具参数能改 robots.txt、注�
 https://github.com/JiamingShi-JsPhys/web-forager
 ```
 
-末尾加 `#v1.3.4-beta.5` 可固定到本次发布；去掉则跟随默认分支。
+末尾加 `#v1.3.4-beta.6` 可固定到本次发布；去掉则跟随默认分支。
 
 ## 方法三：用命令安装
 
@@ -249,7 +249,7 @@ flowchart LR
 ## 依赖
 
 Python 3.10+ 与 `requirements.txt` 中的包（`requests`、`beautifulsoup4`、`trafilatura`）。
-可选：`playwright`（渲染）、`pypdf`（PDF 文本）。浏览器模式另需 Node.js 18+ 与一个桥。
+可选：`playwright`（渲染）、`pypdf`（PDF 文本）。浏览器模式另需 Node.js 18+、Playwright 1.48+（`routeWebSocket`）与一个桥。
 
 ```bash
 pip install playwright && playwright install chromium

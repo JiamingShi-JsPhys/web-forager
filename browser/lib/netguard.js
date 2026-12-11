@@ -5,8 +5,8 @@
 // used for page navigations and for every subresource Chromium asks for, so a
 // hostile page cannot probe http://127.0.0.1:... from inside the browser.
 //
-// A host that does not resolve is left alone: the navigation fails on its own,
-// and offline runs (and the test fixtures) must keep working.
+// A host that does not resolve is refused: the browser resolves names again
+// on its own, so "let it fail there" is not a boundary.
 
 const dns = require("node:dns").promises;
 const net = require("node:net");
@@ -35,6 +35,7 @@ const V4_RANGES = [
 });
 
 const DNS_TTL_MS = 60_000;
+const DNS_NEGATIVE_TTL_MS = 60_000;
 const dnsCache = new Map();
 
 function v4ToInt(ip) {
@@ -105,7 +106,14 @@ async function resolveHost(host) {
   try {
     for (const entry of await dns.lookup(host, { all: true })) addresses.push(entry.address);
   } catch (error) {
-    return []; // unresolvable: the request fails on its own
+    // Fail closed and remember the failure briefly: a hostile page must not be
+    // able to force a fresh lookup for every request.
+    dnsCache.set(host, { addresses: null, until: now + DNS_NEGATIVE_TTL_MS });
+    return null;
+  }
+  if (!addresses.length) {
+    dnsCache.set(host, { addresses: null, until: now + DNS_NEGATIVE_TTL_MS });
+    return null;
   }
   dnsCache.set(host, { addresses, until: now + DNS_TTL_MS });
   return addresses;
@@ -133,6 +141,7 @@ async function isPublicRequestUrl(rawUrl, options = {}) {
   if (isLocalName(host)) return false;
   if (net.isIP(host)) return !isBlockedIp(host);
   const addresses = await resolveHost(host);
+  if (!addresses) return false;
   return !addresses.some((address) => isBlockedIp(address));
 }
 
