@@ -78,6 +78,13 @@ function startPinningProxy(options = {}) {
   }
 
   const server = http.createServer((req, res) => {
+    // A WebSocket starts as an HTTP Upgrade.  The bridge also routes and
+    // closes ws/wss, but the proxy must not tunnel an upgrade either.
+    if (String(req.headers.upgrade || "").toLowerCase() === "websocket") {
+      res.writeHead(403, { "Content-Length": "0" });
+      res.end();
+      return;
+    }
     let target;
     try {
       target = new URL(String(req.url || ""));

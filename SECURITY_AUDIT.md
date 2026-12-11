@@ -1,7 +1,7 @@
-# Security audit — 1.3.4-beta.9
+# Security audit — 1.3.4-beta.10
 
 **Date:** 2026-12-11  
-**Baseline:** the `1.3.4-beta.9` tree, carrying the `1.3.3` stable-release
+**Baseline:** the `1.3.4-beta.10` tree, carrying the `1.3.3` stable-release
 review (delivery completeness, CSS/PDF coverage, DNS guard, error and
 session paths) on top of the `1.3.3-beta` through `1.3.3-beta.4` work  
 **Scope:** every delivery path in the repository — HTTP fetch, the Python and
@@ -189,9 +189,22 @@ has no row, so the table cannot drift from the code.
 
 ```bash
 python -m pytest                      # 666 collected: 663 passed, 3 skipped
-node --test "browser/tests/*.test.js" # 140 passed
+node --test "browser/tests/*.test.js" # 144 tests: 141 passed, 3 skipped without Playwright
 python run.py --action eval-injection --gates off,mark,strict,paranoid
 ```
+
+The 3 skipped browser tests are the real-Chromium suite. They run when
+Playwright and a Chromium binary are installed:
+
+```bash
+WEB_FORAGER_REAL_BROWSER=1 node --test browser/tests/real-chromium.test.js
+```
+
+With Playwright 1.66.0 and Chromium 1259, all 3 passed: a public HTTP 302 into
+loopback and into a private name was blocked with zero hits on the private
+server, a resolver that changed its answer on the next connection was refused,
+and an HTTPS 302 was blocked at the CONNECT hop with zero hits on the private
+TLS server.
 
 The gate matrix is the before/after evidence: the same 268-entry corpus under
 each policy. `malicious delivered` counts review/block entries the gate did not

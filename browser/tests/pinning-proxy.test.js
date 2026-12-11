@@ -260,3 +260,38 @@ test("every request is resolved and checked again", async () => {
     target.server.close();
   }
 });
+
+test("an HTTP WebSocket upgrade is refused by the proxy", async () => {
+  let upgrades = 0;
+  const target = http.createServer((req, res) => res.end("no"));
+  target.on("upgrade", (req, socket) => {
+    upgrades += 1;
+    socket.destroy();
+  });
+  const targetPort = await listen(target);
+  const proxy = await startPinningProxy({ allowPrivate: true, allowedPorts: null });
+  try {
+    const response = await new Promise((resolve, reject) => {
+      const request = http.request(
+        {
+          host: "127.0.0.1",
+          port: proxy.port,
+          path: `http://127.0.0.1:${targetPort}/`,
+          headers: {
+            host: `127.0.0.1:${targetPort}`,
+            upgrade: "websocket",
+            connection: "Upgrade",
+          },
+        },
+        (res) => resolve(res.statusCode),
+      );
+      request.on("error", reject);
+      request.end();
+    });
+    assert.equal(response, 403);
+    assert.equal(upgrades, 0);
+  } finally {
+    await proxy.close();
+    target.close();
+  }
+});

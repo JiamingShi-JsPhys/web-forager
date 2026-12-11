@@ -372,7 +372,15 @@ python -m pytest tests -q
 npm run test:browser
 ```
 
-That is **385 Python tests** plus **92 browser tests**, all passing and fully offline.
+That is **666 Python tests** (663 passed, 3 skipped) plus **144 browser tests** (141 passed, 3 skipped), all running offline. The skips are the optional-backend and real-browser cases.
+
+A real Chromium check of the egress pinning proxy is opt-in. It needs Playwright 1.48+ and its Chromium binary:
+
+```bash
+WEB_FORAGER_REAL_BROWSER=1 node --test browser/tests/real-chromium.test.js
+```
+
+It asserts that a public HTTP 302 into loopback or a private name reaches no private server, that a resolver which changes its answer on the next connection is refused, and that an HTTPS 302 is blocked at the CONNECT hop.
 
 <details>
 <summary>What the suites cover</summary>

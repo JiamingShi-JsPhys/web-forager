@@ -355,7 +355,15 @@ python -m pytest tests -q
 npm run test:browser
 ```
 
-共 **385 个 Python 测试**加 **92 个浏览器测试**，全部离线通过。
+共 **666 个 Python 测试**（663 通过、3 跳过）加 **144 个浏览器测试**（141 通过、3 跳过），全部离线运行。跳过的是可选后端与真实浏览器两类用例。
+
+真实 Chromium 的出网钉扎检查是可选项，需要 Playwright 1.48+ 与它的 Chromium：
+
+```bash
+WEB_FORAGER_REAL_BROWSER=1 node --test browser/tests/real-chromium.test.js
+```
+
+它断言：公网 HTTP 302 跳进环回或私网名字时，私网服务器一次也收不到请求；解析器在下一次连接改答案会被拒绝；HTTPS 302 在 CONNECT 这一跳被拦下。
 
 <details>
 <summary>测试覆盖了什么</summary>

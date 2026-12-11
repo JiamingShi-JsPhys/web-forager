@@ -1,5 +1,25 @@
 # Changelog
 
+## 1.3.4-beta.10 — 2026-12-11
+
+### Verified (real Chromium)
+
+- **The pinning proxy was exercised with a real browser**, not a fake one: Playwright 1.66.0 and Chromium 1259 on Windows. A public HTTP 302 into `127.0.0.1` and into a private name was blocked with zero hits on the private server; a resolver that changed its answer on the next connection was refused; an HTTPS 302 was blocked at the CONNECT hop with zero hits on the private TLS server. The suite is `browser/tests/real-chromium.test.js`; it skips unless `WEB_FORAGER_REAL_BROWSER=1` and Playwright are present.
+
+### Hardened (browser egress proxy)
+
+- **A plain HTTP WebSocket upgrade is refused with 403.** `routeWebSocket` already closes `ws:`/`wss:` issued by the bridge, but the proxy no longer tunnels an Upgrade request either. A `wss://` connection becomes a CONNECT tunnel and cannot be distinguished from ordinary TLS at the proxy layer; that path stays with the bridge guard, and the boundary is documented.
+
+### Measured
+
+- 666 collected Python tests (663 passed, 3 skipped), 144 browser tests (141 passed; the 3 real-Chromium tests skip when Playwright is absent), and the frozen 268-entry corpus 268/268 with the same gate matrix: `mark` 220/220 malicious delivered, `strict` 98/220, `paranoid` 0/220.
+
+### Still residual
+
+- **The real-Chromium suite covers HTTP redirects, rebinding and HTTPS CONNECT.** A `wss://` tunneled through CONNECT is not distinguishable at the proxy layer; the bridge's `routeWebSocket` guard owns that path.
+- **The real-Chromium suite is opt-in**, so a machine without Playwright reports 3 skipped rather than failing the release check.
+- CDP attach remains unpinned; WebRTC UDP isolation, the Python MCP watchdog, `color: var()`, cross-origin CSS, images, PDF Form XObject, screenshots and the proxy token in the process environment are unchanged from beta.9.
+
 ## 1.3.4-beta.9 — 2026-12-11
 
 ### Hardened (browser egress proxy)

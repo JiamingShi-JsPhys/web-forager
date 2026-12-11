@@ -29,4 +29,4 @@ logins, paywalls or anti-bot checks, and does not collect personal data.
 ## Supported versions
 
 Security fixes land on the current pre-release line. The latest stable release
-is `1.3.3`; `1.3.4-beta.9` is the current pre-release.
+is `1.3.3`; `1.3.4-beta.10` is the current pre-release.
