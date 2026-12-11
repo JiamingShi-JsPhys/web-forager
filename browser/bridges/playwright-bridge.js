@@ -17,6 +17,7 @@
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const { startPinningProxy } = require("../lib/pinning-proxy");
 
 let playwright;
 try {
@@ -87,6 +88,7 @@ const SNAPSHOT_SCRIPT = () => {
 let browser = null;
 let context = null;
 let startFailure = null;
+let proxyHandle = null;
 
 async function getPage() {
   if (!context) throw new Error("no page: call goto first");
@@ -109,6 +111,21 @@ const LAUNCH_OPTIONS = {
   args: LAUNCH_ARGS,
   viewport: { width: 1280, height: 900 },
 };
+
+function launchOptions(proxyPort) {
+  const args = [...LAUNCH_ARGS];
+  if (proxyPort) {
+    // Every connection goes through the local pinning proxy, including
+    // loopback (the default bypass list is subtracted). QUIC is disabled so a
+    // WebTransport/HTTP3 path cannot skip the TCP proxy.
+    args.push(
+      `--proxy-server=http://127.0.0.1:${proxyPort}`,
+      "--proxy-bypass-list=<-loopback>",
+      "--disable-quic",
+    );
+  }
+  return { ...LAUNCH_OPTIONS, args };
+}
 
 function profilePath() {
   const configured = (process.env.WEB_FORAGER_BROWSER_PROFILE || "").trim();
@@ -175,6 +192,10 @@ async function start() {
         );
       }
     } else {
+      proxyHandle = await startPinningProxy({
+        allowPrivate:
+          String(process.env.WEB_FORAGER_ALLOW_PRIVATE || "").trim() === "1",
+      });
       const headless = process.env.WEB_FORAGER_BROWSER_HEADFUL !== "1";
       // A fresh context per run has no cookies, and Bilibili, Sogou and Zhihu
       // turn that into a risk-control page immediately. The profile persists by
@@ -193,13 +214,13 @@ async function start() {
           headless,
           serviceWorkers: "block",
           ...(storageState ? { storageState } : {}),
-          ...LAUNCH_OPTIONS,
+          ...launchOptions(proxyHandle.port),
         });
         closeContextOnFailure = true;
       } else {
         candidateBrowser = await playwright.chromium.launch({
           headless,
-          ...LAUNCH_OPTIONS,
+          ...launchOptions(proxyHandle.port),
         });
         candidateContext = await candidateBrowser.newContext({
           viewport: { width: 1280, height: 900 },
@@ -226,6 +247,14 @@ async function start() {
       } catch {
         // A CDP connection that is already gone needs no close.
       }
+    }
+    if (proxyHandle) {
+      try {
+        await proxyHandle.close();
+      } catch {
+        // The proxy may share the failed launch's fate.
+      }
+      proxyHandle = null;
     }
     context = null;
     browser = null;
@@ -394,6 +423,17 @@ function describe() {
 async function storageState(params) {
   await start();
   const target = params.path ? String(params.path) : "";
+  if (params.returnData) {
+    // The caller opened a 0600 descriptor and writes the JSON itself, so the
+    // credentials are never reopened by path after creation.
+    const state = await context.storageState();
+    return {
+      saved: true,
+      state,
+      cookies: Array.isArray(state.cookies) ? state.cookies.length : 0,
+      origins: Array.isArray(state.origins) ? state.origins.length : 0,
+    };
+  }
   const state = await context.storageState(target ? { path: target } : {});
   // Never return the cookie values themselves; the caller only needs to know
   // that the file was written.
@@ -444,6 +484,10 @@ async function run() {
   }
   if (context) await context.close();
   if (browser) await browser.close();
+  if (proxyHandle) {
+    await proxyHandle.close();
+    proxyHandle = null;
+  }
 }
 
 run().catch((error) => {

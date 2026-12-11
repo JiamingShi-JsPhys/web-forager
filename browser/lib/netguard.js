@@ -156,9 +156,31 @@ async function isPublicRequestUrl(rawUrl, options = {}) {
   return !addresses.some((address) => isBlockedIp(address));
 }
 
+/**
+ * The IP a browser connection should use, after checking every answer.
+ * Returns null when the name is local, private or unresolvable.  `allowPrivate`
+ * returns the host unchanged for an explicitly authorised intranet target.
+ */
+async function resolvePublicAddress(host, port = 443, options = {}) {
+  const allow =
+    options.allowPrivate === undefined
+      ? allowPrivate()
+      : Boolean(options.allowPrivate);
+  const name = String(host || "").replace(/^\[|\]$/g, "");
+  if (!name) return null;
+  if (allow) return name;
+  if (isLocalName(name)) return null;
+  if (net.isIP(name)) return isBlockedIp(name) ? null : name;
+  const addresses = await resolveHost(name);
+  if (!addresses) return null;
+  for (const address of addresses) {
+    if (isBlockedIp(address)) return null;
+  }
+  return addresses[0] || null;
+}
+
 /** Navigation entry point: throws an ActorError instead of returning a boolean. */
-async function assertPublicUrl(rawUrl, options = {}) {
-  let parsed;
+async function assertPublicUrl(rawUrl, options = {}) {  let parsed;
   try {
     parsed = new URL(String(rawUrl));
   } catch (error) {
@@ -182,4 +204,10 @@ async function assertPublicUrl(rawUrl, options = {}) {
   }
 }
 
-module.exports = { assertPublicUrl, isPublicRequestUrl, isBlockedIp, isLocalName };
+module.exports = {
+  assertPublicUrl,
+  isPublicRequestUrl,
+  resolvePublicAddress,
+  isBlockedIp,
+  isLocalName,
+};

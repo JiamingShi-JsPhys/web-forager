@@ -25,6 +25,8 @@ _MAX_ENTRY = 24 * 1024 * 1024
 _CSS_IMPORT = re.compile(
     r"@import\s+(?:url\(\s*)?['\"]?([^'\")\s;]+)", re.I
 )
+_EPUB_CSS_MAX_DEPTH = 3
+_EPUB_CSS_MAX_FILES = 16
 
 _W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 _S = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
@@ -592,13 +594,24 @@ def extract_epub(data: bytes) -> dict[str, Any]:
         css_texts: list[str] = []
         imports_fetched = 0
         styles_checked = True
-        for css_member in css_members:
+        read_css: set[str] = set()
+        queue: list[tuple[str, int]] = [(member, 0) for member in css_members]
+        seen_css = set(css_members)
+        processed = 0
+        while queue and processed < _EPUB_CSS_MAX_FILES:
+            css_member, depth = queue.pop(0)
+            processed += 1
             try:
                 text = _read_member(archive, css_member).decode("utf-8", "replace")
             except Exception:
                 styles_checked = False
                 continue
             css_texts.append(text)
+            read_css.add(css_member)
+            if depth >= _EPUB_CSS_MAX_DEPTH:
+                if _CSS_IMPORT.search(text):
+                    styles_checked = False
+                continue
             for target in _CSS_IMPORT.findall(text):
                 imported = posixpath.normpath(
                     posixpath.join(posixpath.dirname(css_member), target)
@@ -606,14 +619,12 @@ def extract_epub(data: bytes) -> dict[str, Any]:
                 if imported not in names:
                     styles_checked = False
                     continue
-                try:
-                    css_texts.append(
-                        _read_member(archive, imported).decode("utf-8", "replace")
-                    )
-                except Exception:
-                    styles_checked = False
-                    continue
                 imports_fetched += 1
+                if imported not in seen_css:
+                    seen_css.add(imported)
+                    queue.append((imported, depth + 1))
+        if queue:
+            styles_checked = False
         css_text = "\n".join(css_texts)
 
         chapters: list[str] = []
@@ -644,7 +655,7 @@ def extract_epub(data: bytes) -> dict[str, Any]:
                 resolved = posixpath.normpath(
                     posixpath.join(posixpath.dirname(member), target)
                 )
-                if resolved not in names or resolved not in css_members:
+                if resolved not in names or resolved not in read_css:
                     styles_checked = False
                 else:
                     resolved_links += 1

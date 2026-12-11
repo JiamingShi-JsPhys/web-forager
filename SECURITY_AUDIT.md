@@ -1,7 +1,7 @@
-# Security audit — 1.3.4-beta.7
+# Security audit — 1.3.4-beta.8
 
 **Date:** 2026-12-11  
-**Baseline:** the `1.3.4-beta.7` tree, carrying the `1.3.3` stable-release
+**Baseline:** the `1.3.4-beta.8` tree, carrying the `1.3.3` stable-release
 review (delivery completeness, CSS/PDF coverage, DNS guard, error and
 session paths) on top of the `1.3.3-beta` through `1.3.3-beta.4` work  
 **Scope:** every delivery path in the repository — HTTP fetch, the Python and
@@ -57,6 +57,9 @@ support it.
 | Browser redirects skipped the guard on later hops | `route.fetch({ maxRedirects: 0 })` returns the 3xx to the browser; each hop is a new routed request | browser suite (bridge) |
 | CDP attach was presented as a private-network boundary | `WEB_FORAGER_BROWSER_ALLOW_UNSAFE_CDP=1` is required and the residual states its limits | `docs/REFERENCE.md` |
 | The DNS cache could grow without bound | FIFO cap of 256 entries in addition to TTLs | `browser/lib/netguard.js` |
+| DNS was checked but the connection resolved again | Python pins the checked IP through urllib3's resolver; a launched browser uses a local HTTP/CONNECT pinning proxy | `tests/test_dns_pinning.py`, `browser/tests/pinning-proxy.test.js` |
+| Storage state was reopened by path after O_EXCL creation | The bridge returns the state and the CLI writes it through the 0600 descriptor | `browser/tests/storage.test.js` |
+| EPUB followed only one `@import` level | Nested imports are followed to depth 3 / 16 files; an unread level marks the layer incomplete | `tests/test_epub_styles.py` |
 | Error envelopes quoted remote text | `delivery.screen_error()` replaces a positive diagnostic with a fixed message in both MCP and CLI paths | `tests/test_delivery_gateway.py::test_error_messages_are_screened` |
 | HTML `@import` and CSS comments hid coverage gaps | `@import` sets `import_rules` and `checked: false`; comments are stripped before hidden-node matching | `tests/test_hidden_sources.py` |
 | PDF transparency-based hiding was unverified | `ExtGState` with `ca`/`CA` 0 sets `alpha_zero_states` and `checked: false` | `tests/test_pdf_invisible.py::test_alpha_zero_makes_the_hidden_layer_incomplete` |
@@ -67,13 +70,14 @@ support it.
 
 These are known and documented; they are not silent.
 
-- **DNS pinning is not implemented.** The guard resolves and checks the
-  addresses, then the HTTP client or the browser resolves the name again to
-  connect. A rebinding resolver can answer differently the second time; the
-  5 s DNS cap and the CLI deadline fence bound the wait, not the target. Full
-  pinning needs the TCP connection bound to a verified IP while Host and TLS
-  SNI stay the original name, re-checked on every redirect and in browser mode.
-  For a private-network threat model, enforce egress at the OS/container layer.
+- **DNS pinning is implemented for direct and launched-browser connections.**
+  The Python path resolves once per redirect hop, checks every answer and pins
+  the verified IP through urllib3's resolver while Host and TLS SNI stay the
+  original name. A launched Chromium is pointed at the local pinning proxy,
+  which resolves, checks and connects to that IP for every HTTP request and
+  CONNECT tunnel, including redirects and subresources. It is **not**
+  implemented for a CDP-attached browser (the opt-in unsafe mode) and does not
+  constrain WebRTC or a proxy's own egress; use OS/container egress for those.
 - **The MCP watchdog timeout is an answer, not a cancellation.** The worker is
   a daemon thread; after `tool_timeout` it may still be inside a blocked call.
   The 150 s action budget normally ends it first, but a disabled budget or a
@@ -89,12 +93,10 @@ These are known and documented; they are not silent.
   hidden nodes are applied.
 - **A failed browser run drops that run's session state** rather than
   persisting entries captured before the error.
-- **Storage state is a sensitive, unscreened exception.** It is written to a
-  temporary file beside the target, screened only in the sense that the run's
-  text is decided first, and moved into place on success. A withheld run
-  deletes the temp and never creates the target. A crash in that window can
-  leave a `.tmp-` file; the next `--save-storage-state` run removes stale ones
-  after an hour.
+- **Storage state is written through the descriptor opened with `O_EXCL` and
+  0600**; the reference bridge returns the state object and the CLI writes it,
+  so Playwright no longer reopens the path. Windows ACLs are still not set:
+  POSIX modes do not map to Windows permissions.
 - **WebRTC ICE is not constrained.** The route layer does not cover UDP/ICE
   candidates; block UDP/TCP egress at the OS layer for a private-network
   threat model.
@@ -172,8 +174,8 @@ has no row, so the table cannot drift from the code.
 ## Verification
 
 ```bash
-python -m pytest                      # 660 collected: 657 passed, 3 skipped
-node --test "browser/tests/*.test.js" # 130 passed
+python -m pytest                      # 666 collected: 663 passed, 3 skipped
+node --test "browser/tests/*.test.js" # 135 passed
 python run.py --action eval-injection --gates off,mark,strict,paranoid
 ```
 

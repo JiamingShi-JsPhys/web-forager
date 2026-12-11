@@ -301,23 +301,37 @@ async function main() {
   } finally {
     if (options.saveStorageState && !failure) {
       const temp = tempPathFor(options.saveStorageState);
-      let created = false;
+      let descriptor = null;
       try {
         // O_EXCL: a pre-placed symlink or file cannot be followed, and the
-        // mode is set when the file is created, not after Playwright writes it.
-        const fd = fs.openSync(temp, "wx", 0o600);
-        fs.closeSync(fd);
-        created = true;
+        // descriptor is the object written below, not a path reopened later.
+        descriptor = fs.openSync(temp, "wx", 0o600);
       } catch (error) {
         storageStateError = error && error.message ? error.message : String(error);
       }
-      if (created) {
+      if (descriptor !== null) {
         try {
           storageStateResult = await backend.request(
             "storage_state",
-            { path: temp },
+            { path: temp, returnData: true },
             10000,
           );
+          if (storageStateResult && storageStateResult.state) {
+            fs.writeFileSync(descriptor, JSON.stringify(storageStateResult.state));
+            fs.fsyncSync(descriptor);
+            const { state, ...rest } = storageStateResult;
+            storageStateResult = { ...rest, path: temp };
+          } else if (storageStateResult && storageStateResult.saved) {
+            // A bridge that only writes by path: the file already exists.
+            storageStateResult = { ...storageStateResult, path: temp };
+          } else {
+            discardStorageState(temp);
+            storageStateResult = storageStateResult
+              ? { ...storageStateResult, path: "" }
+              : null;
+          }
+          fs.closeSync(descriptor);
+          descriptor = null;
           if (process.platform !== "win32") {
             try {
               fs.chmodSync(temp, 0o600);
@@ -327,15 +341,14 @@ async function main() {
               );
             }
           }
-          if (!storageStateResult || !storageStateResult.saved) {
-            discardStorageState(temp);
-            storageStateResult = storageStateResult
-              ? { ...storageStateResult, path: "" }
-              : null;
-          } else {
-            storageStateResult = { ...storageStateResult, path: temp };
-          }
         } catch (error) {
+          if (descriptor !== null) {
+            try {
+              fs.closeSync(descriptor);
+            } catch {
+              // The descriptor is already gone.
+            }
+          }
           discardStorageState(temp);
           storageStateResult = null;
           storageStateError = error && error.message ? error.message : String(error);

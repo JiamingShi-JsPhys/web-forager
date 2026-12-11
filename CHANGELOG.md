@@ -1,5 +1,31 @@
 # Changelog
 
+## 1.3.4-beta.8 — 2026-12-11
+
+### Implemented (DNS pinning)
+
+- **Python pins the verified IP.** Each redirect hop resolves once, checks every answer, and `_PinnedResolver` replaces the address urllib3 connects to; `Host`, TLS SNI and certificate verification still use the original name. A rebinding resolver cannot change the socket target between check and connect. `--allow-private` skips pinning for an authorised intranet target.
+- **A launched browser uses a local pinning proxy.** Chromium is started with `--proxy-server=http://127.0.0.1:<port>`, the default loopback bypass is removed (`<-loopback>`) and QUIC is disabled. The proxy resolves, checks and connects to the verified IP for every HTTP request and CONNECT tunnel, so redirects and subresources are pinned per connection.
+- **CDP attach is not pinned** and remains the opt-in unsafe mode: an existing browser cannot be retrofitted with the proxy or launch flags.
+
+### Fixed (storage and format)
+
+- **Storage state is written through the descriptor opened with `O_EXCL` and 0600.** The reference bridge returns the state object and the CLI writes it; Playwright no longer reopens the temporary path.
+- **EPUB follows nested `@import`** to depth 3 and at most 16 files; an unread level marks `styles_checked` incomplete.
+
+### Measured
+
+- 666 collected Python tests (663 passed, 3 skipped), 135 browser tests, and the frozen 268-entry corpus 268/268 with the same gate matrix: `mark` 220/220 malicious delivered, `strict` 98/220, `paranoid` 0/220.
+
+### Still residual
+
+- **CDP attach** cannot be pinned or given launch flags; existing workers, WebSockets and WebTransport are not retroactively controlled.
+- **WebRTC ICE** is not constrained by the route layer or the TCP proxy; block UDP/TCP egress at the OS layer for a private-network threat model.
+- **Windows ACLs** are not set for storage state, the browser profile or screenshots; POSIX modes do not map to Windows permissions.
+- The Python MCP watchdog timeout is an answer, not cancellation.
+- `color: var(--x)`, cross-origin CSS, images, PDF Form XObject and screenshot directory permissions remain outside the visual guarantee.
+- A proxy's own egress is outside the local check; use an egress policy when a proxy is configured.
+
 ## 1.3.4-beta.7 — 2026-12-11
 
 Fixes from the `v1.3.4-beta.6` review.

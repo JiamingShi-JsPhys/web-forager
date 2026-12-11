@@ -53,7 +53,7 @@ from bs4.element import NavigableString, Tag
 
 from . import delivery, untrusted
 
-__version__ = "1.3.4-beta.7"
+__version__ = "1.3.4-beta.8"
 
 DEFAULT_USER_AGENT = (
     f"WebForager/{__version__} (Information Gathering; "
@@ -538,20 +538,15 @@ def _resolve_public_host(host: str, port: int) -> list[Any]:
     return list(box.get("infos") or [])
 
 
-def assert_public_url(url: str, *, allow_private: bool = False) -> None:
-    """Refuse URLs that resolve to this machine, the LAN or a metadata service.
+def _public_addresses(url: str, *, allow_private: bool = False) -> list[str]:
+    """The public addresses a URL resolves to, or raise :class:`UnsafeAddress`.
 
-    The host as written and every address DNS returns are checked, so decimal
-    IPv4 spellings and IPv6-mapped IPv4 are caught as well.  The guard runs
-    before each request and on every redirect hop.  A host that does not resolve
-    is left to the HTTP client, which fails on its own.
-
-    ``allow_private`` exists for local fixtures and trusted intranet tools; it
-    is off by default and the CLI exposes it as ``--allow-private``.
+    ``allow_private`` returns an empty list: the caller does not pin a target
+    it was explicitly allowed to reach.
     """
 
     if allow_private:
-        return
+        return []
     parts = urllib.parse.urlsplit(url)
     host = parts.hostname or ""
     if not host:
@@ -570,12 +565,10 @@ def assert_public_url(url: str, *, allow_private: bool = False) -> None:
     if literal is not None:
         if _blocked_ip(literal):
             raise UnsafeAddress(f"refusing a private address: {host}")
-        return
+        return [host]
 
-    try:
-        infos = _resolve_public_host(host, port)
-    except UnsafeAddress:
-        raise
+    infos = _resolve_public_host(host, port)
+    addresses: list[str] = []
     for info in infos:
         address = str(info[4][0])
         try:
@@ -584,6 +577,107 @@ def assert_public_url(url: str, *, allow_private: bool = False) -> None:
             continue
         if _blocked_ip(ip):
             raise UnsafeAddress(f"refusing {host}: it resolves to {address}")
+        addresses.append(address)
+    if not addresses:
+        raise UnsafeAddress(f"cannot resolve {host} to a public address")
+    return addresses
+
+
+def assert_public_url(url: str, *, allow_private: bool = False) -> None:
+    """Refuse URLs that resolve to this machine, the LAN or a metadata service.
+
+    The host as written and every address DNS returns are checked, so decimal
+    IPv4 spellings and IPv6-mapped IPv4 are caught as well.  The guard runs
+    before each request and on every redirect hop.  A host that does not resolve
+    is denied.
+
+    ``allow_private`` exists for local fixtures and trusted intranet tools; it
+    is off by default and the CLI exposes it as ``--allow-private``.
+    """
+
+    _public_addresses(url, allow_private=allow_private)
+
+
+# -- DNS pinning -----------------------------------------------------------
+#
+# The guard above validates a resolution, but the HTTP client then resolves
+# the same name again to open its socket.  A rebinding resolver can answer
+# differently the second time.  urllib3 2.24 exposes the resolver used by each
+# connection (`HTTPConnection._resolver`), so a request-scoped map can replace
+# the address handed to `create_connection` while `self.host` stays the
+# original name for the Host header, TLS SNI and certificate verification.
+
+_PIN = threading.local()
+
+
+def _pin_map() -> dict[str, str]:
+    mapping = getattr(_PIN, "map", None)
+    if mapping is None:
+        mapping = {}
+        _PIN.map = mapping
+    return mapping
+
+
+def _pin_host(host: str, address: str) -> None:
+    _pin_map()[str(host).strip("[]").lower()] = address
+
+
+def _clear_pins() -> None:
+    _PIN.map = {}
+
+
+def _pinned_address(host: str) -> Optional[str]:
+    return _pin_map().get(str(host).strip("[]").lower())
+
+
+class _PinnedResolver:
+    """Wrap a urllib3 resolver and connect to the address already checked."""
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+
+    def create_connection(self, address: Any, *args: Any, **kwargs: Any) -> Any:
+        host, port = address
+        pinned = _pinned_address(host)
+        if pinned:
+            address = (pinned, port)
+        return self._inner.create_connection(address, *args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+try:  # pragma: no cover - exercised by every real request
+    import urllib3.connection as _urllib3_connection
+
+    _ORIGINAL_CONNECTION_INIT = _urllib3_connection.HTTPConnection.__init__
+
+    def _pinned_connection_init(self: Any, *args: Any, **kwargs: Any) -> None:
+        _ORIGINAL_CONNECTION_INIT(self, *args, **kwargs)
+        resolver = getattr(self, "_resolver", None)
+        if resolver is not None and not isinstance(resolver, _PinnedResolver):
+            self._resolver = _PinnedResolver(resolver)
+
+    _urllib3_connection.HTTPConnection.__init__ = _pinned_connection_init
+except Exception:
+    # An unknown urllib3 layout still gets the pre-request check; pinning is
+    # unavailable rather than silently replaced by a wrong hook.
+    pass
+
+
+def _resolve_and_pin(url: str, *, allow_private: bool = False) -> None:
+    """Resolve once, check every address, and pin the first public one."""
+
+    addresses = _public_addresses(url, allow_private=allow_private)
+    if not addresses:
+        return
+    host = urllib.parse.urlsplit(url).hostname or ""
+    try:
+        ipaddress.ip_address(host.strip("[]").split("%", 1)[0])
+        return  # a literal address needs no name pin
+    except ValueError:
+        pass
+    _pin_host(host, addresses[0])
 
 
 def _read_at_most(
@@ -631,10 +725,15 @@ def _guarded_request(
             raise BudgetExceeded(
                 "request redirect chain exceeded the action's wall-clock budget"
             )
-        assert_public_url(current, allow_private=allow_private)
-        if before_request is not None:
-            before_request(current)
-        response = getter(current, allow_redirects=False, **kwargs)
+        _resolve_and_pin(current, allow_private=allow_private)
+        try:
+            if before_request is not None:
+                before_request(current)
+            response = getter(current, allow_redirects=False, **kwargs)
+        finally:
+            # The socket is established by the time getter returns; the pin is
+            # per request and must not leak into an unrelated host.
+            _clear_pins()
         location = response.headers.get("Location") if response.headers else None
         if response.status_code in (301, 302, 303, 307, 308) and location:
             current = normalize_url(urllib.parse.urljoin(current, location))

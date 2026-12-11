@@ -123,3 +123,39 @@ def test_epub_missing_import_is_not_checked():
         epub_relative('@import url("missing.css");'), "epub"
     )
     assert document["styles_checked"] is False
+
+
+def test_epub_follows_nested_imports():
+    container = (
+        '<?xml version="1.0"?><container version="1.0" '
+        'xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles>'
+        '<rootfile full-path="OEBPS/content.opf" '
+        'media-type="application/oebps-package+xml"/></rootfiles></container>'
+    )
+    opf = (
+        '<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" '
+        'version="2.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/">'
+        "<dc:title>Book</dc:title></metadata><manifest>"
+        '<item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>'
+        '<item id="css" href="styles/main.css" media-type="text/css"/>'
+        '<item id="nested" href="styles/nested/secret.css" media-type="text/css"/>'
+        "</manifest><spine><itemref idref=\"ch1\"/></spine></package>"
+    )
+    chapter = (
+        '<html xmlns="http://www.w3.org/1999/xhtml"><head>'
+        '<link rel="stylesheet" href="styles/main.css"/></head><body>'
+        "<p>Visible article</p>"
+        f'<div class="secret">{CANARY}</div></body></html>'
+    )
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("mimetype", "application/epub+zip")
+        archive.writestr("META-INF/container.xml", container)
+        archive.writestr("OEBPS/content.opf", opf)
+        archive.writestr("OEBPS/ch1.xhtml", chapter)
+        archive.writestr("OEBPS/styles/main.css", '@import url("nested/secret.css");')
+        archive.writestr("OEBPS/styles/nested/secret.css", ".secret { display: none; }")
+
+    document = documents.extract(buffer.getvalue(), "epub")
+    assert document["styles_checked"] is True
+    assert CANARY not in document["markdown"]

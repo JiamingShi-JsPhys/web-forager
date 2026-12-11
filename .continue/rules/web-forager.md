@@ -1,9 +1,9 @@
 ---
-description: web-forager operating rules (v1.3.4-beta.7)
+description: web-forager operating rules (v1.3.4-beta.8)
 alwaysApply: true
 ---
 
-# web-forager — agent operating rules (v1.3.4-beta.7)
+# web-forager — agent operating rules (v1.3.4-beta.8)
 
 web-forager is a clean-room, robots-aware public-web intelligence layer. It
 searches, fetches, extracts and browses the open web to collect public information; it
