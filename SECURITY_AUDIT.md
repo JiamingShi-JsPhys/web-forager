@@ -1,7 +1,7 @@
-# Security audit — 1.3.4-beta.4
+# Security audit — 1.3.4-beta.5
 
 **Date:** 2026-12-11  
-**Baseline:** the `1.3.4-beta.4` tree, carrying the `1.3.3` stable-release
+**Baseline:** the `1.3.4-beta.5` tree, carrying the `1.3.3` stable-release
 review (delivery completeness, CSS/PDF coverage, DNS guard, error and
 session paths) on top of the `1.3.3-beta` through `1.3.3-beta.4` work  
 **Scope:** every delivery path in the repository — HTTP fetch, the Python and
@@ -46,7 +46,8 @@ support it.
 | Browser saved the session before screening, and left `compliance.checks` out | One save after records/summary/compliance; a failed run saves nothing; checks are cleared on withhold | `browser/tests/gateway-gaps.test.js` |
 | Atom HTML titles bypassed the hidden-node pass | Channel and item titles use `_clean_html` and join `hidden_html_seen`/`hidden_checked`; unresolved titles downgrade the feed | `tests/test_feed_titles.py` |
 | EPUB `../` manifest paths were not normalized and CSS parsing was not in coverage | Manifest and chapter paths use `posixpath.normpath`; one-level `@import` is read and `hidden_html` coverage feeds `styles_checked` | `tests/test_epub_styles.py` |
-| A withheld run could leave a storage-state file | The file is deleted on withhold; the record marks it `sensitive: true`, `screened: false`, `skipped: "withheld"` | browser suite (lifecycle) |
+| A withheld run could leave a storage-state file | It is written to a `.tmp-` file beside the target and only moved into place after screening; a withheld run deletes the temp and never creates the target | `browser/tests/storage.test.js` |
+| A browser MCP timeout killed only the CLI child | Windows uses `taskkill /T /F`; POSIX signals the child's process group | browser suite (lifecycle) |
 | Error envelopes quoted remote text | `delivery.screen_error()` replaces a positive diagnostic with a fixed message in both MCP and CLI paths | `tests/test_delivery_gateway.py::test_error_messages_are_screened` |
 | HTML `@import` and CSS comments hid coverage gaps | `@import` sets `import_rules` and `checked: false`; comments are stripped before hidden-node matching | `tests/test_hidden_sources.py` |
 | PDF transparency-based hiding was unverified | `ExtGState` with `ca`/`CA` 0 sets `alpha_zero_states` and `checked: false` | `tests/test_pdf_invisible.py::test_alpha_zero_makes_the_hidden_layer_incomplete` |
@@ -78,10 +79,12 @@ These are known and documented; they are not silent.
   hidden nodes are applied.
 - **A failed browser run drops that run's session state** rather than
   persisting entries captured before the error.
-- **Storage state is a sensitive, unscreened exception.** It is written during
-  a successful run (before text screening) and deleted when the run withholds;
-  a crash in that window can leave the file. It holds cookies and logins by
-  design.
+- **Storage state is a sensitive, unscreened exception.** It is written to a
+  temporary file beside the target, screened only in the sense that the run's
+  text is decided first, and moved into place on success. A withheld run
+  deletes the temp and never creates the target. A crash in that window can
+  leave a `.tmp-` file; the next `--save-storage-state` run removes stale ones
+  after an hour.
 - **An EPUB second-level `@import` is not followed**; the layer is marked
   incomplete and `paranoid` withholds. A feed summary's external stylesheet is
   likewise not fetched.
@@ -144,7 +147,7 @@ has no row, so the table cannot drift from the code.
 
 ```bash
 python -m pytest                      # 660 collected: 657 passed, 3 skipped
-node --test "browser/tests/*.test.js" # 124 passed
+node --test "browser/tests/*.test.js" # 127 passed
 python run.py --action eval-injection --gates off,mark,strict,paranoid
 ```
 

@@ -14,6 +14,12 @@ const { ActorError, asActorError } = require("./lib/errors");
 const { resolveBridge } = require("./lib/bridge");
 const { doctorReport } = require("./lib/doctor");
 const {
+  tempPathFor,
+  cleanupStaleStorageTemps,
+  finalizeStorageState,
+  discardStorageState,
+} = require("./lib/storage");
+const {
   screenFields,
   screenPayload,
   screenError,
@@ -272,6 +278,7 @@ async function main() {
     }
     options.saveStorageState = target;
     fs.mkdirSync(path.dirname(target), { recursive: true, mode: 0o700 });
+    cleanupStaleStorageTemps(target);
   }
   const ctx = makeContext({
     backend,
@@ -295,16 +302,27 @@ async function main() {
     failure = error;
   } finally {
     if (options.saveStorageState && !failure) {
+      const temp = tempPathFor(options.saveStorageState);
       try {
         storageStateResult = await backend.request(
           "storage_state",
-          { path: options.saveStorageState },
+          { path: temp },
           10000,
         );
         if (process.platform !== "win32") {
-          fs.chmodSync(options.saveStorageState, 0o600);
+          try {
+            fs.chmodSync(temp, 0o600);
+          } catch {
+            // The directory mode still restricts the file.
+          }
         }
+        storageStateResult = {
+          ...storageStateResult,
+          path:
+            storageStateResult && storageStateResult.saved ? temp : "",
+        };
       } catch (error) {
+        discardStorageState(temp);
         storageStateError = error && error.message ? error.message : String(error);
       }
     }
@@ -442,19 +460,41 @@ async function main() {
   const anyWithheld =
     withheldKeys.length > 0 || Boolean(summaryScan && summaryScan.withheld);
   let storageStateDiscarded = false;
-  if (anyWithheld && storageStateResult && storageStateResult.saved) {
-    // The state file holds cookies and logins and is never text-screened.  A
-    // withheld run must not leave the file behind as if it had passed.
-    const statePath = storageStateResult.path;
-    if (statePath) {
+  let storageStateRenameError = "";
+  if (storageStateResult && storageStateResult.saved) {
+    const temp = storageStateResult.path;
+    if (anyWithheld) {
+      // The temporary file holds cookies and logins and is never text-screened.
+      // A withheld run must not move it to the operator's path.
+      if (!discardStorageState(temp)) {
+        storageStateError = "could not remove the temporary storage-state file";
+      }
+      storageStateResult = {
+        ...storageStateResult,
+        saved: false,
+        path: "",
+        skipped: "withheld",
+      };
+      storageStateDiscarded = true;
+    } else if (options.saveStorageState) {
       try {
-        fs.unlinkSync(statePath);
+        finalizeStorageState(temp, options.saveStorageState);
+        storageStateResult = {
+          ...storageStateResult,
+          path: options.saveStorageState,
+        };
       } catch (error) {
-        storageStateError = error && error.message ? error.message : String(error);
+        storageStateRenameError =
+          error && error.message ? error.message : String(error);
+        discardStorageState(temp);
+        storageStateResult = {
+          ...storageStateResult,
+          saved: false,
+          path: "",
+          skipped: "rename_failed",
+        };
       }
     }
-    storageStateResult = { ...storageStateResult, saved: false, path: "", skipped: "withheld" };
-    storageStateDiscarded = true;
   }
   let summarySecurity = null;
   let summaryWarning = "";
@@ -532,6 +572,9 @@ async function main() {
     warnings: [
       ...(storageStateDiscarded
         ? ["storage state was deleted because the run withheld content; it holds cookies and is not text-screened"]
+        : []),
+      ...(storageStateRenameError
+        ? [`could not finalize storage state: ${storageStateRenameError}`]
         : []),
       ...(summaryWarning ? [summaryWarning] : []),
       ...runWarnings.filter((item) => typeof item === "string" && item.trim()),

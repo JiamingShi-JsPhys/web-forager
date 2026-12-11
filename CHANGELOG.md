@@ -1,5 +1,29 @@
 # Changelog
 
+## 1.3.4-beta.5 — 2026-12-11
+
+Fixes from the `v1.3.4-beta.4` review.
+
+### Changed (sensitive state persistence)
+
+- **Storage state is written to a protected temporary file, then moved into place.** The browser run writes it next to the target with a `.tmp-<pid>-<time>` suffix, screens records, the summary and compliance checks, and only then renames it to the operator's path. A withheld run deletes the temporary file and never creates the target; a rename failure deletes it too. Stale temporary files older than an hour are removed on the next `--save-storage-state` run.
+
+### Fixed (browser process lifecycle)
+
+- **A browser MCP timeout terminates the process tree.** On Windows it uses `taskkill /T /F`; on POSIX the child is spawned as its own process-group leader and the group is signalled. Killing the CLI child alone left the bridge and Chromium running.
+
+### Measured
+
+- 660 collected Python tests (657 passed, 3 skipped), 127 browser tests, and the frozen 268-entry corpus 268/268 with the same gate matrix: `mark` 220/220 malicious delivered, `strict` 98/220, `paranoid` 0/220.
+
+### Still residual
+
+- DNS pinning is not implemented; the guard resolves and checks, then the HTTP client resolves again.
+- The Python MCP watchdog timeout is an answer, not thread cancellation.
+- `color: var(--x)` is not treated as a hiding declaration.
+- An EPUB second-level `@import` is not followed; a feed summary's external stylesheet is not fetched.
+- A crash between the temporary storage-state write and its cleanup can leave a `.tmp-` file (never the operator's target path); the next run removes it after an hour.
+
 ## 1.3.4-beta.4 — 2026-12-11
 
 Fixes from the `v1.3.4-beta.3` review.

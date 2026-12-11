@@ -2,7 +2,7 @@
 "use strict";
 
 const path = require("node:path");
-const { spawn } = require("node:child_process");
+const { spawn, spawnSync } = require("node:child_process");
 const { version } = require("./package.json");
 const { listPlaybooks } = require("./lib/playbooks");
 const { loadSession, saveSession, sessionPath } = require("./lib/session");
@@ -116,6 +116,32 @@ function playbookArgv(args) {
   return argv;
 }
 
+function terminateTree(child) {
+  // Killing the CLI child is not enough: it may have spawned a bridge, and the
+  // bridge may have spawned Chromium.  On Windows `taskkill /T` walks the
+  // process tree; on POSIX the child is its own process-group leader.
+  if (!child || child.killed) return;
+  if (process.platform === "win32") {
+    try {
+      spawnSync("taskkill", ["/pid", String(child.pid), "/T", "/F"], {
+        stdio: "ignore",
+      });
+      return;
+    } catch {
+      // Fall through to a direct kill.
+    }
+  }
+  try {
+    process.kill(-child.pid, "SIGTERM");
+  } catch {
+    try {
+      child.kill("SIGTERM");
+    } catch {
+      // The process may already be gone.
+    }
+  }
+}
+
 function runPlaybook(args) {
   return new Promise((resolve) => {
     const argv = playbookArgv(args);
@@ -127,11 +153,12 @@ function runPlaybook(args) {
       cwd: __dirname,
       stdio: ["ignore", "pipe", "pipe"],
       env: { ...process.env, WEB_FORAGER_ALLOW_PRIVATE: "" },
+      detached: process.platform !== "win32",
     });
     let stdout = "";
     let stderr = "";
     const timer = setTimeout(() => {
-      child.kill();
+      terminateTree(child);
       resolve(textResult({ ok: false, error: { code: "timeout", message: "playbook run timed out" } }, true));
     }, RUN_TIMEOUT_MS);
     child.stdout.setEncoding("utf8");
