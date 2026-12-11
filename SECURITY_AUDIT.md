@@ -1,7 +1,7 @@
-# Security audit — 1.3.4-beta.6
+# Security audit — 1.3.4-beta.7
 
 **Date:** 2026-12-11  
-**Baseline:** the `1.3.4-beta.6` tree, carrying the `1.3.3` stable-release
+**Baseline:** the `1.3.4-beta.7` tree, carrying the `1.3.3` stable-release
 review (delivery completeness, CSS/PDF coverage, DNS guard, error and
 session paths) on top of the `1.3.3-beta` through `1.3.3-beta.4` work  
 **Scope:** every delivery path in the repository — HTTP fetch, the Python and
@@ -53,6 +53,10 @@ support it.
 | Service workers bypassed `context.route` | New contexts set `serviceWorkers: "block"`; a CDP context with an existing worker is refused | browser suite (bridge) |
 | A failed guard install was ignored | The error propagates and the bridge does not start | browser suite (bridge) |
 | Storage state was created with default permissions and a predictable name | `O_EXCL` 0600 pre-creation, random name, chmod failure fails closed; realpath containment; POSIX atomic replace, Windows backup/rollback | `browser/tests/storage.test.js` |
+| A failed bridge start left an unguarded context for the next RPC | The context is published only after the guard installs; failure closes it and every later `start()` rethrows | browser suite (bridge) |
+| Browser redirects skipped the guard on later hops | `route.fetch({ maxRedirects: 0 })` returns the 3xx to the browser; each hop is a new routed request | browser suite (bridge) |
+| CDP attach was presented as a private-network boundary | `WEB_FORAGER_BROWSER_ALLOW_UNSAFE_CDP=1` is required and the residual states its limits | `docs/REFERENCE.md` |
+| The DNS cache could grow without bound | FIFO cap of 256 entries in addition to TTLs | `browser/lib/netguard.js` |
 | Error envelopes quoted remote text | `delivery.screen_error()` replaces a positive diagnostic with a fixed message in both MCP and CLI paths | `tests/test_delivery_gateway.py::test_error_messages_are_screened` |
 | HTML `@import` and CSS comments hid coverage gaps | `@import` sets `import_rules` and `checked: false`; comments are stripped before hidden-node matching | `tests/test_hidden_sources.py` |
 | PDF transparency-based hiding was unverified | `ExtGState` with `ca`/`CA` 0 sets `alpha_zero_states` and `checked: false` | `tests/test_pdf_invisible.py::test_alpha_zero_makes_the_hidden_layer_incomplete` |
@@ -91,12 +95,19 @@ These are known and documented; they are not silent.
   deletes the temp and never creates the target. A crash in that window can
   leave a `.tmp-` file; the next `--save-storage-state` run removes stale ones
   after an hour.
+- **WebRTC ICE is not constrained.** The route layer does not cover UDP/ICE
+  candidates; block UDP/TCP egress at the OS layer for a private-network
+  threat model.
+- **Windows ACLs are not set** for storage state, the browser profile or
+  screenshots; POSIX modes do not map to Windows permissions.
+- **The storage-state temp file is created with `O_EXCL`, then reopened by
+  path** by Playwright; random names reduce but do not remove that race.
+- **CDP attach remains incomplete even with
+  `WEB_FORAGER_BROWSER_ALLOW_UNSAFE_CDP=1`**: existing workers, WebSockets and
+  WebTransport are not retroactively controlled, and this project cannot pass
+  launch flags to a browser it did not start.
 - **A CDP-attached context can register a service worker after the attach
-  check.** `context.route()` does not see service-worker requests; the check
-  only rejects workers present at attach. For CDP runs, use a clean profile or
-  an OS/container egress policy. WebTransport in a CDP-attached browser is not
-  disabled by this project's launch args; start it with
-  `--disable-webtransport` or enforce egress at the network layer.
+  check.** For CDP runs, use a clean profile or an OS/container egress policy.
 - **Screenshot directory permissions are not hardened.** A screenshot can hold
   page text; the directory follows the operator's umask rather than a fixed
   private mode.

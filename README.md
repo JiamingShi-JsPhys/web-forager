@@ -12,7 +12,7 @@ The MCP servers default to `paranoid`; CLI actions default to `mark`.
 
 **English** · [简体中文](README_zh.md)
 
-**Version:** 1.3.4-beta.6 | **License:** MIT | **Python:** 3.10+ | **Node:** 18+ (browser mode)
+**Version:** 1.3.4-beta.7 | **License:** MIT | **Python:** 3.10+ | **Node:** 18+ (browser mode)
 
 ## What it does
 
@@ -159,7 +159,7 @@ install the plugin it lists. Registering the same URL twice is harmless.
 https://github.com/JiamingShi-JsPhys/web-forager
 ```
 
-Append `#v1.3.4-beta.6` to pin the install to this release. Drop it to follow the
+Append `#v1.3.4-beta.7` to pin the install to this release. Drop it to follow the
 default branch.
 
 ## Method 3: install with commands

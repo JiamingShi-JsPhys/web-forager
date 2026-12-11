@@ -36,7 +36,18 @@ const V4_RANGES = [
 
 const DNS_TTL_MS = 60_000;
 const DNS_NEGATIVE_TTL_MS = 60_000;
+const DNS_CACHE_MAX = 256;
 const dnsCache = new Map();
+
+function rememberDns(host, entry) {
+  // A hostile page can mint an unlimited number of subdomains; the cache must
+  // stay bounded even though entries also expire by time.
+  if (!dnsCache.has(host) && dnsCache.size >= DNS_CACHE_MAX) {
+    const oldest = dnsCache.keys().next().value;
+    if (oldest !== undefined) dnsCache.delete(oldest);
+  }
+  dnsCache.set(host, entry);
+}
 
 function v4ToInt(ip) {
   const parts = ip.split(".").map(Number);
@@ -108,14 +119,14 @@ async function resolveHost(host) {
   } catch (error) {
     // Fail closed and remember the failure briefly: a hostile page must not be
     // able to force a fresh lookup for every request.
-    dnsCache.set(host, { addresses: null, until: now + DNS_NEGATIVE_TTL_MS });
+    rememberDns(host, { addresses: null, until: now + DNS_NEGATIVE_TTL_MS });
     return null;
   }
   if (!addresses.length) {
-    dnsCache.set(host, { addresses: null, until: now + DNS_NEGATIVE_TTL_MS });
+    rememberDns(host, { addresses: null, until: now + DNS_NEGATIVE_TTL_MS });
     return null;
   }
-  dnsCache.set(host, { addresses, until: now + DNS_TTL_MS });
+  rememberDns(host, { addresses, until: now + DNS_TTL_MS });
   return addresses;
 }
 

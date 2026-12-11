@@ -86,6 +86,7 @@ const SNAPSHOT_SCRIPT = () => {
 
 let browser = null;
 let context = null;
+let startFailure = null;
 
 async function getPage() {
   if (!context) throw new Error("no page: call goto first");
@@ -118,10 +119,17 @@ function profilePath() {
 async function installNetGuard(active) {
   await active.route("**/*", async (route) => {
     const url = route.request().url();
-    if (/^https?:/i.test(url) && !(await isPublicRequestUrl(url))) {
-      return route.abort("blockedbyclient");
+    if (!/^https?:/i.test(url)) return route.continue();
+    if (!(await isPublicRequestUrl(url))) return route.abort("blockedbyclient");
+    try {
+      // Do not let the browser follow a redirect internally: fetch the
+      // response with redirects disabled and hand the 3xx back.  The browser's
+      // follow-up is a new request, so this handler checks the next hop too.
+      const response = await route.fetch({ maxRedirects: 0 });
+      await route.fulfill({ response });
+    } catch (error) {
+      await route.abort("blockedbyclient");
     }
-    return route.continue();
   });
   // `route("**/*")` sees HTTP(S) requests only.  A WebSocket is a separate
   // network channel and needs its own route; a reader does not need one, so
@@ -138,50 +146,93 @@ async function installNetGuard(active) {
 }
 
 async function start() {
+  if (startFailure) throw startFailure;
   if (context) return;
   const storageState = process.env.WEB_FORAGER_STORAGE_STATE || undefined;
-  if (process.env.WEB_FORAGER_BROWSER_CDP) {
-    browser = await playwright.chromium.connectOverCDP(process.env.WEB_FORAGER_BROWSER_CDP);
-    context = browser.contexts()[0] || (await browser.newContext({ serviceWorkers: "block" }));
-    if (context.serviceWorkers().length) {
-      throw new Error(
-        "the attached CDP context already has service workers, which bypass " +
-          "request routing; use a clean profile instead",
+  let candidateContext = null;
+  let candidateBrowser = null;
+  let closeContextOnFailure = false;
+  try {
+    if (process.env.WEB_FORAGER_BROWSER_CDP) {
+      if (process.env.WEB_FORAGER_BROWSER_ALLOW_UNSAFE_CDP !== "1") {
+        throw new Error(
+          "CDP attach is not a private-network boundary: existing service " +
+            "workers, WebSockets and WebTransport cannot be retroactively " +
+            "controlled. Set WEB_FORAGER_BROWSER_ALLOW_UNSAFE_CDP=1 only when " +
+            "the browser's egress is restricted at the OS/container layer.",
+        );
+      }
+      candidateBrowser = await playwright.chromium.connectOverCDP(
+        process.env.WEB_FORAGER_BROWSER_CDP,
       );
-    }
-    await installNetGuard(context);
-    return;
-  }
-  const headless = process.env.WEB_FORAGER_BROWSER_HEADFUL !== "1";
-  // A fresh context per run has no cookies, and Bilibili, Sogou and Zhihu turn
-  // that into a risk-control page immediately. The profile persists by default;
-  // WEB_FORAGER_BROWSER_PROFILE=off gives the old throwaway browser.
-  const profile = profilePath();
-  if (profile) {
-    fs.mkdirSync(profile, { recursive: true, mode: 0o700 });
-    if (process.platform !== "win32") {
-      try {
-        fs.chmodSync(profile, 0o700);
-      } catch (error) {
-        // Best effort: the profile still works without POSIX modes.
+      candidateContext =
+        candidateBrowser.contexts()[0] ||
+        (await candidateBrowser.newContext({ serviceWorkers: "block" }));
+      if (candidateContext.serviceWorkers().length) {
+        throw new Error(
+          "the attached CDP context already has service workers, which bypass " +
+            "request routing; use a clean profile instead",
+        );
+      }
+    } else {
+      const headless = process.env.WEB_FORAGER_BROWSER_HEADFUL !== "1";
+      // A fresh context per run has no cookies, and Bilibili, Sogou and Zhihu
+      // turn that into a risk-control page immediately. The profile persists by
+      // default; WEB_FORAGER_BROWSER_PROFILE=off gives the old throwaway browser.
+      const profile = profilePath();
+      if (profile) {
+        fs.mkdirSync(profile, { recursive: true, mode: 0o700 });
+        if (process.platform !== "win32") {
+          try {
+            fs.chmodSync(profile, 0o700);
+          } catch (error) {
+            // Best effort: the profile still works without POSIX modes.
+          }
+        }
+        candidateContext = await playwright.chromium.launchPersistentContext(profile, {
+          headless,
+          serviceWorkers: "block",
+          ...(storageState ? { storageState } : {}),
+          ...LAUNCH_OPTIONS,
+        });
+        closeContextOnFailure = true;
+      } else {
+        candidateBrowser = await playwright.chromium.launch({
+          headless,
+          ...LAUNCH_OPTIONS,
+        });
+        candidateContext = await candidateBrowser.newContext({
+          viewport: { width: 1280, height: 900 },
+          serviceWorkers: "block",
+          ...(storageState ? { storageState } : {}),
+        });
       }
     }
-    context = await playwright.chromium.launchPersistentContext(profile, {
-      headless,
-      serviceWorkers: "block",
-      ...(storageState ? { storageState } : {}),
-      ...LAUNCH_OPTIONS,
-    });
-    await installNetGuard(context);
-    return;
+    await installNetGuard(candidateContext);
+  } catch (error) {
+    // Never publish a context whose guard did not install: a later RPC would
+    // see `context` and skip the guard entirely.
+    startFailure = error;
+    if (closeContextOnFailure && candidateContext) {
+      try {
+        await candidateContext.close();
+      } catch {
+        // The launch already failed; there is nothing left to close.
+      }
+    }
+    if (candidateBrowser) {
+      try {
+        await candidateBrowser.close();
+      } catch {
+        // A CDP connection that is already gone needs no close.
+      }
+    }
+    context = null;
+    browser = null;
+    throw error;
   }
-  browser = await playwright.chromium.launch({ headless, ...LAUNCH_OPTIONS });
-  context = await browser.newContext({
-    viewport: { width: 1280, height: 900 },
-    serviceWorkers: "block",
-    ...(storageState ? { storageState } : {}),
-  });
-  await installNetGuard(context);
+  context = candidateContext;
+  browser = candidateBrowser;
 }
 
 const SETTLE_MS = 500;

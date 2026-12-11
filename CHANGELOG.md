@@ -1,5 +1,29 @@
 # Changelog
 
+## 1.3.4-beta.7 — 2026-12-11
+
+Fixes from the `v1.3.4-beta.6` review.
+
+### Fixed (browser network guard)
+
+- **A failed bridge start is terminal.** The context is published only after the route, WebSocket and service-worker checks succeed; on failure the candidate context/browser is closed and every later RPC rethrows the same error. A second request can no longer see a context that was never guarded.
+- **Redirects are checked on every hop.** `route.fetch({ maxRedirects: 0 })` returns the 3xx to the browser, so the follow-up is a new request through the guard; a public URL cannot 302 into loopback, RFC1918, IPv6 ULA or metadata.
+- **CDP attach is explicitly unsafe.** `WEB_FORAGER_BROWSER_CDP` now requires `WEB_FORAGER_BROWSER_ALLOW_UNSAFE_CDP=1`: an existing browser can already hold service workers, WebSockets and WebTransport, so it is not a private-network boundary. Use OS/container egress control with it.
+- **The DNS cache is bounded** at 256 entries in addition to its TTLs, so a page cannot grow it without limit with random subdomains.
+
+### Measured
+
+- 660 collected Python tests (657 passed, 3 skipped), 130 browser tests, and the frozen 268-entry corpus 268/268 with the same gate matrix: `mark` 220/220 malicious delivered, `strict` 98/220, `paranoid` 0/220.
+
+### Still residual
+
+- **DNS pinning is not implemented.** The guard inspects a resolution; the browser opens its own connection. Use OS/container egress control for private-network threat models.
+- **CDP attach remains incomplete even with the opt-in**: workers, WebSockets and WebTransport that already exist are not retroactively controlled; WebTransport and WebRTC cannot be disabled in a browser this project did not launch.
+- **WebRTC ICE is not constrained** by the route layer; block UDP/TCP egress at the OS layer where needed.
+- **Windows ACLs are not set** for storage state, the browser profile or screenshots; POSIX modes do not map to Windows permissions.
+- **The storage-state temp file is created with `O_EXCL`, then reopened by path** by Playwright; a private random directory reduces but does not remove that race.
+- The Python MCP watchdog timeout is an answer, not cancellation.
+
 ## 1.3.4-beta.6 — 2026-12-11
 
 Fixes from the `v1.3.4-beta.5` review.
