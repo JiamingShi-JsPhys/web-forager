@@ -22,6 +22,10 @@ _MAX_ENTRIES = 5_000
 _MAX_UNCOMPRESSED = 64 * 1024 * 1024
 _MAX_ENTRY = 24 * 1024 * 1024
 
+_CSS_IMPORT = re.compile(
+    r"@import\s+(?:url\(\s*)?['\"]?([^'\")\s;]+)", re.I
+)
+
 _W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 _S = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
 _R = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
@@ -546,11 +550,12 @@ def extract_epub(data: bytes) -> dict[str, Any]:
             _read_member(archive, "META-INF/container.xml").decode("utf-8", "replace")
         )
         rootfile = container.find(f".//{_CONTAINER}rootfile")
-        opf_path = rootfile.get("full-path", "") if rootfile is not None else ""
+        opf_raw = rootfile.get("full-path", "") if rootfile is not None else ""
+        opf_path = posixpath.normpath(opf_raw) if opf_raw else ""
         if not opf_path or opf_path not in names:
             raise engine.ExtractionError("EPUB container does not point to a readable OPF file")
         opf = engine.parse_xml(_read_member(archive, opf_path).decode("utf-8", "replace"))
-        base = opf_path.rsplit("/", 1)[0] + "/" if "/" in opf_path else ""
+        base = posixpath.dirname(opf_path)
 
         metadata_node = opf.find(f"{_OPF}metadata")
         title = ""
@@ -569,7 +574,11 @@ def extract_epub(data: bytes) -> dict[str, Any]:
             manifest[item.get("id", "")] = item.get("href", "")
             href = str(item.get("href") or "")
             if (item.get("media-type") or "").lower() == "text/css" and href:
-                candidate = base + href
+                candidate = (
+                    posixpath.normpath(posixpath.join(base, href))
+                    if base
+                    else posixpath.normpath(href)
+                )
                 if candidate in names:
                     css_members.append(candidate)
         spine = [
@@ -580,21 +589,42 @@ def extract_epub(data: bytes) -> dict[str, Any]:
         from . import engine as engine_mod  # lazy: avoids an import cycle at load time
         from . import untrusted as untrusted_mod  # lazy: avoids an import cycle
 
-        css_text = ""
+        css_texts: list[str] = []
+        imports_fetched = 0
         styles_checked = True
         for css_member in css_members:
             try:
-                css_text += "\n" + _read_member(archive, css_member).decode(
-                    "utf-8", "replace"
-                )
+                text = _read_member(archive, css_member).decode("utf-8", "replace")
             except Exception:
                 styles_checked = False
+                continue
+            css_texts.append(text)
+            for target in _CSS_IMPORT.findall(text):
+                imported = posixpath.normpath(
+                    posixpath.join(posixpath.dirname(css_member), target)
+                )
+                if imported not in names:
+                    styles_checked = False
+                    continue
+                try:
+                    css_texts.append(
+                        _read_member(archive, imported).decode("utf-8", "replace")
+                    )
+                except Exception:
+                    styles_checked = False
+                    continue
+                imports_fetched += 1
+        css_text = "\n".join(css_texts)
 
         chapters: list[str] = []
         for href in spine:
             if not href:
                 continue
-            member = base + href
+            member = (
+                posixpath.normpath(posixpath.join(base, href))
+                if base
+                else posixpath.normpath(href)
+            )
             if member not in names:
                 continue
             raw = _read_member(archive, member)
@@ -603,6 +633,7 @@ def extract_epub(data: bytes) -> dict[str, Any]:
             # link resolves to a member that is not in the package, the layer
             # is incomplete rather than "all text visible".
             chapter_soup = engine_mod.make_soup(html)
+            resolved_links = 0
             for link in chapter_soup.find_all("link"):
                 rel = {str(item).lower() for item in (link.get("rel") or [])}
                 if "stylesheet" not in rel:
@@ -613,8 +644,19 @@ def extract_epub(data: bytes) -> dict[str, Any]:
                 resolved = posixpath.normpath(
                     posixpath.join(posixpath.dirname(member), target)
                 )
-                if resolved not in names:
+                if resolved not in names or resolved not in css_members:
                     styles_checked = False
+                else:
+                    resolved_links += 1
+            coverage = untrusted_mod.hidden_html(
+                html,
+                "",
+                extra_css=css_text,
+                external_fetched=resolved_links,
+                imports_fetched=imports_fetched,
+            )
+            if not coverage.get("checked"):
+                styles_checked = False
             soup = engine_mod.make_soup(
                 untrusted_mod.strip_hidden_html(html, extra_css=css_text)
             )

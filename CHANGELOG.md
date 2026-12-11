@@ -1,5 +1,30 @@
 # Changelog
 
+## 1.3.4-beta.4 — 2026-12-11
+
+Fixes from the `v1.3.4-beta.3` review.
+
+### Fixed (format coverage)
+
+- **Atom channel and item titles use the hidden-node pass.** `type="html"` titles are cleaned with `_clean_html`, and titles join `hidden_html_seen`/`hidden_checked` with summaries and descriptions. A hidden item title — or a hidden channel title with a plain summary — now downgrades the feed when the layer cannot be resolved.
+- **EPUB paths are normalized and CSS coverage is real.** Manifest and chapter paths go through `posixpath.normpath`, so `../Styles/secret.css` resolves to the actual member. Package CSS `@import` is followed one level; `hidden_html` coverage (unparsed selectors, unresolved declarations, unfetched imports) is folded into `styles_checked`.
+
+### Changed (browser storage state)
+
+- **A withheld run deletes the storage-state file.** It is saved on a successful run for operators who request it; if any record or the summary withholds, the file is removed before the payload is returned. The record says `sensitive: true`, `screened: false`, `skipped: "withheld"`, and a warning explains the deletion.
+
+### Measured
+
+- 660 collected Python tests (657 passed, 3 skipped), 124 browser tests, and the frozen 268-entry corpus 268/268 with the same gate matrix: `mark` 220/220 malicious delivered, `strict` 98/220, `paranoid` 0/220.
+
+### Still residual
+
+- DNS pinning is not implemented; the guard resolves and checks, then the HTTP client resolves again.
+- The MCP watchdog timeout is an answer, not a cancellation.
+- `color: var(--x)` is not treated as a hiding declaration.
+- An EPUB second-level `@import` is not followed and marks the layer incomplete; a feed summary's external stylesheet is not fetched.
+- Storage state is written during a successful run before text screening and deleted on withhold; a crash in that window can leave the file.
+
 ## 1.3.4-beta.3 — 2026-12-09
 
 Fixes from the `v1.3.4-beta.2` review.

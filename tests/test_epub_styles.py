@@ -68,3 +68,58 @@ def test_a_missing_style_downgrades_the_screen():
         capabilities={"document_styles": {"checked": document["styles_checked"]}},
     )
     assert result["withhold"] is True
+
+
+CONTAINER_REL = (
+    '<?xml version="1.0"?><container version="1.0" '
+    'xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles>'
+    '<rootfile full-path="EPUB/Package/book.opf" '
+    'media-type="application/oebps-package+xml"/></rootfiles></container>'
+)
+
+OPF_REL = (
+    '<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" '
+    'version="2.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/">'
+    "<dc:title>Book</dc:title></metadata><manifest>"
+    '<item id="ch1" href="../Text/chapter.xhtml" media-type="application/xhtml+xml"/>'
+    '<item id="css" href="../Styles/secret.css" media-type="text/css"/>'
+    "</manifest><spine><itemref idref=\"ch1\"/></spine></package>"
+)
+
+CHAPTER_REL = (
+    '<html xmlns="http://www.w3.org/1999/xhtml"><head>'
+    '<link rel="stylesheet" href="../Styles/secret.css"/></head><body>'
+    "<p>Visible article</p>"
+    f'<div class="secret">{CANARY}</div></body></html>'
+)
+
+
+def epub_relative(css: str = ".secret { display: none; }") -> bytes:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("mimetype", "application/epub+zip")
+        archive.writestr("META-INF/container.xml", CONTAINER_REL)
+        archive.writestr("EPUB/Package/book.opf", OPF_REL)
+        archive.writestr("EPUB/Text/chapter.xhtml", CHAPTER_REL)
+        archive.writestr("EPUB/Styles/secret.css", css)
+    return buffer.getvalue()
+
+
+def test_epub_relative_manifest_path_is_resolved():
+    document = documents.extract(epub_relative(), "epub")
+    assert document["styles_checked"] is True
+    assert CANARY not in document["markdown"]
+
+
+def test_epub_css_variable_is_not_checked():
+    document = documents.extract(
+        epub_relative(".secret { display: var(--hide); }"), "epub"
+    )
+    assert document["styles_checked"] is False
+
+
+def test_epub_missing_import_is_not_checked():
+    document = documents.extract(
+        epub_relative('@import url("missing.css");'), "epub"
+    )
+    assert document["styles_checked"] is False

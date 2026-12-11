@@ -53,7 +53,7 @@ from bs4.element import NavigableString, Tag
 
 from . import delivery, untrusted
 
-__version__ = "1.3.4-beta.3"
+__version__ = "1.3.4-beta.4"
 
 DEFAULT_USER_AGENT = (
     f"WebForager/{__version__} (Information Gathering; "

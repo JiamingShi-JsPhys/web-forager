@@ -439,6 +439,23 @@ async function main() {
     // The scan cleared any session string it saw; persist that change.
     ctx.compliance.checks = [];
   }
+  const anyWithheld =
+    withheldKeys.length > 0 || Boolean(summaryScan && summaryScan.withheld);
+  let storageStateDiscarded = false;
+  if (anyWithheld && storageStateResult && storageStateResult.saved) {
+    // The state file holds cookies and logins and is never text-screened.  A
+    // withheld run must not leave the file behind as if it had passed.
+    const statePath = storageStateResult.path;
+    if (statePath) {
+      try {
+        fs.unlinkSync(statePath);
+      } catch (error) {
+        storageStateError = error && error.message ? error.message : String(error);
+      }
+    }
+    storageStateResult = { ...storageStateResult, saved: false, path: "", skipped: "withheld" };
+    storageStateDiscarded = true;
+  }
   let summarySecurity = null;
   let summaryWarning = "";
   if (summaryScan.screened) {
@@ -489,6 +506,9 @@ async function main() {
       loaded: Boolean(options.storageState),
       saved: Boolean(storageStateResult && storageStateResult.saved),
       path: storageStateResult && storageStateResult.path ? storageStateResult.path : "",
+      skipped: storageStateResult && storageStateResult.skipped ? storageStateResult.skipped : "",
+      sensitive: true,
+      screened: false,
     },
     security: {
       gate,
@@ -510,6 +530,9 @@ async function main() {
     summary,
     backend: { name: backend.name, capabilities },
     warnings: [
+      ...(storageStateDiscarded
+        ? ["storage state was deleted because the run withheld content; it holds cookies and is not text-screened"]
+        : []),
       ...(summaryWarning ? [summaryWarning] : []),
       ...runWarnings.filter((item) => typeof item === "string" && item.trim()),
     ],

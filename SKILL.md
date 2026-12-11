@@ -1,6 +1,6 @@
 ---
 name: web-forager
-version: 1.3.4-beta.3
+version: 1.3.4-beta.4
 description: >
   Polite, robots-aware public-web reading for agents: fetch, search and
   research; HTML/PDF/Office/EPUB/CSV/feeds; sitemaps, Bilibili and scholarly
@@ -8,7 +8,7 @@ description: >
   delivery, and an optional browser mode handles pages that need scripts or
   a login.
 metadata:
-  version: 1.3.4-beta.3
+  version: 1.3.4-beta.4
   author: Jiaming Shi
   license: MIT
   entry_point: python run.py

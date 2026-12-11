@@ -65,11 +65,16 @@ def _atom_link(entry: Any) -> str:
 
 
 def _atom_entry(entry: Any) -> dict[str, Any]:
+    title, title_checked, title_html = _clean_html(
+        _text(entry, f"{_ATOM}title"), 300
+    )
     summary, summary_checked, summary_html = _clean_html(
         _text(entry, f"{_ATOM}summary") or _text(entry, f"{_ATOM}content")
     )
     return {
-        "title": _clean(_text(entry, f"{_ATOM}title"), 300),
+        "title": title,
+        "_title_checked": title_checked,
+        "_title_html": title_html,
         "url": _atom_link(entry),
         "published": _text(entry, f"{_ATOM}published") or _text(entry, f"{_ATOM}updated"),
         "summary": summary,
@@ -94,9 +99,12 @@ def _rss_item(item: Any, rss1: bool = False) -> dict[str, Any]:
     if not summary:
         summary = _text(item, f"{_CONTENT}encoded")
     author = _text(item, f"{_DC}creator") or _text(item, f"{ns}author")
+    title, title_checked, title_html = _clean_html(_text(item, f"{ns}title"), 300)
     summary_text, summary_checked, summary_html = _clean_html(summary)
     return {
-        "title": _clean(_text(item, f"{ns}title"), 300),
+        "title": title,
+        "_title_checked": title_checked,
+        "_title_html": title_html,
         "url": _text(item, f"{ns}link") or _text(item, f"{ns}guid"),
         "published": _text(item, f"{ns}pubDate") or _text(item, f"{_DC}date"),
         "summary": summary_text,
@@ -135,7 +143,9 @@ def extract(xml_text: str, limit: int = 50) -> dict[str, Any]:
         channel = root
         entries = root.findall(f"{_ATOM}entry")[:limit]
         items = [_atom_entry(entry) for entry in entries]
-        title = _clean(_text(channel, f"{_ATOM}title"), 300)
+        title, title_checked, title_html = _clean_html(
+            _text(channel, f"{_ATOM}title"), 300
+        )
         site_url = _atom_link(channel)
         description, desc_checked, desc_html = _clean_html(
             _text(channel, f"{_ATOM}subtitle")
@@ -146,7 +156,9 @@ def extract(xml_text: str, limit: int = 50) -> dict[str, Any]:
         if channel is None:
             raise engine.ExtractionError("RSS feed has no channel element")
         items = [_rss_item(item) for item in channel.findall("item")[:limit]]
-        title = _clean(_text(channel, "title"), 300)
+        title, title_checked, title_html = _clean_html(
+            _text(channel, "title"), 300
+        )
         site_url = _text(channel, "link")
         description, desc_checked, desc_html = _clean_html(
             _text(channel, "description")
@@ -155,7 +167,9 @@ def extract(xml_text: str, limit: int = 50) -> dict[str, Any]:
         feed_format = "rss1"
         channel = root.find(f"{_RSS1}channel")
         items = [_rss_item(item, rss1=True) for item in root.findall(f"{_RSS1}item")[:limit]]
-        title = _clean(_text(channel, f"{_RSS1}title") if channel is not None else "", 300)
+        title, title_checked, title_html = _clean_html(
+            _text(channel, f"{_RSS1}title") if channel is not None else "", 300
+        )
         site_url = _text(channel, f"{_RSS1}link") if channel is not None else ""
         description, desc_checked, desc_html = _clean_html(
             _text(channel, f"{_RSS1}description") if channel is not None else ""
@@ -163,11 +177,17 @@ def extract(xml_text: str, limit: int = 50) -> dict[str, Any]:
     else:
         raise engine.ExtractionError(f"not a feed: unexpected root element {root.tag}")
 
-    html_seen = desc_html
-    html_checked = desc_checked
+    html_seen = desc_html or title_html
+    html_checked = desc_checked and title_checked
     for item in items:
-        html_seen = bool(item.pop("_summary_html", False)) or html_seen
-        html_checked = bool(item.pop("_summary_checked", True)) and html_checked
+        summary_html = item.pop("_summary_html", False)
+        item_title_html = item.pop("_title_html", False)
+        summary_checked = item.pop("_summary_checked", True)
+        item_title_checked = item.pop("_title_checked", True)
+        html_seen = bool(summary_html or item_title_html) or html_seen
+        html_checked = (
+            bool(summary_checked) and bool(item_title_checked) and html_checked
+        )
 
     lines = [f"# {title or 'Feed'}", ""]
     if description:
