@@ -53,7 +53,7 @@ from bs4.element import NavigableString, Tag
 
 from . import delivery, untrusted
 
-__version__ = "1.3.4-beta.10"
+__version__ = "1.3.4-beta.11"
 
 DEFAULT_USER_AGENT = (
     f"WebForager/{__version__} (Information Gathering; "
@@ -88,6 +88,14 @@ class FetchError(WebForagerError):
     def __init__(self, message: str, status: Optional[int] = None) -> None:
         super().__init__(message)
         self.status = status
+
+
+class PinningUnavailable(FetchError):
+    """The installed urllib3 cannot be told which address to connect to.
+
+    A request that must be pinned fails instead of falling back to a second,
+    unchecked DNS answer.
+    """
 
 
 class SearchParseDrift(WebForagerError):
@@ -602,12 +610,20 @@ def assert_public_url(url: str, *, allow_private: bool = False) -> None:
 #
 # The guard above validates a resolution, but the HTTP client then resolves
 # the same name again to open its socket.  A rebinding resolver can answer
-# differently the second time.  urllib3 2.24 exposes the resolver used by each
-# connection (`HTTPConnection._resolver`), so a request-scoped map can replace
-# the address handed to `create_connection` while `self.host` stays the
-# original name for the Host header, TLS SNI and certificate verification.
+# differently the second time.  Every supported urllib3 (1.26 through 2.6)
+# resolves the address in ``HTTPConnection._new_conn`` from ``_dns_host``,
+# while ``host`` stays the original name used for the Host header, TLS SNI and
+# certificate verification.  Replacing ``_dns_host`` for the duration of that
+# call therefore pins the socket without touching the name the server sees.
+# ``HTTPSConnection`` inherits this method, so one wrapper covers both schemes.
+#
+# urllib3 2.24 additionally supports a pluggable ``_resolver``, but older and
+# current official releases do not; relying on it silently did nothing there.
+# If a build has neither a usable ``_new_conn`` nor ``_dns_host``, a request
+# that needs a name pin fails closed instead of connecting unchecked.
 
 _PIN = threading.local()
+_PINNING_READY = False
 
 
 def _pin_map() -> dict[str, str]:
@@ -630,46 +646,50 @@ def _pinned_address(host: str) -> Optional[str]:
     return _pin_map().get(str(host).strip("[]").lower())
 
 
-class _PinnedResolver:
-    """Wrap a urllib3 resolver and connect to the address already checked."""
-
-    def __init__(self, inner: Any) -> None:
-        self._inner = inner
-
-    def create_connection(self, address: Any, *args: Any, **kwargs: Any) -> Any:
-        host, port = address
-        pinned = _pinned_address(host)
-        if pinned:
-            address = (pinned, port)
-        return self._inner.create_connection(address, *args, **kwargs)
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._inner, name)
-
-
 try:  # pragma: no cover - exercised by every real request
     import urllib3.connection as _urllib3_connection
 
-    _ORIGINAL_CONNECTION_INIT = _urllib3_connection.HTTPConnection.__init__
+    _ORIGINAL_NEW_CONN = _urllib3_connection.HTTPConnection._new_conn
 
-    def _pinned_connection_init(self: Any, *args: Any, **kwargs: Any) -> None:
-        _ORIGINAL_CONNECTION_INIT(self, *args, **kwargs)
-        resolver = getattr(self, "_resolver", None)
-        if resolver is not None and not isinstance(resolver, _PinnedResolver):
-            self._resolver = _PinnedResolver(resolver)
+    def _pinned_new_conn(self: Any) -> Any:
+        host = getattr(self, "host", "")
+        pinned = _pinned_address(host) if host else None
+        if not pinned:
+            return _ORIGINAL_NEW_CONN(self)
+        original = getattr(self, "_dns_host", None)
+        if original is None:
+            raise PinningUnavailable(
+                "the installed urllib3 cannot pin a connection; refusing to "
+                "resolve the target a second time"
+            )
+        self._dns_host = pinned
+        try:
+            return _ORIGINAL_NEW_CONN(self)
+        finally:
+            self._dns_host = original
 
-    _urllib3_connection.HTTPConnection.__init__ = _pinned_connection_init
+    _pinned_new_conn._web_forager_pinned = True  # type: ignore[attr-defined]
+    _urllib3_connection.HTTPConnection._new_conn = _pinned_new_conn
+    _PINNING_READY = True
 except Exception:
-    # An unknown urllib3 layout still gets the pre-request check; pinning is
-    # unavailable rather than silently replaced by a wrong hook.
-    pass
+    # An unknown urllib3 layout is not silently downgraded: _resolve_and_pin
+    # refuses a named target instead of pre-checking and connecting anyway.
+    _PINNING_READY = False
 
 
-def _resolve_and_pin(url: str, *, allow_private: bool = False) -> None:
-    """Resolve once, check every address, and pin the first public one."""
+def _resolve_and_pin(
+    url: str, *, allow_private: bool = False, pinnable: bool = True
+) -> None:
+    """Resolve once, check every address, and pin the first public one.
+
+    ``pinnable`` is false when the request goes through a proxy: the proxy
+    opens the target connection and this process cannot choose its address.
+    The URL is still checked, but no pin is recorded and the caller reports
+    that the target address was not pinned end to end.
+    """
 
     addresses = _public_addresses(url, allow_private=allow_private)
-    if not addresses:
+    if not addresses or not pinnable:
         return
     host = urllib.parse.urlsplit(url).hostname or ""
     try:
@@ -677,7 +697,26 @@ def _resolve_and_pin(url: str, *, allow_private: bool = False) -> None:
         return  # a literal address needs no name pin
     except ValueError:
         pass
+    if not _PINNING_READY:
+        raise PinningUnavailable(
+            "DNS pinning is unavailable in this urllib3 build; refusing "
+            f"to connect to {host} without it"
+        )
     _pin_host(host, addresses[0])
+
+
+def _proxy_for(url: str, session: Optional[requests.Session] = None) -> str:
+    """Return the proxy a request to ``url`` would use, or an empty string."""
+
+    try:
+        if session is not None:
+            settings = session.merge_environment_settings(url, {}, None, None, None)
+            proxies = settings.get("proxies") or {}
+        else:
+            proxies = requests.utils.get_environ_proxies(url)
+        return requests.utils.select_proxy(url, proxies) or ""
+    except Exception:
+        return ""
 
 
 def _read_at_most(
@@ -709,6 +748,7 @@ def _guarded_request(
     allow_private: bool = False,
     max_redirects: int = 5,
     before_request: Any = None,
+    proxy_check: Any = None,
     deadline: float = 0.0,
     **kwargs: Any,
 ) -> Any:
@@ -717,6 +757,10 @@ def _guarded_request(
     ``requests`` follows redirects internally, which would let a public URL
     bounce the client to ``127.0.0.1`` or a metadata endpoint without the guard
     ever seeing it.  Every hop is therefore resolved and checked here.
+
+    ``proxy_check`` returns the proxy URL that applies to a hop.  A proxied hop
+    is still checked, but it cannot be pinned: the proxy opens the target
+    connection, so the caller records that the target address was not pinned.
     """
 
     current = url
@@ -725,7 +769,10 @@ def _guarded_request(
             raise BudgetExceeded(
                 "request redirect chain exceeded the action's wall-clock budget"
             )
-        _resolve_and_pin(current, allow_private=allow_private)
+        proxied = bool(proxy_check(current)) if proxy_check is not None else False
+        _resolve_and_pin(
+            current, allow_private=allow_private, pinnable=not proxied
+        )
         try:
             if before_request is not None:
                 before_request(current)
@@ -962,6 +1009,7 @@ class RobotsCache:
                 requests.get,
                 robots_url,
                 allow_private=self.config.allow_private,
+                proxy_check=_proxy_for,
                 headers=headers,
                 timeout=(
                     min(max(self.config.timeout, 1.0), 3.0),
@@ -1340,6 +1388,14 @@ class HttpFetcher:
         self.config = config
         self.session = requests.Session()
         self.session.max_redirects = 5
+        self.used_proxy = ""
+        self.proxy_uses = 0
+        if os.environ.get("WEB_FORAGER_NO_ENV_PROXY") == "1":
+            # An explicit opt-out for deployments where the environment proxy
+            # is not inside the operator's network boundary. This also stops
+            # requests from reading REQUESTS_CA_BUNDLE / CURL_CA_BUNDLE and
+            # .netrc; the certifi bundle is still used.
+            self.session.trust_env = False
         self.session.headers.update(
             {
                 "User-Agent": config.user_agent,
@@ -1378,6 +1434,19 @@ class HttpFetcher:
         except Exception:
             pass
         return other
+
+    def _proxy_for(self, url: str) -> str:
+        """Return the proxy this session would use, remembering that it did.
+
+        A proxied request is still checked, but the proxy opens the target
+        connection, so this process cannot pin the target address.
+        """
+
+        proxy = _proxy_for(url, self.session)
+        if proxy:
+            self.used_proxy = proxy
+            self.proxy_uses += 1
+        return proxy
 
     # -- robots ---------------------------------------------------------
 
@@ -1462,6 +1531,7 @@ class HttpFetcher:
                     allow_private=self.config.allow_private,
                     max_redirects=self.session.max_redirects,
                     before_request=robots_guard if check_robots else None,
+                    proxy_check=self._proxy_for,
                     # A connect timeout per resolved address: a blocked
                     # address must not consume the full read budget.  The read
                     # timeout is also clamped to what is left of the action's
@@ -1747,6 +1817,7 @@ class HttpFetcher:
                     if self.config.query_robots != "ignore"
                     else None
                 ),
+                proxy_check=self._proxy_for,
                 timeout=read_timeout,
                 deadline=self.config.deadline,
                 stream=True,
@@ -5298,7 +5369,13 @@ def fetch_page(
             html = render_html(url, config)
             rendered = True
         else:
+            proxy_uses = getattr(fetcher, "proxy_uses", 0)
             response = fetcher.fetch(url)
+            if getattr(fetcher, "proxy_uses", 0) > proxy_uses:
+                warnings.append(
+                    "this request used a proxy; the proxy resolves the target "
+                    "name, so the address checked here was not pinned end to end"
+                )
             if getattr(response, "robots_overridden", False) and not robots_overridden:
                 robots_overridden = True
                 warnings.append(

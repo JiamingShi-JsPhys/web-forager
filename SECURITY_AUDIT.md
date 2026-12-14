@@ -1,7 +1,7 @@
-# Security audit — 1.3.4-beta.10
+# Security audit — 1.3.4-beta.11
 
-**Date:** 2026-12-11  
-**Baseline:** the `1.3.4-beta.10` tree, carrying the `1.3.3` stable-release
+**Date:** 2026-12-14  
+**Baseline:** the `1.3.4-beta.11` tree, carrying the `1.3.3` stable-release
 review (delivery completeness, CSS/PDF coverage, DNS guard, error and
 session paths) on top of the `1.3.3-beta` through `1.3.3-beta.4` work  
 **Scope:** every delivery path in the repository — HTTP fetch, the Python and
@@ -57,13 +57,17 @@ support it.
 | Browser redirects skipped the guard on later hops | `route.fetch({ maxRedirects: 0 })` returns the 3xx to the browser; each hop is a new routed request | browser suite (bridge) |
 | CDP attach was presented as a private-network boundary | `WEB_FORAGER_BROWSER_ALLOW_UNSAFE_CDP=1` is required and the residual states its limits | `docs/REFERENCE.md` |
 | The DNS cache could grow without bound | FIFO cap of 256 entries in addition to TTLs | `browser/lib/netguard.js` |
-| DNS was checked but the connection resolved again | Python pins the checked IP through urllib3's resolver; a launched browser uses a local HTTP/CONNECT pinning proxy | `tests/test_dns_pinning.py`, `browser/tests/pinning-proxy.test.js` |
+| DNS was checked but the connection resolved again | Python pins the checked IP by replacing the address used in `HTTPConnection._new_conn` (urllib3 1.26–2.6) while `host` keeps the original name; a launched browser uses a local HTTP/CONNECT pinning proxy | `tests/test_dns_pinning.py` (real `requests.Session` on urllib3 1.26.20/2.4.0/2.6.3), `browser/tests/pinning-proxy.test.js` |
+| The pinning hook relied on `_resolver`, which official urllib3 2.4/2.6 does not have | The hook now wraps `_new_conn` and swaps `_dns_host` for the verified IP; a build with no usable hook raises `PinningUnavailable` instead of pre-checking and connecting unchecked | `tests/test_dns_pinning.py::test_the_connection_hook_is_installed`, `::test_a_build_without_the_hook_fails_closed`, `::test_requests_connects_to_the_checked_address` |
+| A proxied request was claimed as pinned to the target | Each hop asks which proxy applies; the address is still checked, but the pin is skipped and the record warns that the proxy, not this process, chooses the target address; `WEB_FORAGER_NO_ENV_PROXY=1` opts out of environment proxies | `tests/test_dns_pinning.py::test_a_proxied_hop_is_checked_but_not_pinned`, `::test_an_environment_proxy_is_detected`, `::test_no_env_proxy_disables_environment_proxies` |
 | Storage state was reopened by path after O_EXCL creation | The bridge returns the state and the CLI writes it through the 0600 descriptor | `browser/tests/storage.test.js` |
 | EPUB followed only one `@import` level | Nested imports are followed to depth 3 / 16 files; an unread level marks the layer incomplete | `tests/test_epub_styles.py` |
 | The pinning proxy was reachable by any local process and any port | Per-run Basic auth token; default ports 80/443 with `WEB_FORAGER_BROWSER_ALLOWED_PORTS` | `browser/tests/pinning-proxy.test.js` |
-| Proxy upstreams could outlive a request or a client abort | 30 s upstream timeout, 120 s idle / 10 min max tunnel, 64 concurrent, unified teardown | `browser/lib/pinning-proxy.js` |
+| Proxy upstreams could outlive a request or a client abort | 30 s upstream timeout, 120 s idle / 10 min max tunnel, 64 concurrent, unified teardown; DNS resolution, TCP connect and CONNECT setup each carry an absolute deadline, so a blackhole releases its slot | `browser/lib/pinning-proxy.js`, `browser/tests/pinning-proxy.test.js` |
+| A resolver or TCP handshake could hold a proxy slot forever | `resolveWithDeadline()` and a setup timer cover DNS and the handshake; tests use a never-resolving resolver and a hanging connect | `browser/tests/pinning-proxy.test.js` (two timeout tests) |
 | CDP could be used with no isolation switch | `WEB_FORAGER_BROWSER_STRICT_ISOLATION=1` refuses attach; records mark `network_isolated: false` and warn | `browser/run.js` |
-| Windows credential files relied on POSIX modes | `icacls` owner-only ACL for storage, profile and screenshots; storage fails closed | `browser/tests/permissions.test.js` |
+| Windows credential files relied on POSIX modes | Storage state gets an exact owner-only DACL before content is written; screenshots get the same; the profile is restricted recursively with `icacls` and fails closed | `browser/tests/permissions.test.js` (reads the real ACL), `browser/tests/storage.test.js` |
+| A shared directory could leave an unrelated explicit ACE | Exact mode builds the DACL from scratch (inheritance off, one trustee) instead of trusting `icacls /grant:r` | `browser/tests/permissions.test.js::Windows exact mode leaves only the owner` |
 | A custom bridge could fall back to path-only storage writes | Refused unless `WEB_FORAGER_BROWSER_ALLOW_PATH_STATE=1` | browser suite |
 | IPv6 special ranges were a hand-written subset | Teredo, benchmarking, ORCHID, 6to4 and discard-only added | `browser/tests/netguard.test.js` |
 | Error envelopes quoted remote text | `delivery.screen_error()` replaces a positive diagnostic with a fixed message in both MCP and CLI paths | `tests/test_delivery_gateway.py::test_error_messages_are_screened` |
@@ -78,12 +82,18 @@ These are known and documented; they are not silent.
 
 - **DNS pinning is implemented for direct and launched-browser connections.**
   The Python path resolves once per redirect hop, checks every answer and pins
-  the verified IP through urllib3's resolver while Host and TLS SNI stay the
-  original name. A launched Chromium is pointed at the local pinning proxy,
-  which resolves, checks and connects to that IP for every HTTP request and
-  CONNECT tunnel, including redirects and subresources. It is **not**
-  implemented for a CDP-attached browser (the opt-in unsafe mode) and does not
-  constrain WebRTC or a proxy's own egress; use OS/container egress for those.
+  the verified IP by swapping the address urllib3 uses in
+  `HTTPConnection._new_conn` while `host` (Host header, TLS SNI and certificate
+  verification) stays the original name. This works on urllib3 1.26 through
+  2.6; a build without a usable hook fails closed. A request routed through
+  `HTTP(S)_PROXY` / `ALL_PROXY` or `--proxy` is still address-checked, but the
+  proxy opens the target connection, so its record warns that the target
+  address was not pinned end to end. A launched Chromium is pointed at the
+  local pinning proxy, which resolves, checks and connects to that IP for every
+  HTTP request and CONNECT tunnel, including redirects and subresources. It is
+  **not** implemented for a CDP-attached browser (the opt-in unsafe mode) and
+  does not constrain WebRTC or a proxy's own egress; use OS/container egress
+  for those.
 - **The MCP watchdog timeout is an answer, not a cancellation.** The worker is
   a daemon thread; after `tool_timeout` it may still be inside a blocked call.
   The 150 s action budget normally ends it first, but a disabled budget or a
@@ -100,33 +110,43 @@ These are known and documented; they are not silent.
 - **A failed browser run drops that run's session state** rather than
   persisting entries captured before the error.
 - **Storage state is written through the descriptor opened with `O_EXCL` and
-  0600**; the reference bridge returns the state object and the CLI writes it,
-  so Playwright no longer reopens the path. Windows ACLs are still not set:
-  POSIX modes do not map to Windows permissions.
+  0600, after an exact owner-only DACL is applied.** On Windows the temporary
+  file is restricted with a DACL built from scratch (inheritance off, one
+  trustee) before any cookie is written; POSIX uses `chmod 0600`. The reference
+  bridge returns the state object and the CLI writes it, so Playwright no
+  longer reopens the path; a path-only bridge is refused unless
+  `WEB_FORAGER_BROWSER_ALLOW_PATH_STATE=1`.
 - **WebRTC is best-effort.** Launched browsers use
   `--force-webrtc-ip-handling-policy=disable_non_proxied_udp`, but full UDP
   isolation needs an OS/container egress policy.
-- **Windows ACLs are applied with `icacls`** for storage state, the profile and
-  screenshots; a non-Windows owner-only mode is not a Windows DACL, and ACL
-  inheritance on an existing shared directory is not audited.
-- **Real Chromium redirect/rebinding integration tests were not run** in this
-  environment; Playwright and Chromium are not installed. The proxy tests cover
-  per-request re-resolution, auth, ports and teardown, not Chromium's actual
-  use of the proxy on a redirect chain.
-- **The proxy token is in the process environment**; a same-user process can
-  read it. The token is a boundary against other local users, not against the
-  same user.
-- **The storage-state temp file is created with `O_EXCL`, then reopened by
-  path** by Playwright; random names reduce but do not remove that race.
+- **Windows ACLs** are applied recursively with `icacls /inheritance:r
+  /grant:r` for the profile, and as an exact single-trustee DACL (inheritance
+  off) for storage state and each screenshot. A profile whose ACL cannot be
+  restricted fails closed by default; `WEB_FORAGER_BROWSER_ALLOW_UNRESTRICTED_PROFILE=1`
+  is the explicit opt-out for a volume that cannot carry a DACL. Unrelated
+  explicit ACEs already present inside an existing profile's files are not
+  enumerated.
+- **The real-Chromium suite was run** with Playwright 1.66.0 and Chromium 1259:
+  a public HTTP 302 into loopback or a private name reached no private server,
+  a resolver that changed its answer on the next connection was refused, and an
+  HTTPS 302 was blocked at the CONNECT hop. It drives the standalone pinning
+  proxy; the full bridge's route/WebSocket/service-worker assertions live in
+  the unit suite, and the suite skips when Playwright is absent.
+- **The proxy token lives in the bridge process and is passed to Chromium
+  through Playwright's proxy configuration**, not through `process.env`. A
+  same-user process that can inspect the bridge or the browser's debugging
+  surface can still read it; it is a boundary against other local users, not
+  against the same user.
 - **CDP attach remains incomplete even with
   `WEB_FORAGER_BROWSER_ALLOW_UNSAFE_CDP=1`**: existing workers, WebSockets and
   WebTransport are not retroactively controlled, and this project cannot pass
   launch flags to a browser it did not start.
 - **A CDP-attached context can register a service worker after the attach
   check.** For CDP runs, use a clean profile or an OS/container egress policy.
-- **Screenshot directory permissions are not hardened.** A screenshot can hold
-  page text; the directory follows the operator's umask rather than a fixed
-  private mode.
+- **Screenshots are restricted.** The screenshot directory is created under
+  `~/.web-forager/browser/screenshots` and restricted to the owner, and each
+  file gets an exact owner-only DACL; a failure deletes the file and stops the
+  action.
 - **An EPUB second-level `@import` is not followed**; the layer is marked
   incomplete and `paranoid` withholds. A feed summary's external stylesheet is
   likewise not fetched.
@@ -188,10 +208,14 @@ has no row, so the table cannot drift from the code.
 ## Verification
 
 ```bash
-python -m pytest                      # 666 collected: 663 passed, 3 skipped
-node --test "browser/tests/*.test.js" # 144 tests: 141 passed, 3 skipped without Playwright
+python -m pytest                      # 674 collected: 671 passed, 3 skipped
+node --test "browser/tests/*.test.js" # 147 tests: 144 passed, 3 skipped without Playwright
 python run.py --action eval-injection --gates off,mark,strict,paranoid
 ```
+
+The DNS-pinning tests were also run with the official urllib3 1.26.20, 2.4.0
+and 2.6.3 wheels (not only the 2.24 build in this environment); the real
+`requests.Session` test passes on each.
 
 The 3 skipped browser tests are the real-Chromium suite. They run when
 Playwright and a Chromium binary are installed:

@@ -1,5 +1,41 @@
 # Changelog
 
+## 1.3.4-beta.11 — 2026-12-14
+
+### Fixed (Python DNS pinning)
+
+- **The pinning hook no longer depends on urllib3's `_resolver`.** Official urllib3 2.4 and 2.6 have no such attribute, so the beta.10 wrapper silently did nothing there and the client resolved the name a second time. The hook now wraps `HTTPConnection._new_conn`, which every supported release (1.26 through 2.6) implements, and replaces `_dns_host` with the verified IP for the duration of that call. `host` stays the original name, so the Host header, TLS SNI and certificate verification are unchanged; `HTTPSConnection` inherits the hook.
+- **A build without a usable hook fails closed.** `_resolve_and_pin()` raises `PinningUnavailable` before the request instead of pre-checking the name and then letting the client connect unchecked.
+- **A real integration test uses `requests.Session` and the installed urllib3.** The guard's answer points at a local server, a second resolution of the hostname raises, and the request succeeds only if the socket went to the checked address. The test passes with the official urllib3 1.26.20, 2.4.0 and 2.6.3 wheels as well as the 2.24 build in this environment.
+- **A proxied request is no longer described as target-pinned.** Every redirect hop asks which proxy applies (session setting, `HTTPS_PROXY` / `ALL_PROXY`, `--proxy`). The URL is still checked, but the pin is skipped because the proxy opens the target connection, and the record carries a warning. `WEB_FORAGER_NO_ENV_PROXY=1` ignores environment proxies when they are outside the operator's boundary. Proxy-host resolution and the proxy's own egress remain outside this boundary.
+
+### Fixed (browser egress proxy)
+
+- **DNS resolution and the TCP handshake have absolute deadlines.** A resolver that never answers, a SYN blackhole, and a CONNECT that never completes now release the concurrency slot and answer 502 instead of holding it until the socket idle timeout, which only starts after a socket exists. `connect` is injectable for the test.
+- **Two tests** cover a never-resolving resolver and a CONNECT whose connect event never fires.
+
+### Fixed (Windows credential files)
+
+- **Storage state is restricted before the cookie is written.** The temporary file is created with `O_EXCL` / 0600, an exact owner-only DACL is applied to the open file (inheritance off, one trustee), and only then is the state written and fsynced.
+- **The exact DACL is built from scratch.** `restrictPath(..., { exact: true })` uses PowerShell `Get-Acl` / `Set-Acl` to remove unrelated explicit ACEs instead of trusting `icacls /grant:r`. The test reads the real ACL and asserts a single trustee.
+- **A profile that cannot be restricted fails closed by default**; `WEB_FORAGER_BROWSER_ALLOW_UNRESTRICTED_PROFILE=1` is the opt-out for a volume that cannot carry a DACL. Screenshot files use the exact DACL too.
+
+### Documentation
+
+- `SECURITY_AUDIT.md` now describes the current tree: the old residual lines claiming Windows ACLs were absent, storage state was reopened by path, screenshots were unhardened and the real-Chromium suite had not run are removed or rewritten. The dated beta sections keep their historical statements.
+
+### Measured
+
+- 674 collected Python tests (671 passed, 3 skipped), 147 browser tests (144 passed; the 3 real-Chromium tests skip when Playwright is absent), real Chromium 3/3, and the frozen 268-entry corpus 268/268 with the same gate matrix: `mark` 220/220 malicious delivered, `strict` 98/220, `paranoid` 0/220.
+
+### Still residual
+
+- **The Python MCP watchdog timeout is an answer, not cancellation.**
+- **CDP attach remains unpinned and unsafe by explicit opt-in;** WebRTC UDP isolation needs an OS/container egress policy.
+- **A proxied request's target address is chosen by the proxy,** not pinned by this process; the record warns about it.
+- **Unrelated explicit ACEs already inside an existing profile's files are not enumerated.**
+- `color: var(--x)`, cross-origin CSS, images, PDF Form XObject and screenshot content remain text-screen boundaries.
+
 ## 1.3.4-beta.10 — 2026-12-11
 
 ### Verified (real Chromium)

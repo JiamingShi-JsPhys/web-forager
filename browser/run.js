@@ -307,7 +307,22 @@ async function main() {
         // O_EXCL: a pre-placed symlink or file cannot be followed, and the
         // descriptor is the object written below, not a path reopened later.
         descriptor = fs.openSync(temp, "wx", 0o600);
+        // Restrict before any cookie or login is written: on Windows the 0600
+        // mode above is not a DACL, and tightening it after the content
+        // landed would leave a readable window.
+        if (!restrictPath(temp, { exact: true })) {
+          throw new Error("could not restrict storage state permissions");
+        }
       } catch (error) {
+        if (descriptor !== null) {
+          try {
+            fs.closeSync(descriptor);
+          } catch {
+            // The descriptor is already gone.
+          }
+          descriptor = null;
+        }
+        discardStorageState(temp);
         storageStateError = error && error.message ? error.message : String(error);
       }
       if (descriptor !== null) {
@@ -339,9 +354,6 @@ async function main() {
           }
           fs.closeSync(descriptor);
           descriptor = null;
-          if (!restrictPath(temp)) {
-            throw new Error("could not restrict storage state permissions");
-          }
         } catch (error) {
           if (descriptor !== null) {
             try {

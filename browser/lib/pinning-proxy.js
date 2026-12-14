@@ -32,6 +32,7 @@ function connectTarget(raw) {
 function startPinningProxy(options = {}) {
   const allowPrivate = Boolean(options.allowPrivate);
   const resolver = options.resolve || resolvePublicAddress;
+  const connect = options.connect || net.connect;
   const token = options.token ? String(options.token) : "";
   const expectedAuth = token
     ? `Basic ${Buffer.from(`wf:${token}`).toString("base64")}`
@@ -75,6 +76,31 @@ function startPinningProxy(options = {}) {
   function limited(res) {
     res.writeHead(503, { "Content-Length": "0" });
     res.end();
+  }
+
+  function deadline(ms, onExpire) {
+    const timer = setTimeout(onExpire, ms);
+    if (typeof timer.unref === "function") timer.unref();
+    return timer;
+  }
+
+  // DNS resolution and the TCP handshake both happen before any socket idle
+  // timeout can apply, so each gets its own absolute deadline.
+  function resolveWithDeadline(host, port) {
+    return new Promise((resolve, reject) => {
+      const timer = deadline(upstreamTimeoutMs, () =>
+        reject(new Error("resolution timeout")),
+      );
+      resolver(host, port, { allowPrivate })
+        .then((address) => {
+          clearTimeout(timer);
+          resolve(address);
+        })
+        .catch((error) => {
+          clearTimeout(timer);
+          reject(error);
+        });
+    });
   }
 
   const server = http.createServer((req, res) => {
@@ -123,7 +149,7 @@ function startPinningProxy(options = {}) {
       if (upstream) upstreams.delete(upstream);
     };
 
-    resolver(host, port, { allowPrivate })
+    resolveWithDeadline(host, port)
       .then((address) => {
         if (!address) {
           res.writeHead(403);
@@ -134,6 +160,7 @@ function startPinningProxy(options = {}) {
         const headers = { ...req.headers, host: target.host };
         delete headers["proxy-authorization"];
         delete headers["proxy-connection"];
+        let setupTimer = null;
         upstream = http.request(
           {
             host: address,
@@ -143,17 +170,32 @@ function startPinningProxy(options = {}) {
             headers,
           },
           (upstreamResponse) => {
+            if (setupTimer) clearTimeout(setupTimer);
             res.writeHead(upstreamResponse.statusCode || 502, upstreamResponse.headers);
             upstreamResponse.pipe(res);
           },
         );
         upstreams.add(upstream);
+        // This timer covers DNS -> TCP connect -> response headers.  A
+        // ClientRequest timeout starts only once a socket exists, so it
+        // cannot bound the handshake by itself.
+        setupTimer = deadline(upstreamTimeoutMs, () => {
+          if (upstream) upstream.destroy(new Error("connect timeout"));
+        });
+        upstream.on("socket", (socket) => {
+          if (!socket.connecting) clearTimeout(setupTimer);
+          else socket.once("connect", () => clearTimeout(setupTimer));
+        });
         upstream.setTimeout(upstreamTimeoutMs, () => upstream.destroy());
         upstream.on("error", () => {
+          clearTimeout(setupTimer);
           if (!res.headersSent) res.writeHead(502);
           res.end("upstream failed");
         });
-        upstream.on("close", finish);
+        upstream.on("close", () => {
+          clearTimeout(setupTimer);
+          finish();
+        });
         res.on("close", () => {
           if (upstream) upstream.destroy();
           finish();
@@ -199,14 +241,20 @@ function startPinningProxy(options = {}) {
       if (upstream) tunnels.delete(upstream);
     };
 
-    resolver(host, port, { allowPrivate })
+    resolveWithDeadline(host, port)
       .then((address) => {
         if (!address) {
           clientSocket.end("HTTP/1.1 403 Forbidden\r\n\r\n");
           finish();
           return;
         }
-        upstream = net.connect(port, address, () => {
+        const setupTimer = deadline(upstreamTimeoutMs, () => {
+          if (upstream) upstream.destroy();
+          clientSocket.destroy();
+        });
+        upstream = connect(port, address);
+        upstream.once("connect", () => {
+          clearTimeout(setupTimer);
           tunnels.add(upstream);
           upstream.setTimeout(tunnelIdleMs, () => {
             upstream.destroy();
@@ -217,16 +265,20 @@ function startPinningProxy(options = {}) {
             clientSocket.destroy();
           }, tunnelMaxMs);
           lifetime.unref();
-          upstream.on("close", () => {
-            clearTimeout(lifetime);
-            finish();
-          });
+          upstream.on("close", () => clearTimeout(lifetime));
           clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
           if (head && head.length) upstream.write(head);
           clientSocket.pipe(upstream);
           upstream.pipe(clientSocket);
         });
-        upstream.on("error", () => clientSocket.destroy());
+        upstream.on("error", () => {
+          clearTimeout(setupTimer);
+          clientSocket.destroy();
+        });
+        upstream.on("close", () => {
+          clearTimeout(setupTimer);
+          finish();
+        });
         clientSocket.on("error", () => upstream.destroy());
         clientSocket.on("close", () => {
           if (upstream) upstream.destroy();

@@ -295,3 +295,67 @@ test("an HTTP WebSocket upgrade is refused by the proxy", async () => {
     target.close();
   }
 });
+
+test("a resolver that never answers times out and releases the slot", async () => {
+  const proxy = await startPinningProxy({
+    allowPrivate: false,
+    allowedPorts: null,
+    upstreamTimeoutMs: 150,
+    resolve: () => new Promise(() => {}),
+  });
+  const started = Date.now();
+  try {
+    const response = await proxyRequest(proxy.port, 80);
+    assert.equal(response.status, 502);
+    assert.ok(Date.now() - started < 4000, "the request was bounded");
+  } finally {
+    await proxy.close();
+  }
+});
+
+test("a CONNECT handshake gets its own deadline", async () => {
+  const { EventEmitter } = require("node:events");
+  let destroyed = false;
+  const hanging = () => {
+    const socket = new EventEmitter();
+    socket.destroy = () => {
+      destroyed = true;
+      socket.emit("close");
+    };
+    socket.setTimeout = () => socket;
+    socket.write = () => true;
+    socket.pipe = () => socket;
+    return socket;
+  };
+  const proxy = await startPinningProxy({
+    allowPrivate: false,
+    allowedPorts: null,
+    upstreamTimeoutMs: 150,
+    resolve: async () => "93.184.216.34",
+    connect: () => hanging(),
+  });
+  try {
+    const result = await new Promise((resolve) => {
+      const socket = net.connect(proxy.port, "127.0.0.1", () => {
+        socket.write(
+          "CONNECT public.test:443 HTTP/1.1\r\nHost: public.test:443\r\n\r\n",
+        );
+      });
+      let data = "";
+      socket.setEncoding("utf8");
+      socket.on("data", (chunk) => {
+        data += chunk;
+      });
+      socket.on("close", () => resolve(data));
+      socket.on("error", () => resolve(data));
+      setTimeout(() => {
+        socket.destroy();
+        resolve(data);
+      }, 2000).unref();
+    });
+    assert.doesNotMatch(result, /200 Connection Established/);
+    assert.equal(destroyed, true, "the upstream was torn down by the deadline");
+  } finally {
+    await proxy.close();
+  }
+});

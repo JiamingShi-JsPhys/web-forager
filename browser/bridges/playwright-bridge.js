@@ -225,8 +225,12 @@ async function start() {
       if (profile) {
         fs.mkdirSync(profile, { recursive: true, mode: 0o700 });
         if (!restrictPath(profile, { directory: true })) {
-          if (process.env.WEB_FORAGER_BROWSER_STRICT_ISOLATION === "1") {
-            throw new Error("could not restrict the browser profile permissions");
+          if (process.env.WEB_FORAGER_BROWSER_ALLOW_UNRESTRICTED_PROFILE !== "1") {
+            throw new Error(
+              "could not restrict the browser profile permissions; set " +
+                "WEB_FORAGER_BROWSER_ALLOW_UNRESTRICTED_PROFILE=1 only on a " +
+                "volume that cannot carry a DACL",
+            );
           }
           process.stderr.write(
             "playwright-bridge: browser profile permissions were not restricted\n",
@@ -354,7 +358,7 @@ async function screenshot() {
   }
   const file = path.join(dir, `${Date.now()}.png`);
   await page.screenshot({ path: file, fullPage: false });
-  if (!restrictPath(file)) {
+  if (!restrictPath(file, { exact: true })) {
     try {
       fs.rmSync(file, { force: true });
     } catch {
