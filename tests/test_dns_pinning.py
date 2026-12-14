@@ -440,3 +440,139 @@ def test_a_robots_check_on_a_redirect_keeps_the_outer_pin(monkeypatch):
         engine._clear_pins()
         server.shutdown()
         server.server_close()
+
+
+def test_dns_workers_are_bounded_and_fail_closed(monkeypatch):
+    release = threading.Event()
+    started = []
+
+    def blocking(host, port, **kwargs):
+        started.append(host)
+        release.wait(10)
+        raise OSError("blocked resolver")
+
+    monkeypatch.setattr(socket_module, "getaddrinfo", blocking)
+    monkeypatch.setattr(engine, "_DNS_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(engine, "_DNS_BUSY_WAIT_SECONDS", 0.01)
+    try:
+        for index in range(engine._DNS_MAX_INFLIGHT):
+            with pytest.raises(engine.UnsafeAddress):
+                engine._resolve_public_host(f"hang-{index}.test", 80)
+        with pytest.raises(engine.UnsafeAddress, match="busy"):
+            engine._resolve_public_host("overflow.test", 80)
+        assert len(started) == engine._DNS_MAX_INFLIGHT
+    finally:
+        release.set()
+
+    acquired = 0
+    deadline = time.monotonic() + 5
+    while acquired < engine._DNS_MAX_INFLIGHT and time.monotonic() < deadline:
+        if engine._DNS_SLOTS.acquire(timeout=0.1):
+            acquired += 1
+    for _ in range(acquired):
+        engine._DNS_SLOTS.release()
+    assert acquired == engine._DNS_MAX_INFLIGHT, "DNS slots were not released"
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        r"http://127.0.0.1:8080\@93.184.216.34/../../secret",
+        r"http://169.254.169.254\@example.com/latest/",
+        r"http://public.example\@127.0.0.1/",
+    ],
+)
+def test_a_backslash_authority_is_refused(url):
+    with pytest.raises(engine.InvalidURLError):
+        engine.normalize_url(url)
+
+
+def test_the_sigma_canonicalisation_matches_urllib3():
+    from urllib3.util import parse_url
+
+    raw = "http://a\u03a3.attacker.example/"
+    client_host = parse_url(raw).host
+    assert engine._canonical_host("a\u03a3.attacker.example") == client_host
+    engine._clear_pins()
+    try:
+        engine._pin_host("a\u03a3.attacker.example", "93.184.216.34")
+        assert engine._pinned_address(client_host) == "93.184.216.34"
+    finally:
+        engine._clear_pins()
+
+
+def test_an_unexpected_connection_host_is_refused():
+    import types
+
+    engine._clear_pins()
+    engine._PIN.allowed = {"expected.test"}
+    engine._PIN.enforce = True
+    try:
+        with pytest.raises(engine.PinningUnavailable):
+            engine._pinned_new_conn(types.SimpleNamespace(host="other.test"))
+        engine._PIN.allowed = {"127.0.0.1"}
+        with pytest.raises(engine.PinningUnavailable):
+            engine._pinned_new_conn(types.SimpleNamespace(host="127.0.0.1"))
+    finally:
+        engine._clear_pins()
+
+
+def test_a_sigma_hostname_uses_the_pinned_address(monkeypatch):
+    body = b"sigma-ok"
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802 - stdlib spelling
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    real_getaddrinfo = socket_module.getaddrinfo
+
+    def guarded_getaddrinfo(host, *args, **kwargs):
+        if host == "xn--a-ymb.attacker.example":
+            raise AssertionError("the client resolved the sigma name a second time")
+        return real_getaddrinfo(host, *args, **kwargs)
+
+    monkeypatch.setattr(socket_module, "getaddrinfo", guarded_getaddrinfo)
+    monkeypatch.setattr(
+        engine,
+        "_resolve_public_host",
+        lambda host, port: [(2, 1, 6, "", ("127.0.0.1", port))],
+    )
+    monkeypatch.setattr(engine, "_blocked_ip", lambda address: False)
+
+    session = requests.Session()
+    session.trust_env = False
+    engine._clear_pins()
+    try:
+        response = engine._guarded_request(
+            session.get,
+            f"http://a\u03a3.attacker.example:{port}/",
+            timeout=5,
+            deadline=time.monotonic() + 10,
+        )
+        assert response.status_code == 200
+        assert response.text == "sigma-ok"
+    finally:
+        session.close()
+        engine._clear_pins()
+        server.shutdown()
+        server.server_close()
+
+
+def test_an_unreadable_proxy_policy_fails_closed(monkeypatch):
+    def broken(url, **kwargs):
+        raise ValueError("bad environment")
+
+    monkeypatch.setattr(engine.requests.utils, "get_environ_proxies", broken)
+    with pytest.raises(engine.PinningUnavailable):
+        engine._proxy_for("https://example.test/")

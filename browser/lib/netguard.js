@@ -65,6 +65,12 @@ function isBlockedIpv4(ip) {
 
 function isBlockedIpv6(raw) {
   let ip = raw.toLowerCase().split("%")[0];
+  try {
+    // Canonicalize uncompressed and mapped spellings before the prefix checks.
+    ip = new URL(`http://[${ip}]/`).hostname.replace(/^\[|\]$/g, "");
+  } catch {
+    // Not a URL-parseable literal; the checks below still run on the raw text.
+  }
   if (ip === "::1" || ip === "::") return true;
   // WHATWG URL rewrites [::ffff:127.0.0.1] to [::ffff:7f00:1], so the mapped
   // IPv4 address must be decoded from hex as well as from dotted form.  This
@@ -86,6 +92,7 @@ function isBlockedIpv6(raw) {
   if (ip.startsWith("::")) return true;
   if (/^fe[89ab][0-9a-f]:/.test(ip)) return true; // fe80::/10
   if (/^f[cd][0-9a-f]{2}:/.test(ip)) return true; // fc00::/7
+  if (/^fe[c-f][0-9a-f]:/.test(ip)) return true; // fec0::/10 site-local
   if (/^ff[0-9a-f]{2}:/.test(ip)) return true; // ff00::/8
   if (ip.startsWith("2001:db8")) return true;
   if (/^2001:0:/.test(ip)) return true; // Teredo 2001::/32

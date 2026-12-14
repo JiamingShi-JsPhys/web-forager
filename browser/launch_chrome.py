@@ -159,6 +159,20 @@ def main(argv: list[str] | None = None) -> int:
             profile.chmod(0o700)
         except OSError:
             pass
+    else:
+        user = os.environ.get("USERNAME", "").strip()
+        if user:
+            result = subprocess.run(
+                ["icacls", str(profile), "/inheritance:r", "/grant:r", f"{user}:F", "/T"],
+                capture_output=True,
+                text=True,
+            )
+            if result.returncode != 0:
+                print(
+                    "warning: could not restrict the profile ACL; a browser run "
+                    "will retry the restriction",
+                    file=sys.stderr,
+                )
 
     child = subprocess.Popen(command, close_fds=True)
     if port is None:

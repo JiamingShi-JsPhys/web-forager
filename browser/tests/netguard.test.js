@@ -17,6 +17,10 @@ test("private, loopback and metadata addresses are blocked", () => {
     "::1",
     "::ffff:127.0.0.1",
     "fc00::1",
+    "fec0::1",
+    "fec0:0:0:0:0:0:0:1",
+    "0:0:0:0:0:0:0:1",
+    "0:0:0:0:0:ffff:127.0.0.1",
     "fe80::1",
   ]) {
     assert.equal(isBlockedIp(ip), true, `${ip} should be blocked`);

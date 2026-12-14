@@ -152,17 +152,60 @@ function terminateTree(child) {
   hard.unref();
 }
 
+const ENV_ALLOW = [
+  "PATH",
+  "Path",
+  "HOME",
+  "USERPROFILE",
+  "TMPDIR",
+  "TEMP",
+  "TMP",
+  "SystemRoot",
+  "WINDIR",
+  "COMSPEC",
+  "PATHEXT",
+  "APPDATA",
+  "LOCALAPPDATA",
+  "PROGRAMFILES",
+  "PROGRAMFILES(X86)",
+  "USERNAME",
+  "USERDOMAIN",
+  "COMPUTERNAME",
+  "LANG",
+  "LC_ALL",
+  "LC_CTYPE",
+  "NODE_PATH",
+  "PLAYWRIGHT_BROWSERS_PATH",
+  "PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD",
+  "PLAYWRIGHT_DOWNLOAD_HOST",
+];
+
+// The CLI -> bridge -> Chromium chain only needs the operator's
+// WEB_FORAGER_* switches and the platform paths above.  Forwarding the whole
+// parent environment would hand unrelated API keys and cloud credentials to
+// the bridge (which can be operator-supplied) and to every child it starts.
+function childEnv(extra = {}) {
+  const env = {};
+  for (const key of ENV_ALLOW) {
+    if (process.env[key] !== undefined) env[key] = process.env[key];
+  }
+  for (const [key, value] of Object.entries(process.env)) {
+    if (key.startsWith("WEB_FORAGER_")) env[key] = value;
+  }
+  // MCP runs never reach loopback or the LAN, even when the same person set
+  // WEB_FORAGER_ALLOW_PRIVATE for a CLI run.
+  env.WEB_FORAGER_ALLOW_PRIVATE = "";
+  return { ...env, ...extra };
+}
+
 function runPlaybook(args) {
   return new Promise((resolve) => {
     const argv = playbookArgv(args);
 
-    // Clear the private-address opt-in inherited from the operator's shell:
-    // MCP runs never reach loopback or the LAN, even when the same person set
-    // WEB_FORAGER_ALLOW_PRIVATE for a CLI run.
     const child = spawn(process.execPath, argv, {
       cwd: __dirname,
       stdio: ["ignore", "pipe", "pipe"],
-      env: { ...process.env, WEB_FORAGER_ALLOW_PRIVATE: "" },
+      env: childEnv(),
       detached: process.platform !== "win32",
     });
     let stdout = "";
@@ -276,13 +319,61 @@ function sessionSummary(args) {
   return view;
 }
 
+const MCP_PLAYBOOKS = [
+  "bili-feed",
+  "bili-video",
+  "bili-chain",
+  "bili-danmaku",
+  "zhihu-dig",
+  "xhs-dig",
+  "search-dig",
+  "wechat-dig",
+];
+
+// Every browser_run spawns a CLI -> bridge -> Chromium chain. Two at a time is
+// already heavy; a looping client must get a busy answer, not a browser farm.
+const RUN_LIMIT = 2;
+let runActive = 0;
+
+function takeRunSlot() {
+  if (runActive >= RUN_LIMIT) return false;
+  runActive += 1;
+  return true;
+}
+
+function releaseRunSlot() {
+  runActive = Math.max(0, runActive - 1);
+}
+
 async function callTool(name, args = {}) {
   if (name === "browser_list") {
     return textResult({ playbooks: listPlaybooks(), backends: BACKENDS });
   }
   if (name === "browser_run") {
     if (!args.playbook) return textResult({ ok: false, error: { code: "argument", message: "playbook is required" } }, true);
-    return runPlaybook(args);
+    // The schema enum is advisory; a client that ignores it must not reach
+    // `page-read` or an unknown playbook through this server.
+    if (!MCP_PLAYBOOKS.includes(String(args.playbook))) {
+      return textResult({ ok: false, error: { code: "argument", message: "unknown or non-MCP playbook" } }, true);
+    }
+    if (!takeRunSlot()) {
+      return textResult(
+        {
+          ok: false,
+          error: {
+            code: "tool_busy",
+            message: "another browser run is still active",
+            hint: "wait for the current run or use the CLI",
+          },
+        },
+        true,
+      );
+    }
+    try {
+      return await runPlaybook(args);
+    } finally {
+      releaseRunSlot();
+    }
   }
   if (name === "browser_session") {
     try {
@@ -380,4 +471,13 @@ function main() {
 
 if (require.main === module) main();
 
-module.exports = { TOOLS, callTool, handle, sessionSummary, playbookArgv };
+module.exports = {
+  TOOLS,
+  callTool,
+  handle,
+  sessionSummary,
+  playbookArgv,
+  childEnv,
+  takeRunSlot,
+  releaseRunSlot,
+};

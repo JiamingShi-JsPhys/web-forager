@@ -226,7 +226,7 @@ _TOOLS: list[dict[str, Any]] = [
                     "description": "Ask each search engine once and report which ones answer from this network.",
                 },
             },
-            "required": ["site", "query"],
+            "required": [],
             "additionalProperties": False,
         },
     },
@@ -470,6 +470,27 @@ def _tool_timeout() -> float:
     return max(0.0, value)
 
 
+# A timed-out worker cannot be cancelled. It keeps its slot until the call
+# returns, and the semaphore bounds how many such workers can accumulate.
+_TOOL_MAX_WORKERS = 4
+_TOOL_SLOTS = threading.BoundedSemaphore(_TOOL_MAX_WORKERS)
+
+
+def _tool_error_result(
+    request: dict[str, Any], code: str, message: str, hint: str
+) -> dict[str, Any]:
+    payload = {"ok": False, "error": {"code": code, "message": message, "hint": hint}}
+    return _result(
+        request.get("id"),
+        {
+            "content": [
+                {"type": "text", "text": json.dumps(payload, ensure_ascii=False)}
+            ],
+            "isError": True,
+        },
+    )
+
+
 def _handle_with_budget(request: dict[str, Any]) -> Optional[dict[str, Any]]:
     """Run one request, abandoning a tool call that outlives the watchdog.
 
@@ -477,11 +498,23 @@ def _handle_with_budget(request: dict[str, Any]) -> Optional[dict[str, Any]]:
     the stdin loop and every later request behind it.  The worker writes into a
     box that only the main loop reads, so stdout keeps a single writer and
     responses stay ordered.
+
+    A timed-out worker is abandoned, not killed; ``_TOOL_SLOTS`` caps how many
+    abandoned workers may still be running.  When the cap is reached the call
+    is refused with ``tool_busy`` rather than starting another thread.
     """
 
     timeout = _tool_timeout()
     if timeout <= 0 or request.get("method") != "tools/call":
         return handle_request(request)
+    if not _TOOL_SLOTS.acquire(blocking=False):
+        return _tool_error_result(
+            request,
+            "tool_busy",
+            "too many timed-out tool calls are still running",
+            "wait for the earlier calls to finish or restart the server",
+        )
+    slots = _TOOL_SLOTS
     box: dict[str, Any] = {}
 
     def run() -> None:
@@ -491,52 +524,56 @@ def _handle_with_budget(request: dict[str, Any]) -> Optional[dict[str, Any]]:
             box["response"] = _error(
                 request.get("id"), -32603, f"internal error: {exc.__class__.__name__}"
             )
+        finally:
+            slots.release()
 
     worker = threading.Thread(target=run, daemon=True)
-    worker.start()
+    try:
+        worker.start()
+    except BaseException:
+        slots.release()
+        raise
     worker.join(timeout)
     if worker.is_alive():
-        payload = {
-            "ok": False,
-            "error": {
-                "code": "tool_timeout",
-                "message": (
-                    f"the tool call exceeded its {timeout:g}s wall-clock budget "
-                    "and was abandoned"
-                ),
-                "hint": (
-                    "narrow the query, lower max_pages/focus, or raise "
-                    "WEB_FORAGER_TOOL_TIMEOUT"
-                ),
-            },
-        }
-        return _result(
-            request.get("id"),
-            {
-                "content": [
-                    {"type": "text", "text": json.dumps(payload, ensure_ascii=False)}
-                ],
-                "isError": True,
-            },
+        return _tool_error_result(
+            request,
+            "tool_timeout",
+            f"the tool call exceeded its {timeout:g}s wall-clock budget and was abandoned",
+            "narrow the query, lower max_pages/focus, or raise WEB_FORAGER_TOOL_TIMEOUT",
         )
     return box.get("response")
+
+
+def _bounded_int(value: Any, default: int, low: int, high: int) -> int:
+    """Clamp a model-supplied number to the schema's bounds.
+
+    The JSON schema is advisory: a client that ignores it must not turn one
+    call into a thousand-page fan-out. The action budget still bounds the
+    run, but the documented cost controls should hold server-side too.
+    """
+
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        number = default
+    return max(low, min(high, number))
 
 
 def _config(arguments: dict[str, Any]) -> engine.FetchConfig:
     config = engine.FetchConfig(
         # Agent calls are context-bound: 8k chars is enough for almost every
         # page and costs ~60% less than the 20k CLI default. Pass 0 for full.
-        max_chars=int(arguments.get("max_chars", 8_000)),
-        chunk_size=int(arguments.get("chunk_size", 0)),
+        max_chars=_bounded_int(arguments.get("max_chars"), 8_000, 0, 200_000),
+        chunk_size=_bounded_int(arguments.get("chunk_size"), 0, 0, 100_000),
         render=str(arguments.get("render", "auto")),
         include_tables=bool(arguments.get("include_tables", True)),
         # Repeated pages inside one session are common; the on-disk cache keeps
         # the second read from paying the network again. Pass cache=false to
         # force a fresh fetch.
         cache=bool(arguments.get("cache", True)),
-        num_results=int(arguments.get("num_results", 8)),
-        max_pages=max(0, int(arguments.get("max_pages", 3))),
-        search_pages=max(1, int(arguments.get("search_pages", 1))),
+        num_results=_bounded_int(arguments.get("num_results"), 8, 1, 50),
+        max_pages=_bounded_int(arguments.get("max_pages"), 3, 0, 20),
+        search_pages=_bounded_int(arguments.get("search_pages"), 1, 1, 5),
         search_engine=str(arguments.get("engine", "auto")),
         follow=str(arguments.get("follow", "same-site")),
         # MCP calls never relax the boundary from a tool argument: robots, the
@@ -555,6 +592,13 @@ def _config(arguments: dict[str, Any]) -> engine.FetchConfig:
         accept_language=_operator_accept_language(arguments),
         verbose=False,
     )
+    if (
+        config.render in ("auto", "always")
+        and os.environ.get("WEB_FORAGER_ALLOW_UNPINNED_RENDER") != "1"
+    ):
+        # The agent surface never renders through the unpinned Python Chromium
+        # path; browser mode is the pinned renderer.
+        config.render = "never"
     config.validate()
     return config
 
@@ -660,9 +704,9 @@ def _tool_research(arguments: dict[str, Any]) -> dict[str, Any]:
         str(arguments["query"]),
         config,
         engine_name=str(arguments.get("engine", "auto")),
-        focus=int(arguments.get("focus", 3)),
-        breadth=int(arguments.get("num_results", 12)),
-        focus_chars=int(arguments.get("focus_chars", 40_000)),
+        focus=_bounded_int(arguments.get("focus"), 3, 1, 8),
+        breadth=_bounded_int(arguments.get("num_results"), 12, 1, 50),
+        focus_chars=_bounded_int(arguments.get("focus_chars"), 40_000, 1_000, 200_000),
     )
     level = str((payload.get("answerability") or {}).get("level") or "")
     intent_name = str((payload.get("intent") or {}).get("intent") or "general")
@@ -771,9 +815,9 @@ def _tool_surf(arguments: dict[str, Any]) -> dict[str, Any]:
     payload = engine.surf_web(
         str(seed),
         config,
-        depth=max(0, int(arguments.get("depth", 1))),
+        depth=_bounded_int(arguments.get("depth"), 1, 0, 5),
         follow=str(arguments.get("follow", "same-site")),
-        max_pages=max(1, int(arguments.get("max_pages", 3))),
+        max_pages=_bounded_int(arguments.get("max_pages"), 3, 1, 50),
         engine_name=str(arguments.get("engine", "auto")),
         session=arguments.get("session") or None,
     )
@@ -795,7 +839,7 @@ def _tool_scholar(arguments: dict[str, Any]) -> dict[str, Any]:
         source,
         query,
         config,
-        limit=int(arguments.get("limit", config.num_results)),
+        limit=_bounded_int(arguments.get("limit"), config.num_results, 1, 50),
         sort=str(arguments.get("sort", "relevance")),
         field=str(arguments.get("field", "all")),
     )
@@ -807,7 +851,7 @@ def _tool_map(arguments: dict[str, Any]) -> dict[str, Any]:
     payload = sitemap.discover(
         str(arguments.get("url", "")),
         config,
-        limit=int(arguments.get("limit", 500)),
+        limit=_bounded_int(arguments.get("limit"), 500, 1, 5000),
     )
     return engine.build_envelope("map", payload)
 
@@ -834,7 +878,7 @@ def _tool_bilibili(arguments: dict[str, Any]) -> dict[str, Any]:
         payload = bilibili.surf(
             url or query,
             config,
-            depth=max(0, int(arguments.get("depth", 1))),
+            depth=_bounded_int(arguments.get("depth"), 1, 0, 5),
             per_level=config.max_pages,
         )
     else:
@@ -862,7 +906,7 @@ def _tool_find(arguments: dict[str, Any]) -> dict[str, Any]:
         site,
         query,
         config,
-        max_pages=int(arguments.get("max_pages", config.max_pages)),
+        max_pages=_bounded_int(arguments.get("max_pages"), config.max_pages, 0, 20),
     )
     guidance = _call_guidance("find")
     if guidance:

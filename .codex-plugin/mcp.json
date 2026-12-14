@@ -6,7 +6,9 @@
       "args": [
         "mcp_server.py"
       ],
-      "cwd": "."
+      "cwd": ".",
+      "description": "HTTP-mode public-web search, fetch, research and document extraction; every record is screened under the operator input gate.",
+      "timeout": 300000
     },
     "web-forager-browser": {
       "type": "stdio",
@@ -14,7 +16,9 @@
       "args": [
         "browser/mcp_server.js"
       ],
-      "cwd": "."
+      "cwd": ".",
+      "description": "Read-only browser playbooks (Bilibili, Zhihu, Xiaohongshu, WeChat) with robots checked and the operator input gate.",
+      "timeout": 300000
     }
   }
 }

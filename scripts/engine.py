@@ -48,12 +48,13 @@ from pathlib import Path
 from typing import Any, Iterable, Iterator, Optional
 
 import requests
+from urllib3.util import parse_url as _parse_url
 from bs4 import BeautifulSoup
 from bs4.element import NavigableString, Tag
 
 from . import delivery, untrusted
 
-__version__ = "1.3.4-beta.12"
+__version__ = "1.3.4-beta.13"
 
 DEFAULT_USER_AGENT = (
     f"WebForager/{__version__} (Information Gathering; "
@@ -391,6 +392,11 @@ def normalize_url(url: str, base: Optional[str] = None) -> str:
     raw = str(url).strip().strip("<>").strip()
     if not raw:
         raise InvalidURLError("URL is empty")
+    # urllib3 ends the authority at a backslash; urlsplit does not. The guard
+    # and the client would then disagree about the host, so refuse the
+    # ambiguous form instead of trying to normalise it.
+    if "\\" in raw:
+        raise InvalidURLError("backslashes are not allowed in a URL")
     lowered = raw.lower()
     if lowered.startswith(_FORBIDDEN_PREFIXES):
         raise InvalidURLError(f"unsupported URL scheme: {raw.split(':', 1)[0]}")
@@ -424,8 +430,16 @@ def normalize_url(url: str, base: Optional[str] = None) -> str:
 def origin_of(url: str) -> str:
     """Return ``scheme://host[:port]`` for rate limiting and robots lookup."""
 
-    parts = urllib.parse.urlsplit(url)
-    return f"{parts.scheme.lower()}://{parts.netloc.lower()}"
+    parts = _parse_url(url)
+    scheme = (parts.scheme or "https").lower()
+    host = parts.host or ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    port = parts.port
+    default = 443 if scheme == "https" else 80
+    if port and port != default:
+        host = f"{host}:{port}"
+    return f"{scheme}://{host}"
 
 
 def absolute_url(href: Optional[str], base: Optional[str]) -> str:
@@ -477,6 +491,7 @@ _BLOCKED_NETWORKS = tuple(
         "100::/64",
         "2001:db8::/32",
         "fc00::/7",
+        "fec0::/10",
         "fe80::/10",
         "ff00::/8",
     )
@@ -499,6 +514,7 @@ def _blocked_ip(ip: Any) -> bool:
         or ip.is_multicast
         or ip.is_reserved
         or ip.is_unspecified
+        or (isinstance(ip, ipaddress.IPv6Address) and ip.is_site_local)
     )
 
 
@@ -514,17 +530,33 @@ def _host_is_local_name(host: str) -> bool:
 
 
 _DNS_TIMEOUT_SECONDS = 5.0
+# getaddrinfo has no cancellation. A timed-out worker keeps its slot until the
+# resolver returns; the semaphore bounds how many such workers can exist, and
+# a full pool fails closed instead of spawning another one.
+_DNS_MAX_INFLIGHT = 8
+_DNS_BUSY_WAIT_SECONDS = 1.0
+_DNS_SLOTS = threading.BoundedSemaphore(_DNS_MAX_INFLIGHT)
 
 
 def _resolve_public_host(host: str, port: int) -> list[Any]:
-    """Resolve a hostname with a hard timeout.
+    """Resolve a hostname with a hard timeout and a bounded worker pool.
 
     ``socket.getaddrinfo`` has no timeout of its own; on Windows a bad resolver
     can block a request for minutes.  Resolve in a daemon thread and give up
     after ``_DNS_TIMEOUT_SECONDS`` so the SSRF guard itself cannot hang.  A
     name that fails here is denied rather than handed to the HTTP client's
     second, unseen resolver.
+
+    A worker that is still blocked when the deadline passes cannot be killed;
+    it keeps its semaphore slot until the resolver returns.  Once all slots are
+    held, later lookups are refused with :class:`UnsafeAddress` instead of
+    accumulating threads.
     """
+
+    if not _DNS_SLOTS.acquire(timeout=_DNS_BUSY_WAIT_SECONDS):
+        raise UnsafeAddress(
+            "the DNS resolver is busy; refusing to start another lookup"
+        )
 
     box: dict[str, Any] = {}
 
@@ -533,9 +565,15 @@ def _resolve_public_host(host: str, port: int) -> list[Any]:
             box["infos"] = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
         except BaseException as exc:  # reported by the caller
             box["error"] = exc
+        finally:
+            _DNS_SLOTS.release()
 
     worker = threading.Thread(target=work, daemon=True)
-    worker.start()
+    try:
+        worker.start()
+    except BaseException:
+        _DNS_SLOTS.release()
+        raise
     worker.join(_DNS_TIMEOUT_SECONDS)
     if worker.is_alive():
         raise UnsafeAddress(
@@ -555,14 +593,14 @@ def _public_addresses(url: str, *, allow_private: bool = False) -> list[str]:
 
     if allow_private:
         return []
-    parts = urllib.parse.urlsplit(url)
-    host = parts.hostname or ""
+    parts = _parse_url(url)
+    host = parts.host or ""
     if not host:
         raise UnsafeAddress(f"URL has no host: {url}")
     if _host_is_local_name(host):
         raise UnsafeAddress(f"refusing a local host: {host}")
     try:
-        port = parts.port or (443 if parts.scheme.lower() == "https" else 80)
+        port = parts.port or (443 if (parts.scheme or "").lower() == "https" else 80)
     except ValueError as exc:
         raise UnsafeAddress(f"invalid port in {url}") from exc
 
@@ -575,7 +613,7 @@ def _public_addresses(url: str, *, allow_private: bool = False) -> list[str]:
             raise UnsafeAddress(f"refusing a private address: {host}")
         return [host]
 
-    infos = _resolve_public_host(host, port)
+    infos = _resolve_public_host(_canonical_host(host), port)
     addresses: list[str] = []
     for info in infos:
         address = str(info[4][0])
@@ -645,10 +683,10 @@ def _pin_expected() -> set[str]:
 def _canonical_host(host: str) -> str:
     """The hostname form urllib3 looks up, so save and read use one key.
 
-    urllib3's ``host`` getter strips trailing dots; requests IDNA-encodes a
-    non-ASCII hostname before urllib3 sees it. Without the same transformation
-    on both sides, a pin saved for a Unicode name or a trailing-dot name would
-    miss the connection's punycode or stripped key.
+    urllib3's ``host`` getter strips trailing dots, and its ``_normalize_host``
+    lowercases and IDNA-encodes each label with ``strict`` + ``std3``. The pin
+    key must be produced the same way: whole-name UTS46 differs for the capital
+    sigma, and a trailing dot would otherwise miss the stripped key.
     """
 
     value = str(host or "").strip()
@@ -665,7 +703,23 @@ def _canonical_host(host: str) -> str:
     try:
         import idna
 
-        value = idna.encode(value, uts46=True).decode("ascii")
+        # Match urllib3.util.url._normalize_host: it lowercases each label and
+        # applies strict IDNA per label. Whole-name UTS46 differs for the
+        # capital sigma (Σ), which would make the pin key miss the connection.
+        labels = []
+        for label in value.split("."):
+            if not label:
+                labels.append(label)
+                continue
+            try:
+                labels.append(
+                    idna.encode(
+                        label.lower(), strict=True, std3_rules=True
+                    ).decode("ascii")
+                )
+            except Exception:
+                labels.append(label.lower())
+        value = ".".join(labels)
     except Exception:
         try:
             value = value.encode("idna").decode("ascii")
@@ -682,9 +736,19 @@ def _pin_host(host: str, address: str) -> None:
     _pin_expected().add(key)
 
 
+def _pin_allowed() -> set[str]:
+    allowed = getattr(_PIN, "allowed", None)
+    if allowed is None:
+        allowed = set()
+        _PIN.allowed = allowed
+    return allowed
+
+
 def _clear_pins() -> None:
     _PIN.map = {}
     _PIN.expected = set()
+    _PIN.allowed = set()
+    _PIN.enforce = False
 
 
 def _pinned_address(host: str) -> Optional[str]:
@@ -695,13 +759,39 @@ def _pin_required(host: str) -> bool:
     return _canonical_host(host) in _pin_expected()
 
 
-def _save_pins() -> tuple[dict[str, str], set[str]]:
-    return dict(_pin_map()), set(_pin_expected())
+def _pin_enforced() -> bool:
+    return bool(getattr(_PIN, "enforce", False))
 
 
-def _restore_pins(saved: tuple[dict[str, str], set[str]]) -> None:
+def _scope_connection(
+    url: str, *, allow_private: bool, proxied: bool
+) -> None:
+    """Allow only the host this hop resolved (or no scope when unpinnable)."""
+
+    if allow_private or proxied:
+        _PIN.enforce = False
+        _PIN.allowed = set()
+        return
+    host = _parse_url(url).host or ""
+    key = _canonical_host(host)
+    _PIN.allowed = {key} if key else set()
+    _PIN.enforce = bool(key)
+
+
+def _save_pins() -> tuple[dict[str, str], set[str], set[str], bool]:
+    return (
+        dict(_pin_map()),
+        set(_pin_expected()),
+        set(_pin_allowed()),
+        _pin_enforced(),
+    )
+
+
+def _restore_pins(saved: tuple[dict[str, str], set[str], set[str], bool]) -> None:
     _PIN.map = saved[0]
     _PIN.expected = saved[1]
+    _PIN.allowed = saved[2]
+    _PIN.enforce = saved[3]
 
 
 try:  # pragma: no cover - exercised by every real request
@@ -718,6 +808,20 @@ try:  # pragma: no cover - exercised by every real request
                     f"no pinned address for {host}; refusing to resolve it a "
                     "second time"
                 )
+            if _pin_enforced() and _canonical_host(host) not in _pin_allowed():
+                raise PinningUnavailable(
+                    f"refusing an unexpected connection to {host}; the guard "
+                    "did not authorise this host"
+                )
+            if _pin_enforced():
+                try:
+                    literal = ipaddress.ip_address(host.strip("[]").split("%", 1)[0])
+                except ValueError:
+                    literal = None
+                if literal is not None and _blocked_ip(literal):
+                    raise PinningUnavailable(
+                        f"refusing a private address: {host}"
+                    )
             return _ORIGINAL_NEW_CONN(self)
         original = getattr(self, "_dns_host", None)
         if original is None:
@@ -733,6 +837,11 @@ try:  # pragma: no cover - exercised by every real request
 
     _pinned_new_conn._web_forager_pinned = True  # type: ignore[attr-defined]
     _urllib3_connection.HTTPConnection._new_conn = _pinned_new_conn
+    _https_connection = _urllib3_connection.HTTPSConnection
+    if _https_connection._new_conn is not _pinned_new_conn:
+        _https_connection._new_conn = _pinned_new_conn
+    if _https_connection._new_conn is not _pinned_new_conn:
+        raise RuntimeError("HTTPSConnection does not use the pinning hook")
     _PINNING_READY = True
 except Exception:
     # An unknown urllib3 layout is not silently downgraded: _resolve_and_pin
@@ -754,7 +863,7 @@ def _resolve_and_pin(
     addresses = _public_addresses(url, allow_private=allow_private)
     if not addresses or not pinnable:
         return
-    host = urllib.parse.urlsplit(url).hostname or ""
+    host = _parse_url(url).host or ""
     try:
         ipaddress.ip_address(host.strip("[]").split("%", 1)[0])
         return  # a literal address needs no name pin
@@ -778,8 +887,23 @@ def _proxy_for(url: str, session: Optional[requests.Session] = None) -> str:
         else:
             proxies = requests.utils.get_environ_proxies(url)
         return requests.utils.select_proxy(url, proxies) or ""
-    except Exception:
-        return ""
+    except Exception as exc:
+        # If the proxy policy cannot be read, a pin could be applied to a
+        # connection that actually goes through a proxy (or vice versa).
+        raise PinningUnavailable(
+            f"could not determine the proxy policy: {exc.__class__.__name__}"
+        ) from exc
+
+
+def _configured_session(config: FetchConfig) -> requests.Session:
+    """A session with the same proxy/trust_env policy as the page fetcher."""
+
+    session = requests.Session()
+    if config.proxy:
+        session.proxies.update({"http": config.proxy, "https": config.proxy})
+    if os.environ.get("WEB_FORAGER_NO_ENV_PROXY") == "1":
+        session.trust_env = False
+    return session
 
 
 def _read_at_most(
@@ -836,6 +960,9 @@ def _guarded_request(
         proxied = bool(proxy_check(current)) if proxy_check is not None else False
         _resolve_and_pin(
             current, allow_private=allow_private, pinnable=not proxied
+        )
+        _scope_connection(
+            current, allow_private=allow_private, proxied=proxied
         )
         try:
             if before_request is not None:
@@ -1061,6 +1188,15 @@ class RobotsCache:
         return policy
 
     def _download(self, origin: str) -> RobotsPolicy:
+        session = _configured_session(self.config)
+        try:
+            return self._download_with_session(session, origin)
+        finally:
+            session.close()
+
+    def _download_with_session(
+        self, session: requests.Session, origin: str
+    ) -> RobotsPolicy:
         robots_url = origin + "/robots.txt"
         headers = {
             "User-Agent": self.config.user_agent,
@@ -1072,10 +1208,10 @@ class RobotsCache:
             read_timeout = max(0.5, min(read_timeout, left))
         try:
             response = _guarded_request(
-                requests.get,
+                session.get,
                 robots_url,
                 allow_private=self.config.allow_private,
-                proxy_check=_proxy_for,
+                proxy_check=lambda target: _proxy_for(target, session),
                 headers=headers,
                 timeout=(
                     min(max(self.config.timeout, 1.0), 3.0),
@@ -1452,16 +1588,10 @@ class HttpFetcher:
 
     def __init__(self, config: FetchConfig) -> None:
         self.config = config
-        self.session = requests.Session()
+        self.session = _configured_session(config)
         self.session.max_redirects = 5
         self.used_proxy = ""
         self.proxy_uses = 0
-        if os.environ.get("WEB_FORAGER_NO_ENV_PROXY") == "1":
-            # An explicit opt-out for deployments where the environment proxy
-            # is not inside the operator's network boundary. This also stops
-            # requests from reading REQUESTS_CA_BUNDLE / CURL_CA_BUNDLE and
-            # .netrc; the certifi bundle is still used.
-            self.session.trust_env = False
         self.session.headers.update(
             {
                 "User-Agent": config.user_agent,
@@ -1471,10 +1601,6 @@ class HttpFetcher:
                 "Accept-Encoding": "gzip, deflate",
             }
         )
-        if config.proxy:
-            # An explicit proxy wins over the environment; requests itself still
-            # honours HTTPS_PROXY / ALL_PROXY when this is empty.
-            self.session.proxies.update({"http": config.proxy, "https": config.proxy})
         self.robots = RobotsCache(config)
         self.limiter = RateLimiter(config.delay)
 
@@ -4827,8 +4953,25 @@ def extract_metadata(html: str, url: Optional[str] = None) -> dict[str, Any]:
 
 
 def render_html(url: str, config: FetchConfig) -> str:
-    """Render a page with Playwright/Chromium (optional dependency)."""
+    """Render a page with Playwright/Chromium (optional dependency).
 
+    The Python Playwright path has no pinning proxy: it checks the URL, then
+    Chromium resolves the name again. An automatic render can therefore be
+    triggered by a page and escape the HTTP pin. Until it is routed through a
+    proxy, it stays off unless the operator explicitly opted in or asked for
+    ``--render always``; the browser mode is the pinned way to render.
+    """
+
+    if (
+        config.render != "always"
+        and not config.allow_private
+        and os.environ.get("WEB_FORAGER_ALLOW_UNPINNED_RENDER") != "1"
+    ):
+        raise RenderUnavailable(
+            "dynamic rendering is disabled: the Python Playwright path cannot "
+            "pin Chromium's DNS. Use browser mode (page-read) or set "
+            "WEB_FORAGER_ALLOW_UNPINNED_RENDER=1 to accept that residual."
+        )
     assert_public_url(url, allow_private=config.allow_private)
     try:
         from playwright.sync_api import sync_playwright  # type: ignore

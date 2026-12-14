@@ -9,7 +9,7 @@
     "web-forager-browser": {
       "command": "node",
       "args": ["${CLAUDE_PLUGIN_ROOT}/browser/mcp_server.js"],
-      "description": "Read-only browser playbooks (Bilibili, Zhihu, Xiaohongshu, WeChat, page-read) with robots checked and the operator input gate.",
+      "description": "Read-only browser playbooks (Bilibili, Zhihu, Xiaohongshu, WeChat) with robots checked and the operator input gate.",
       "timeout": 300000
     }
   }

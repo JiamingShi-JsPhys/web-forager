@@ -28,6 +28,8 @@ PLUGIN_ROOT = Path(__file__).resolve().parents[1]
         "http://[::1]/",
         "http://[::ffff:127.0.0.1]/",
         "http://[fc00::1]/",
+        "http://[fec0::1]/",
+        "http://[fec0:0:0:0:0:0:0:1]/",
         "http://[fe80::1]/",
         "http://localhost/",
         "http://metadata.google.internal/computeMetadata/v1/",

@@ -164,3 +164,35 @@ def test_new_research_question_resets_the_call_budget(monkeypatch) -> None:
 def test_mcp_never_inherits_the_private_address_opt_in(monkeypatch) -> None:
     monkeypatch.setenv("WEB_FORAGER_ALLOW_PRIVATE", "1")
     assert mcp_server._config({}).allow_private is False
+
+
+def test_every_tool_schema_requires_only_declared_properties():
+    for tool in mcp_server._TOOLS:
+        schema = tool["inputSchema"]
+        required = set(schema.get("required") or [])
+        properties = set(schema.get("properties") or {})
+        assert required <= properties, tool["name"]
+
+
+def test_numeric_tool_arguments_are_clamped():
+    config = mcp_server._config(
+        {
+            "max_chars": 10**9,
+            "chunk_size": 10**9,
+            "num_results": 10**6,
+            "max_pages": 10**6,
+            "search_pages": 10**6,
+        }
+    )
+    assert config.max_chars == 200_000
+    assert config.chunk_size == 100_000
+    assert config.num_results == 50
+    assert config.max_pages == 20
+    assert config.search_pages == 5
+
+
+def test_mcp_never_uses_the_unpinned_renderer(monkeypatch):
+    monkeypatch.delenv("WEB_FORAGER_ALLOW_UNPINNED_RENDER", raising=False)
+    assert mcp_server._config({"render": "always"}).render == "never"
+    monkeypatch.setenv("WEB_FORAGER_ALLOW_UNPINNED_RENDER", "1")
+    assert mcp_server._config({"render": "always"}).render == "always"

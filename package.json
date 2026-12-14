@@ -1,7 +1,7 @@
 {
   "name": "web-forager",
-  "version": "1.3.4-beta.12",
-  "description": "Clean-room, robots-aware web information gathering: multi-engine search, HTML/PDF/Office/feed extraction, Bilibili/Zhihu/Xiaohongshu/WeChat reading, sitemaps and resumable surfing, plus a browser mode with eight read-only playbooks. CLI + two MCP servers.",
+  "version": "1.3.4-beta.13",
+  "description": "Clean-room, robots-aware web information gathering: multi-engine search, HTML/PDF/Office/feed extraction, Bilibili/Zhihu/Xiaohongshu/WeChat reading, sitemaps and resumable surfing, plus a browser mode with nine read-only playbooks. CLI + two MCP servers.",
   "main": "index.js",
   "license": "MIT",
   "engines": {
@@ -31,7 +31,7 @@
   },
   "scripts": {
     "test": "python -m pytest",
-    "test:browser": "node --test \"browser/tests/*.test.js\"",
+    "test:browser": "node --test --test-concurrency=1 \"browser/tests/*.test.js\"",
     "test:live": "node browser/tests/live-smoke.js",
     "clean:pycache": "node clean-pycache.mjs",
     "prepack": "npm run clean:pycache",
@@ -63,6 +63,10 @@
     "browser/playbooks/",
     "browser/bridges/",
     "scripts/",
+    "!**/__pycache__/",
+    "!**/*.pyc",
+    "!**/.pytest_cache/",
+    "!**/.ruff_cache/",
     "commands/",
     "docs/",
     "SKILL.md",

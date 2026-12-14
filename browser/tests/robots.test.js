@@ -175,3 +175,27 @@ test("an allowed page records that robots.txt was consulted", async () => {
     server.close();
   }
 });
+
+test("robots.txt connects to the checked address, not a second DNS answer", async () => {
+  const netguard = require("../lib/netguard");
+  const original = netguard.resolvePublicAddress;
+  let calls = 0;
+  netguard.resolvePublicAddress = async () => {
+    calls += 1;
+    return "127.0.0.1";
+  };
+  const fixture = await serve({
+    "/robots.txt": { body: "User-agent: *\nAllow: /\n" },
+  });
+  clearCache();
+  try {
+    // `robots.test` does not resolve; success proves the request used the IP
+    // returned by the guard rather than asking the resolver again.
+    const result = await checkRobots(`http://robots.test:${fixture.port}/page`);
+    assert.equal(result.status, 200);
+    assert.equal(calls, 1);
+  } finally {
+    netguard.resolvePublicAddress = original;
+    fixture.server.close();
+  }
+});

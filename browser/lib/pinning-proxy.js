@@ -210,11 +210,14 @@ function startPinningProxy(options = {}) {
           finish();
         });
         res.on("close", () => {
+          clearTimeout(setupTimer);
           clearTimeout(responseTimer);
           if (upstream) upstream.destroy();
           finish();
         });
         req.on("aborted", () => {
+          clearTimeout(setupTimer);
+          clearTimeout(responseTimer);
           if (upstream) upstream.destroy();
           finish();
         });

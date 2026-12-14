@@ -235,3 +235,123 @@ test(
     }
   },
 );
+
+const { spawn } = require("node:child_process");
+const { once } = require("node:events");
+
+function startBridge(env = {}) {
+  const child = spawn(
+    process.execPath,
+    [path.resolve(__dirname, "..", "bridges", "playwright-bridge.js")],
+    {
+      cwd: path.resolve(__dirname, "..", ".."),
+      env: {
+        ...process.env,
+        WEB_FORAGER_BROWSER_PROFILE: "off",
+        ...env,
+      },
+      stdio: ["pipe", "pipe", "pipe"],
+    },
+  );
+  let buffer = "";
+  let nextId = 1;
+  const pending = new Map();
+  child.stdout.setEncoding("utf8");
+  child.stdout.on("data", (chunk) => {
+    buffer += chunk;
+    let newline;
+    while ((newline = buffer.indexOf("\n")) >= 0) {
+      const line = buffer.slice(0, newline).trim();
+      buffer = buffer.slice(newline + 1);
+      if (!line) continue;
+      let message;
+      try {
+        message = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      const handler = pending.get(message.id);
+      if (handler) {
+        pending.delete(message.id);
+        handler(message);
+      }
+    }
+  });
+  child.stderr.resume();
+  function request(method, params, timeoutMs = 30000) {
+    const id = nextId++;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        reject(new Error("bridge timeout"));
+      }, timeoutMs);
+      pending.set(id, (message) => {
+        clearTimeout(timer);
+        resolve(message);
+      });
+      child.stdin.write(
+        `${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`,
+      );
+    });
+  }
+  async function close() {
+    try {
+      child.stdin.end();
+    } catch {
+      // stdin already gone
+    }
+    await Promise.race([
+      once(child, "close"),
+      new Promise((resolve) => setTimeout(resolve, 5000)).then(() => undefined),
+    ]);
+    try {
+      child.kill("SIGKILL");
+    } catch {
+      // already exited
+    }
+  }
+  return { child, request, close };
+}
+
+test(
+  "the real bridge refuses a file:// navigation",
+  { skip: enabled ? false : "set WEB_FORAGER_REAL_BROWSER=1 and install Playwright" },
+  async () => {
+    const bridge = startBridge();
+    try {
+      const response = await bridge.request("goto", {
+        url: "file:///C:/Windows/win.ini",
+      });
+      assert.ok(response.error, "goto must fail");
+      assert.match(String(response.error.message), /only opens http/i);
+    } finally {
+      await bridge.close();
+    }
+  },
+);
+
+test(
+  "the real bridge blocks a private navigation before the server is hit",
+  { skip: enabled ? false : "set WEB_FORAGER_REAL_BROWSER=1 and install Playwright" },
+  async () => {
+    let hits = 0;
+    const server = http.createServer((req, res) => {
+      hits += 1;
+      res.end("private");
+    });
+    const port = await listen(server);
+    const bridge = startBridge({ WEB_FORAGER_ALLOW_PRIVATE: "" });
+    try {
+      const response = await bridge.request(
+        "goto",
+        { url: `http://127.0.0.1:${port}/` },
+        60000,
+      );
+      assert.ok(response.error || !response.result, "navigation is refused");
+      assert.equal(hits, 0, "the private server was not contacted");
+    } finally {
+      await bridge.close();
+      server.close();
+    }
+  },
+);

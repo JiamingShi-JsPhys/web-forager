@@ -8,7 +8,7 @@ const path = require("node:path");
 
 const { spawnSync } = require("node:child_process");
 
-const { restrictPath } = require("../lib/permissions");
+const { restrictPath, findForeignAces } = require("../lib/permissions");
 
 test("a temp file can be restricted to its owner", () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "wf-perm-"));
@@ -65,6 +65,40 @@ test(
         `the trustee is the current user (${identities[0]})`,
       );
     } finally {
+      spawnSync("icacls", [directory, "/reset", "/T"], { stdio: "ignore" });
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+  },
+);
+
+
+test(
+  "Windows detects a foreign ACE inside a profile tree",
+  { skip: process.platform !== "win32" },
+  () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "wf-acl-tree-"));
+    const cookies = path.join(directory, "Network", "Cookies");
+    const log = path.join(directory, "chrome_debug.log");
+    fs.mkdirSync(path.dirname(cookies), { recursive: true });
+    fs.writeFileSync(cookies, "cookie");
+    fs.writeFileSync(log, "log");
+    try {
+      assert.equal(restrictPath(directory, { directory: true }), true);
+      assert.deepEqual(findForeignAces(directory), []);
+      // Sandbox/cache noise is not a credential file.
+      spawnSync("icacls", [log, "/grant", "*S-1-5-32-545:R"], {
+        stdio: "ignore",
+      });
+      assert.deepEqual(findForeignAces(directory), []);
+      spawnSync("icacls", [cookies, "/grant", "*S-1-5-32-545:R"], {
+        stdio: "ignore",
+      });
+      assert.ok(
+        findForeignAces(directory).length > 0,
+        "the Users ACE on Cookies is reported",
+      );
+    } finally {
+      spawnSync("icacls", [directory, "/reset", "/T"], { stdio: "ignore" });
       fs.rmSync(directory, { recursive: true, force: true });
     }
   },

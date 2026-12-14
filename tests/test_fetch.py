@@ -248,3 +248,11 @@ def test_render_fallback_can_be_switched_off(monkeypatch: pytest.MonkeyPatch) ->
             allow_render_fallback=False,
         )
     assert called["count"] == 0
+
+
+def test_dynamic_rendering_requires_an_explicit_opt_in(monkeypatch):
+    monkeypatch.delenv("WEB_FORAGER_ALLOW_UNPINNED_RENDER", raising=False)
+    with pytest.raises(engine.RenderUnavailable):
+        engine.render_html(
+            "https://example.org/", engine.FetchConfig(render="auto", allow_private=False)
+        )

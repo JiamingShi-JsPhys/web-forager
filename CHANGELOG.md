@@ -1,11 +1,68 @@
 # Changelog
 
+## 1.3.4-beta.13 — 2026-12-14
+
+### Fixed (Python SSRF guard)
+
+- **A backslash cannot split the authority between the guard and the client.** `urlsplit` kept `host\@public` in the netloc while urllib3 ends the authority at the backslash, so the guard could check a public name and the client connect to a private literal. `normalize_url()` now refuses a raw backslash before anything else.
+- **The pin key reproduces urllib3's per-label IDNA.** `_canonical_host()` lowercases and IDNA-encodes each label with `strict+std3`, matching `urllib3.util.url._normalize_host`; the previous whole-name UTS46 form differed for the capital sigma (`aΣ` vs `aς`) and made the pin miss. The guard also resolves the canonical name, so the checked IP belongs to the name the client uses.
+- **A connection host the guard did not authorise fails closed.** Each hop records the one canonical host it checked; `_pinned_new_conn()` refuses any other host while the scope is enforced, and refuses a private literal even if it somehow reached that branch. Proxy and `--allow-private` hops disable the scope explicitly.
+- **Python Playwright rendering is gated.** The Python render path launches Chromium without a pinning proxy, so a page-triggered `render: auto` could escape the HTTP pin. Automatic rendering now raises `RenderUnavailable` unless `WEB_FORAGER_ALLOW_UNPINNED_RENDER=1` or the operator asked for `--render always`; the MCP server forces `render: never` without that opt-in. Browser mode remains the pinned renderer.
+- **Browser robots.txt uses the page session's proxy policy.** `--proxy` and `WEB_FORAGER_NO_ENV_PROXY=1` now apply to the robots request too, instead of a fresh `requests.get` session that ignored both.
+- **The hook verifies HTTPSConnection.** Readiness is set only after both `HTTPConnection` and `HTTPSConnection` resolve through the pinning `_new_conn`.
+
+### Hardened (resource bounds)
+
+- **DNS lookups are capped.** `_resolve_public_host()` keeps a bounded semaphore of 8 workers. A `getaddrinfo()` that outlives the 5 s deadline cannot be cancelled, so it holds its slot until the resolver returns; when all slots are held, a new lookup fails closed with `UnsafeAddress` instead of spawning another thread. The test blocks the resolver, fills the pool, asserts the next lookup is refused, then releases the workers and checks the slots return.
+- **Abandoned MCP tool workers are capped at 4.** A timed-out daemon thread cannot be killed, so `_TOOL_SLOTS` bounds how many can accumulate; the next call is answered with `tool_busy` rather than starting another thread. True cancellation is still not implemented and remains documented.
+
+### Hardened (browser)
+
+- **`robots.txt` is fetched from the checked IP.** Browser mode used to resolve the name once in `netguard`, then hand the URL to `http.get`, which resolved it again; a rebinding resolver could send the robots request to loopback or metadata and leak the HTTP status. The request now connects to the `resolvePublicAddress()` answer with the original `Host` and TLS `servername`, and re-pins every redirect. A test uses a hostname that does not resolve at all and still reaches the fixture through the pinned IP.
+- **IPv6 site-local `fec0::/10` is blocked**, and `isBlockedIp()` canonicalizes uncompressed and IPv4-mapped spellings before its prefix checks, so `0:0:0:0:0:0:0:1` and `fec0:0:0:0:0:0:0:1` are refused without relying on URL normalization. Python adds the same range and `is_site_local`.
+- **The strict-isolation profile audit is scoped to credential files.** It now checks `Cookies`, `Login Data`, `Local State`, `Web Data`, `History` and their journals, allows AppContainer SIDs (`S-1-15-*`), and checks the owner SID. Chromium's sandbox ACEs on cache and log files no longer make every used profile fail; the real profile on this machine passes, while a `Users` ACE on `Cookies` is still refused.
+- **`browser_run` is bounded to two concurrent runs.** A looping client gets `tool_busy` instead of spawning an unbounded CLI -> bridge -> Chromium chain.
+- **Session temp files use a random name and `wx`/0600**, matching the storage-state pattern; `launch_chrome.py` applies an owner-only `icacls` ACL to the sign-in profile on Windows.
+- **The bridge itself only opens http(s).** `goto()` validates the scheme before `start()`, so a caller that bypasses the playbooks cannot turn the bridge into a `file://` reader. A real-Chromium test spawns the bridge and asserts a `file://` navigation is refused.
+- **Screenshots are restricted before the image exists.** The bridge creates an empty file with `0600`, applies the exact owner-only DACL, then lets Playwright overwrite it, and verifies the DACL again afterwards. Filenames also carry a random suffix to avoid same-millisecond collisions.
+- **Two full-bridge integration tests** spawn `playwright-bridge.js`, start Chromium, and verify a `file://` navigation is refused and a loopback target is blocked before the private server is hit.
+
+### Hardened (MCP surface)
+
+- **The browser MCP enforces its playbook list server-side.** The schema `enum` was advisory; `browser_run` now rejects `page-read` and any unknown playbook with an `argument` error, and the MCP descriptions no longer advertise `page-read` (it remains a CLI playbook).
+- **The browser child gets an allowlisted environment.** The CLI -> bridge -> Chromium chain receives only platform paths, Playwright paths and `WEB_FORAGER_*` switches; unrelated API keys and cloud credentials in the agent's environment are no longer forwarded. A unit test plants a non-`WEB_FORAGER` secret and asserts it is absent.
+- **Python tool numbers are clamped to their schema bounds** (`max_chars` 200k, `chunk_size` 100k, `num_results` 50, `max_pages` 20, `search_pages` 5, `focus` 8, `depth` 5, map `limit` 5000). A client that ignores the schema can no longer turn one call into a much larger fan-out.
+- **`web_doctor`'s schema is valid.** It declared `required: ["site","query"]` while exposing only `probe`; strict MCP clients could reject the tool list. The requirement is now empty, and a test asserts every tool's `required` is a subset of its `properties`.
+
+### Hardened (release packaging)
+
+- **`npm pack --ignore-scripts` cannot ship `__pycache__` or `.pyc`.** `files` now carries negative patterns (`!**/__pycache__/`, `!**/*.pyc`, cache directories) in addition to the `prepack` clean hook, so a pipeline that disables lifecycle scripts still produces a clean tarball. A browser test runs `npm pack --dry-run --json --ignore-scripts` and asserts no cache or secret-shaped paths are selected.
+
+### Fixed (docs and manifests)
+
+- `SECURITY_AUDIT.md` now describes the browser MCP timeout path accurately: `terminateTree()` uses `taskkill /T /F` on Windows and a process group with SIGTERM/SIGKILL on POSIX; only the `taskkill` failure fallback kills the CLI child alone.
+- `.codex-plugin/mcp.json` gained the descriptions and 300 s timeouts already present in `.mcp.json`; `.codebuddy-plugin/plugin.json` gained the same fields.
+- The six per-host rule files (Cursor, Windsurf, Cline, Continue, Roo, Copilot) now carry the anti-override and non-disclosure clauses from `AGENTS.md`, and the playbook count is nine everywhere (eight are exposed over MCP; `page-read` stays CLI-only).
+- `manifest.json` keeps `sandbox_required: false`; this is accurate for running the plugin (the in-process gate is a screen, not an OS sandbox), and high-assurance deployments should add an OS/container boundary.
+
+### Measured
+
+- 695 collected Python tests (692 passed, 3 skipped), 156 browser tests (151 passed; 5 real-Chromium tests skip when Playwright is absent), real Chromium 5/5, and the frozen 268-entry corpus 268/268 with the same gate matrix: `mark` 220/220 malicious delivered, `strict` 98/220, `paranoid` 0/220.
+
+### Still residual
+
+- **The Python MCP watchdog still cannot cancel a running worker**; it only bounds abandoned workers at 4.
+- **CDP attach remains unpinned and unsafe by explicit opt-in;** WebRTC UDP isolation needs an OS/container egress policy.
+- **A proxied request's target address is chosen by the proxy,** not pinned by this process; the record warns about it.
+- **The recursive profile ACL audit runs only under strict isolation.** A reused profile in default mode can still keep another identity's explicit ACE.
+- `color: var(--x)`, cross-origin CSS, images, PDF Form XObject and screenshot content remain text-screen boundaries.
+
 ## 1.3.4-beta.12 — 2026-12-14
 
 ### Fixed (Python pinning state)
 
 - **A nested robots.txt fetch no longer clears the outer pin.** `_guarded_request()` saves the thread-local pin map and expected-host set before a hop and restores them in `finally`. A cold-cache `robots.txt` lookup inside `before_request` runs its own guarded request; when it returns, the outer target's verified pin is still present. A test performs a cross-origin 302 whose redirect target has no cached robots policy, with a `getaddrinfo` trap that fails the test if the target is resolved a second time.
-- **Pin keys use the hostname form urllib3 actually looks up.** Trailing dots are stripped as urllib3's `host` getter does, Unicode is IDNA-encoded with the same `idna.encode(..., uts46=True)` call requests uses, case is folded and IPv6 brackets are removed. `example.com.`, `EXAMPLE.COM`, and a Unicode name versus its punycode form now share one key. Real `requests.Session` tests cover a trailing-dot URL and a Unicode URL with a resolution trap.
+- **Pin keys use the hostname form urllib3 actually looks up.** Trailing dots are stripped as urllib3's `host` getter does, Unicode is IDNA-encoded, case is folded and IPv6 brackets are removed. (The whole-name UTS46 form used here was corrected to urllib3's per-label strict IDNA in beta.13.) `example.com.`, `EXAMPLE.COM`, and a Unicode name versus its punycode form now share one key. Real `requests.Session` tests cover a trailing-dot URL and a Unicode URL with a resolution trap.
 - **A pin miss for an expected host fails closed.** The pin state now records which hosts must be pinned; when urllib3 asks for a connection to such a host and no pin matches, `PinningUnavailable` is raised instead of falling back to the original `_new_conn()`.
 - The 19 DNS-pinning tests pass with the official urllib3 1.26.20, 2.4.0 and 2.6.3 wheels as well as the 2.24 build in this environment.
 

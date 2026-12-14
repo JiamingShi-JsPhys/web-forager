@@ -12,7 +12,7 @@ The MCP servers default to `paranoid`; CLI actions default to `mark`.
 
 **English** · [简体中文](README_zh.md)
 
-**Version:** 1.3.4-beta.12 | **License:** MIT | **Python:** 3.10+ | **Node:** 18+ (browser mode)
+**Version:** 1.3.4-beta.13 | **License:** MIT | **Python:** 3.10+ | **Node:** 18+ (browser mode)
 
 ## What it does
 
@@ -159,7 +159,7 @@ install the plugin it lists. Registering the same URL twice is harmless.
 https://github.com/JiamingShi-JsPhys/web-forager
 ```
 
-Append `#v1.3.4-beta.12` to pin the install to this release. Drop it to follow the
+Append `#v1.3.4-beta.13` to pin the install to this release. Drop it to follow the
 default branch.
 
 ## Method 3: install with commands
@@ -184,7 +184,7 @@ a real browser through a bridge and is read-only by default.
 
 ```bash
 python browser/launch_chrome.py                 # sign in once, dedicated profile
-node browser/run.js --list                      # eight playbooks
+node browser/run.js --list                      # nine playbooks
 node browser/run.js --playbook bili-feed --session bili-01
 node browser/run.js --playbook wechat-dig --url "<ARTICLE_URL>"
 node browser/run.js --playbook page-read --url "<URL>"
@@ -300,7 +300,7 @@ fake bridges plus recorded page snapshots.
 - **WeChat articles are not read in HTTP mode.** robots.txt disallows the path; `wechat-dig` reads it in a profile that has passed the check, or reports `blocked`.
 - **Foreign platforms depend on the access you have.** A Latin query searches Bing + DuckDuckGo; 360, Sogou and the WeChat index are the CJK route. `Accept-Language` follows the query language (`--accept-language` overrides). Public HTML forums read in HTTP mode; login-walled X, Reddit, Quora, LinkedIn and YouTube comments need browser mode with a profile that is already signed in (`page-read`), and a wall is reported as `login_required`, never bypassed.
 - **Search depends on public result pages.** Availability varies by network; a parser that stops matching is reported as `parser_drift`, not as "no results". Baidu is not supported (it answers with a security-verification page).
-- **DNS rebinding is outside the guard.** The private-address check resolves once; a hostile resolver can answer differently when the client connects. Pair it with an egress policy if that is your threat model.
+- **DNS pinning has boundaries.** Direct Python requests and a launched browser connect to the address the guard checked; a request through `HTTP(S)_PROXY` is checked but the proxy chooses the target, and CDP attach is not pinned. Use an OS/container egress policy when the proxy or UDP path is in scope.
 
 ## Scope and compliance
 

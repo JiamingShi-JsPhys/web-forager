@@ -11,9 +11,10 @@
 
 const http = require("node:http");
 const https = require("node:https");
+const net = require("node:net");
 const { URL } = require("node:url");
 
-const { isPublicRequestUrl } = require("./netguard");
+const netguard = require("./netguard");
 
 const USER_AGENT = "WebForager-Browser (Information Gathering; +https://github.com/JiamingShi-JsPhys/web-forager)";
 const MAX_BYTES = 512_000;
@@ -105,17 +106,31 @@ function robotsAllows(policy, url) {
 
 async function fetchText(url, redirects = 0) {
   const parsed = new URL(url);
-  if (!(await isPublicRequestUrl(url))) {
-    // A robots.txt redirect can point anywhere; refuse the private hop instead
-    // of fetching it. checkRobots() treats this as unreachable and denies.
+  const port = Number(parsed.port || (parsed.protocol === "https:" ? 443 : 80));
+  // Resolve once, check every answer and connect to that address. Passing the
+  // URL object to http.get would let Node resolve the name a second time; a
+  // rebinding resolver could then send this request to loopback or metadata.
+  const address = await netguard.resolvePublicAddress(parsed.hostname, port);
+  if (!address) {
     throw new Error(`refusing private robots.txt host: ${parsed.hostname}`);
   }
+  const hostname = parsed.hostname.replace(/^\[|\]$/g, "");
+  const options = {
+    host: address,
+    port,
+    path: `${parsed.pathname || "/"}${parsed.search || ""}`,
+    headers: {
+      Host: parsed.host,
+      "User-Agent": USER_AGENT,
+      Accept: "text/plain,*/*;q=0.5",
+    },
+    ...(parsed.protocol === "https:" && !net.isIP(hostname)
+      ? { servername: hostname }
+      : {}),
+  };
   return new Promise((resolve, reject) => {
     const client = parsed.protocol === "http:" ? http : https;
-    const request = client.get(
-      parsed,
-      { headers: { "User-Agent": USER_AGENT, Accept: "text/plain,*/*;q=0.5" } },
-      (response) => {
+    const request = client.get(options, (response) => {
         const status = response.statusCode || 0;
         if (status >= 300 && status < 400 && response.headers.location) {
           response.resume();

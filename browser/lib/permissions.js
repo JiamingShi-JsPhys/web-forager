@@ -53,4 +53,45 @@ function restrictExactWindows(target) {
   return Boolean(result && !result.error && result.status === 0);
 }
 
-module.exports = { restrictPath };
+module.exports = { restrictPath, findForeignAces };
+
+// A recursive DACL inventory for a reused profile. Only credential-bearing
+// files are audited: Chromium's sandbox adds AppContainer ACEs (S-1-15-*) to
+// cache/log files, and treating those as foreign would refuse every profile
+// that has ever been launched. `icacls /T` with `/grant:r` also leaves
+// unrelated explicit ACEs in place, so strict isolation must see them here.
+function findForeignAces(target) {
+  if (process.platform !== "win32") return [];
+  const script = [
+    "$ErrorActionPreference='Stop'",
+    "$p=$env:WF_ACL_PATH",
+    "$me=([System.Security.Principal.WindowsIdentity]::GetCurrent()).User.Value",
+    "$allowed=@($me,'S-1-5-18','S-1-5-32-544','S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')",
+    "$sensitive=@('Cookies','Cookies-journal','Login Data','Login Data For Account','Login Data-journal','Local State','Web Data','Web Data-journal','History','History-journal')",
+    "$bad=@()",
+    "$items=@(Get-ChildItem -LiteralPath $p -Recurse -Force -File -ErrorAction Stop | Where-Object { $sensitive -contains $_.Name })",
+    "foreach($item in $items){",
+    "  $acl=Get-Acl -LiteralPath $item.FullName",
+    "  try { $owner=$acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value }",
+    "  catch { $owner=$acl.Owner }",
+    "  if($allowed -notcontains $owner -and -not $owner.StartsWith('S-1-15-')){ $bad += ('owner:' + $acl.Owner) }",
+    "  foreach($rule in $acl.Access){",
+    "    try { $sid=$rule.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value }",
+    "    catch { $sid=$rule.IdentityReference.Value }",
+    "    if($allowed -notcontains $sid -and -not $sid.StartsWith('S-1-15-')){ $bad += $rule.IdentityReference.Value }",
+    "  }",
+    "}",
+    "if($bad.Count -gt 0){ [Console]::Error.WriteLine(($bad | Select-Object -Unique) -join '; '); exit 1 }",
+  ].join("\n");
+  const result = spawnSync(
+    "powershell",
+    ["-NoProfile", "-NonInteractive", "-Command", script],
+    {
+      encoding: "utf8",
+      env: { ...process.env, WF_ACL_PATH: target },
+    },
+  );
+  if (result && !result.error && result.status === 0) return [];
+  const detail = String((result && result.stderr) || "").trim();
+  return detail ? detail.split(";").map((value) => value.trim()).filter(Boolean) : ["(ACL audit failed)"];
+}

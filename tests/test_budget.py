@@ -133,3 +133,43 @@ def test_cli_config_carries_a_deadline():
         ["--action", "fetch", "--url", "https://example.org", "--budget", "0"]
     )
     assert run.build_config(off).deadline == 0.0
+
+
+def test_abandoned_tool_workers_are_bounded(monkeypatch):
+    import threading
+
+    release = threading.Event()
+
+    def blocked(request):
+        release.wait(10)
+        return {"jsonrpc": "2.0", "id": request.get("id"), "result": {}}
+
+    monkeypatch.setattr(mcp_server, "handle_request", blocked)
+    monkeypatch.setenv("WEB_FORAGER_TOOL_TIMEOUT", "0.02")
+    slots = threading.BoundedSemaphore(mcp_server._TOOL_MAX_WORKERS)
+    monkeypatch.setattr(mcp_server, "_TOOL_SLOTS", slots)
+    request = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {"name": "web_fetch", "arguments": {}},
+    }
+    try:
+        for index in range(mcp_server._TOOL_MAX_WORKERS):
+            response = mcp_server._handle_with_budget({**request, "id": index})
+            payload = json.loads(response["result"]["content"][0]["text"])
+            assert payload["error"]["code"] == "tool_timeout"
+        busy = mcp_server._handle_with_budget({**request, "id": 99})
+        payload = json.loads(busy["result"]["content"][0]["text"])
+        assert payload["error"]["code"] == "tool_busy"
+    finally:
+        release.set()
+
+    acquired = 0
+    deadline = time.monotonic() + 5
+    while acquired < mcp_server._TOOL_MAX_WORKERS and time.monotonic() < deadline:
+        if slots.acquire(timeout=0.1):
+            acquired += 1
+    for _ in range(acquired):
+        slots.release()
+    assert acquired == mcp_server._TOOL_MAX_WORKERS, "tool slots were not released"

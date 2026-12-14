@@ -19,8 +19,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { startPinningProxy } = require("../lib/pinning-proxy");
-const { restrictPath } = require("../lib/permissions");
-
+const { restrictPath, findForeignAces } = require("../lib/permissions");
 let playwright;
 try {
   playwright = require("playwright");
@@ -236,6 +235,15 @@ async function start() {
             "playwright-bridge: browser profile permissions were not restricted\n",
           );
         }
+        if (process.env.WEB_FORAGER_BROWSER_STRICT_ISOLATION === "1") {
+          const foreign = findForeignAces(profile);
+          if (foreign.length) {
+            throw new Error(
+              "the browser profile has ACLs for another identity: " +
+                foreign.slice(0, 3).join(", "),
+            );
+          }
+        }
         candidateContext = await playwright.chromium.launchPersistentContext(profile, {
           headless,
           serviceWorkers: "block",
@@ -294,10 +302,28 @@ async function start() {
 
 const SETTLE_MS = 500;
 
+function navigableUrl(raw) {
+  let parsed;
+  try {
+    parsed = new URL(String(raw || ""));
+  } catch {
+    throw new Error("invalid navigation URL");
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(
+      `refusing a ${parsed.protocol} navigation; the bridge only opens http(s)`,
+    );
+  }
+  return parsed.href;
+}
+
 async function goto(params) {
+  // The bridge is the last boundary: a caller that bypasses the playbook must
+  // still not turn it into a file:// reader or a data: renderer.
+  const target = navigableUrl(params.url);
   await start();
   const page = context.pages()[0] || (await context.newPage());
-  await page.goto(String(params.url), { waitUntil: "domcontentloaded", timeout: 45000 });
+  await page.goto(target, { waitUntil: "domcontentloaded", timeout: 45000 });
   // domcontentloaded fires before the page's own redirects run; a login wall or
   // verification page then swaps the document out from under the next call.
   // Wait for the load event when it comes, then let the redirect settle.
@@ -356,7 +382,19 @@ async function screenshot() {
   if (!restrictPath(dir, { directory: true })) {
     throw new Error("could not restrict the screenshot directory permissions");
   }
-  const file = path.join(dir, `${Date.now()}.png`);
+  const file = path.join(dir, `${Date.now()}-${crypto.randomBytes(4).toString("hex")}.png`);
+  // Create and restrict before the image exists. A screenshot can contain
+  // page text; letting Playwright write a fresh path first would leave a
+  // window in which the file has default permissions.
+  fs.writeFileSync(file, "", { mode: 0o600, flag: "wx" });
+  if (!restrictPath(file, { exact: true })) {
+    try {
+      fs.rmSync(file, { force: true });
+    } catch {
+      // The directory is already restricted; the error below is the report.
+    }
+    throw new Error("could not restrict the screenshot permissions");
+  }
   await page.screenshot({ path: file, fullPage: false });
   if (!restrictPath(file, { exact: true })) {
     try {
