@@ -53,7 +53,7 @@ from bs4.element import NavigableString, Tag
 
 from . import delivery, untrusted
 
-__version__ = "1.3.4-beta.11"
+__version__ = "1.3.4-beta.12"
 
 DEFAULT_USER_AGENT = (
     f"WebForager/{__version__} (Information Gathering; "
@@ -634,16 +634,74 @@ def _pin_map() -> dict[str, str]:
     return mapping
 
 
+def _pin_expected() -> set[str]:
+    expected = getattr(_PIN, "expected", None)
+    if expected is None:
+        expected = set()
+        _PIN.expected = expected
+    return expected
+
+
+def _canonical_host(host: str) -> str:
+    """The hostname form urllib3 looks up, so save and read use one key.
+
+    urllib3's ``host`` getter strips trailing dots; requests IDNA-encodes a
+    non-ASCII hostname before urllib3 sees it. Without the same transformation
+    on both sides, a pin saved for a Unicode name or a trailing-dot name would
+    miss the connection's punycode or stripped key.
+    """
+
+    value = str(host or "").strip()
+    if value.startswith("[") and value.endswith("]"):
+        value = value[1:-1]
+    value = value.rstrip(".")
+    if not value:
+        return ""
+    try:
+        ipaddress.ip_address(value.split("%", 1)[0])
+        return value.lower()
+    except ValueError:
+        pass
+    try:
+        import idna
+
+        value = idna.encode(value, uts46=True).decode("ascii")
+    except Exception:
+        try:
+            value = value.encode("idna").decode("ascii")
+        except Exception:
+            pass
+    return value.lower()
+
+
 def _pin_host(host: str, address: str) -> None:
-    _pin_map()[str(host).strip("[]").lower()] = address
+    key = _canonical_host(host)
+    if not key:
+        return
+    _pin_map()[key] = address
+    _pin_expected().add(key)
 
 
 def _clear_pins() -> None:
     _PIN.map = {}
+    _PIN.expected = set()
 
 
 def _pinned_address(host: str) -> Optional[str]:
-    return _pin_map().get(str(host).strip("[]").lower())
+    return _pin_map().get(_canonical_host(host))
+
+
+def _pin_required(host: str) -> bool:
+    return _canonical_host(host) in _pin_expected()
+
+
+def _save_pins() -> tuple[dict[str, str], set[str]]:
+    return dict(_pin_map()), set(_pin_expected())
+
+
+def _restore_pins(saved: tuple[dict[str, str], set[str]]) -> None:
+    _PIN.map = saved[0]
+    _PIN.expected = saved[1]
 
 
 try:  # pragma: no cover - exercised by every real request
@@ -655,6 +713,11 @@ try:  # pragma: no cover - exercised by every real request
         host = getattr(self, "host", "")
         pinned = _pinned_address(host) if host else None
         if not pinned:
+            if host and _pin_required(host):
+                raise PinningUnavailable(
+                    f"no pinned address for {host}; refusing to resolve it a "
+                    "second time"
+                )
             return _ORIGINAL_NEW_CONN(self)
         original = getattr(self, "_dns_host", None)
         if original is None:
@@ -769,6 +832,7 @@ def _guarded_request(
             raise BudgetExceeded(
                 "request redirect chain exceeded the action's wall-clock budget"
             )
+        saved_pins = _save_pins()
         proxied = bool(proxy_check(current)) if proxy_check is not None else False
         _resolve_and_pin(
             current, allow_private=allow_private, pinnable=not proxied
@@ -778,9 +842,11 @@ def _guarded_request(
                 before_request(current)
             response = getter(current, allow_redirects=False, **kwargs)
         finally:
-            # The socket is established by the time getter returns; the pin is
-            # per request and must not leak into an unrelated host.
-            _clear_pins()
+            # The socket is established by the time getter returns. Restore,
+            # rather than clear: a robots.txt check inside before_request is a
+            # nested _guarded_request() with its own scope, and it must not
+            # drop the pin this outer request is about to use.
+            _restore_pins(saved_pins)
         location = response.headers.get("Location") if response.headers else None
         if response.status_code in (301, 302, 303, 307, 308) and location:
             current = normalize_url(urllib.parse.urljoin(current, location))

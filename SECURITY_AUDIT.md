@@ -1,7 +1,7 @@
-# Security audit — 1.3.4-beta.11
+# Security audit — 1.3.4-beta.12
 
 **Date:** 2026-12-14  
-**Baseline:** the `1.3.4-beta.11` tree, carrying the `1.3.3` stable-release
+**Baseline:** the `1.3.4-beta.12` tree, carrying the `1.3.3` stable-release
 review (delivery completeness, CSS/PDF coverage, DNS guard, error and
 session paths) on top of the `1.3.3-beta` through `1.3.3-beta.4` work  
 **Scope:** every delivery path in the repository — HTTP fetch, the Python and
@@ -60,6 +60,10 @@ support it.
 | DNS was checked but the connection resolved again | Python pins the checked IP by replacing the address used in `HTTPConnection._new_conn` (urllib3 1.26–2.6) while `host` keeps the original name; a launched browser uses a local HTTP/CONNECT pinning proxy | `tests/test_dns_pinning.py` (real `requests.Session` on urllib3 1.26.20/2.4.0/2.6.3), `browser/tests/pinning-proxy.test.js` |
 | The pinning hook relied on `_resolver`, which official urllib3 2.4/2.6 does not have | The hook now wraps `_new_conn` and swaps `_dns_host` for the verified IP; a build with no usable hook raises `PinningUnavailable` instead of pre-checking and connecting unchecked | `tests/test_dns_pinning.py::test_the_connection_hook_is_installed`, `::test_a_build_without_the_hook_fails_closed`, `::test_requests_connects_to_the_checked_address` |
 | A proxied request was claimed as pinned to the target | Each hop asks which proxy applies; the address is still checked, but the pin is skipped and the record warns that the proxy, not this process, chooses the target address; `WEB_FORAGER_NO_ENV_PROXY=1` opts out of environment proxies | `tests/test_dns_pinning.py::test_a_proxied_hop_is_checked_but_not_pinned`, `::test_an_environment_proxy_is_detected`, `::test_no_env_proxy_disables_environment_proxies` |
+| A nested robots.txt request cleared the outer pin | `_guarded_request()` saves and restores the pin map and expected-host set per hop; a cold-cache robots lookup inside `before_request` no longer drops the target's pin | `tests/test_dns_pinning.py::test_a_nested_request_restores_the_parent_pin`, `::test_a_robots_check_on_a_redirect_keeps_the_outer_pin` |
+| Trailing-dot and IDN hostnames missed the pin key | One canonicalization for save and lookup: trailing dots stripped, requests' `idna.encode(..., uts46=True)` applied, case folded, IPv6 brackets removed | `tests/test_dns_pinning.py::test_pin_keys_are_canonical_across_host_forms`, `::test_pin_keys_match_idna_and_punycode`, `::test_requests_pins_trailing_dot_and_unicode_hosts` |
+| A pin miss fell back to unpinned resolution | The pin state records expected hosts; a connection to one without a matching pin raises `PinningUnavailable` instead of calling the original `_new_conn()` | `tests/test_dns_pinning.py::test_a_missing_pin_for_an_expected_host_is_refused` |
+| An HTTP response could trickle forever | `requestMaxMs` (default 120 s) bounds headers plus the whole body in addition to the handshake and socket-idle timeouts | `browser/tests/pinning-proxy.test.js::a trickling HTTP response is bounded by an absolute deadline` |
 | Storage state was reopened by path after O_EXCL creation | The bridge returns the state and the CLI writes it through the 0600 descriptor | `browser/tests/storage.test.js` |
 | EPUB followed only one `@import` level | Nested imports are followed to depth 3 / 16 files; an unread level marks the layer incomplete | `tests/test_epub_styles.py` |
 | The pinning proxy was reachable by any local process and any port | Per-run Basic auth token; default ports 80/443 with `WEB_FORAGER_BROWSER_ALLOWED_PORTS` | `browser/tests/pinning-proxy.test.js` |
@@ -85,7 +89,11 @@ These are known and documented; they are not silent.
   the verified IP by swapping the address urllib3 uses in
   `HTTPConnection._new_conn` while `host` (Host header, TLS SNI and certificate
   verification) stays the original name. This works on urllib3 1.26 through
-  2.6; a build without a usable hook fails closed. A request routed through
+  2.6; a build without a usable hook fails closed, a host expected to be
+  pinned but missing from the map fails closed, and a nested guarded request
+  (a cold-cache robots.txt lookup) restores the parent pin when it returns.
+  The key is canonicalized on both sides (trailing dot, IDNA/punycode, case,
+  IPv6 brackets). A request routed through
   `HTTP(S)_PROXY` / `ALL_PROXY` or `--proxy` is still address-checked, but the
   proxy opens the target connection, so its record warns that the target
   address was not pinned end to end. A launched Chromium is pointed at the
@@ -208,8 +216,8 @@ has no row, so the table cannot drift from the code.
 ## Verification
 
 ```bash
-python -m pytest                      # 674 collected: 671 passed, 3 skipped
-node --test "browser/tests/*.test.js" # 147 tests: 144 passed, 3 skipped without Playwright
+python -m pytest                      # 680 collected: 677 passed, 3 skipped
+node --test "browser/tests/*.test.js" # 148 tests: 145 passed, 3 skipped without Playwright
 python run.py --action eval-injection --gates off,mark,strict,paranoid
 ```
 

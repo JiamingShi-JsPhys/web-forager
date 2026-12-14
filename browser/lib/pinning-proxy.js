@@ -19,6 +19,7 @@ const DEFAULT_MAX_ACTIVE = 64;
 const DEFAULT_UPSTREAM_TIMEOUT_MS = 30_000;
 const DEFAULT_TUNNEL_IDLE_MS = 120_000;
 const DEFAULT_TUNNEL_MAX_MS = 600_000;
+const DEFAULT_REQUEST_MAX_MS = 120_000;
 
 function connectTarget(raw) {
   const value = String(raw || "");
@@ -47,6 +48,7 @@ function startPinningProxy(options = {}) {
   );
   const tunnelIdleMs = Number(options.tunnelIdleMs || DEFAULT_TUNNEL_IDLE_MS);
   const tunnelMaxMs = Number(options.tunnelMaxMs || DEFAULT_TUNNEL_MAX_MS);
+  const requestMaxMs = Number(options.requestMaxMs || DEFAULT_REQUEST_MAX_MS);
 
   const sockets = new Set();
   const tunnels = new Set();
@@ -161,6 +163,7 @@ function startPinningProxy(options = {}) {
         delete headers["proxy-authorization"];
         delete headers["proxy-connection"];
         let setupTimer = null;
+        let responseTimer = null;
         upstream = http.request(
           {
             host: address,
@@ -172,6 +175,8 @@ function startPinningProxy(options = {}) {
           (upstreamResponse) => {
             if (setupTimer) clearTimeout(setupTimer);
             res.writeHead(upstreamResponse.statusCode || 502, upstreamResponse.headers);
+            upstreamResponse.on("end", () => clearTimeout(responseTimer));
+            upstreamResponse.on("close", () => clearTimeout(responseTimer));
             upstreamResponse.pipe(res);
           },
         );
@@ -182,6 +187,12 @@ function startPinningProxy(options = {}) {
         setupTimer = deadline(upstreamTimeoutMs, () => {
           if (upstream) upstream.destroy(new Error("connect timeout"));
         });
+        // An inactivity timeout is not a total budget: a server that sends a
+        // byte just inside the interval keeps the socket alive forever. This
+        // absolute deadline bounds headers plus the whole body.
+        responseTimer = deadline(requestMaxMs, () => {
+          if (upstream) upstream.destroy(new Error("response deadline"));
+        });
         upstream.on("socket", (socket) => {
           if (!socket.connecting) clearTimeout(setupTimer);
           else socket.once("connect", () => clearTimeout(setupTimer));
@@ -189,14 +200,17 @@ function startPinningProxy(options = {}) {
         upstream.setTimeout(upstreamTimeoutMs, () => upstream.destroy());
         upstream.on("error", () => {
           clearTimeout(setupTimer);
+          clearTimeout(responseTimer);
           if (!res.headersSent) res.writeHead(502);
           res.end("upstream failed");
         });
         upstream.on("close", () => {
           clearTimeout(setupTimer);
+          clearTimeout(responseTimer);
           finish();
         });
         res.on("close", () => {
+          clearTimeout(responseTimer);
           if (upstream) upstream.destroy();
           finish();
         });

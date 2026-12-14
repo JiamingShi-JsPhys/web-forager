@@ -359,3 +359,40 @@ test("a CONNECT handshake gets its own deadline", async () => {
     await proxy.close();
   }
 });
+
+test("a trickling HTTP response is bounded by an absolute deadline", async () => {
+  const target = http.createServer((req, res) => {
+    res.writeHead(200, { "Content-Type": "text/plain" });
+    const ticker = setInterval(() => res.write("x"), 30);
+    res.on("close", () => clearInterval(ticker));
+  });
+  const targetPort = await listen(target);
+  const proxy = await startPinningProxy({
+    allowPrivate: true,
+    allowedPorts: null,
+    upstreamTimeoutMs: 5000,
+    requestMaxMs: 200,
+  });
+  const started = Date.now();
+  try {
+    await new Promise((resolve) => {
+      const socket = net.connect(proxy.port, "127.0.0.1", () => {
+        socket.write(
+          `GET http://127.0.0.1:${targetPort}/ HTTP/1.1\r\n` +
+            `Host: 127.0.0.1:${targetPort}\r\nConnection: close\r\n\r\n`,
+        );
+      });
+      socket.resume();
+      socket.on("close", resolve);
+      socket.on("error", resolve);
+      setTimeout(() => {
+        socket.destroy();
+        resolve();
+      }, 3000).unref();
+    });
+    assert.ok(Date.now() - started < 2500, "the response was cut off");
+  } finally {
+    await proxy.close();
+    target.close();
+  }
+});

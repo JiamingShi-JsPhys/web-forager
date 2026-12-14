@@ -1,5 +1,30 @@
 # Changelog
 
+## 1.3.4-beta.12 — 2026-12-14
+
+### Fixed (Python pinning state)
+
+- **A nested robots.txt fetch no longer clears the outer pin.** `_guarded_request()` saves the thread-local pin map and expected-host set before a hop and restores them in `finally`. A cold-cache `robots.txt` lookup inside `before_request` runs its own guarded request; when it returns, the outer target's verified pin is still present. A test performs a cross-origin 302 whose redirect target has no cached robots policy, with a `getaddrinfo` trap that fails the test if the target is resolved a second time.
+- **Pin keys use the hostname form urllib3 actually looks up.** Trailing dots are stripped as urllib3's `host` getter does, Unicode is IDNA-encoded with the same `idna.encode(..., uts46=True)` call requests uses, case is folded and IPv6 brackets are removed. `example.com.`, `EXAMPLE.COM`, and a Unicode name versus its punycode form now share one key. Real `requests.Session` tests cover a trailing-dot URL and a Unicode URL with a resolution trap.
+- **A pin miss for an expected host fails closed.** The pin state now records which hosts must be pinned; when urllib3 asks for a connection to such a host and no pin matches, `PinningUnavailable` is raised instead of falling back to the original `_new_conn()`.
+- The 19 DNS-pinning tests pass with the official urllib3 1.26.20, 2.4.0 and 2.6.3 wheels as well as the 2.24 build in this environment.
+
+### Fixed (browser egress proxy)
+
+- **HTTP responses have an absolute total deadline.** `requestMaxMs` (default 120 s) bounds headers plus the whole body, in addition to the handshake and socket-idle timeouts; a server that trickles a byte just inside the idle interval no longer holds a concurrency slot indefinitely. A test sends a byte every 30 ms with a 5 s idle timeout and asserts the connection is cut off.
+
+### Measured
+
+- 680 collected Python tests (677 passed, 3 skipped), 148 browser tests (145 passed; the 3 real-Chromium tests skip when Playwright is absent), real Chromium 3/3, and the frozen 268-entry corpus 268/268 with the same gate matrix: `mark` 220/220 malicious delivered, `strict` 98/220, `paranoid` 0/220.
+
+### Still residual
+
+- **The Python MCP watchdog timeout is an answer, not cancellation.**
+- **CDP attach remains unpinned and unsafe by explicit opt-in;** WebRTC UDP isolation needs an OS/container egress policy.
+- **A proxied request's target address is chosen by the proxy,** not pinned by this process; the record warns about it.
+- **Unrelated explicit ACEs already inside an existing profile's files are not enumerated.**
+- `color: var(--x)`, cross-origin CSS, images, PDF Form XObject and screenshot content remain text-screen boundaries.
+
 ## 1.3.4-beta.11 — 2026-12-14
 
 ### Fixed (Python DNS pinning)
