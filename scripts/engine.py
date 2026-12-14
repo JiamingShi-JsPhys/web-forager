@@ -35,7 +35,10 @@ import json
 import os
 import random
 import re
+import secrets
+import shutil
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -54,7 +57,7 @@ from bs4.element import NavigableString, Tag
 
 from . import delivery, untrusted
 
-__version__ = "1.3.4-beta.13"
+__version__ = "1.3.4-beta.14"
 
 DEFAULT_USER_AGENT = (
     f"WebForager/{__version__} (Information Gathering; "
@@ -4952,26 +4955,91 @@ def extract_metadata(html: str, url: Optional[str] = None) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def render_html(url: str, config: FetchConfig) -> str:
-    """Render a page with Playwright/Chromium (optional dependency).
+def _render_proxy_cli() -> Path:
+    return Path(__file__).resolve().parent.parent / "browser" / "lib" / "pinning-proxy-cli.js"
 
-    The Python Playwright path has no pinning proxy: it checks the URL, then
-    Chromium resolves the name again. An automatic render can therefore be
-    triggered by a page and escape the HTTP pin. Until it is routed through a
-    proxy, it stays off unless the operator explicitly opted in or asked for
-    ``--render always``; the browser mode is the pinned way to render.
+
+def _start_render_proxy(config: FetchConfig) -> tuple[Any, int, str]:
+    """Start the Node pinning proxy used by the Python render path."""
+
+    node = shutil.which("node")
+    if not node:
+        raise RenderUnavailable(
+            "pinned dynamic rendering needs Node.js 18+ and the bundled "
+            "pinning proxy; install Node or use browser mode (page-read)"
+        )
+    cli = _render_proxy_cli()
+    if not cli.exists():
+        raise RenderUnavailable(f"the render proxy is missing: {cli}")
+    token = secrets.token_hex(16)
+    env = dict(os.environ)
+    env["WEB_FORAGER_PROXY_TOKEN"] = token
+    if config.allow_private:
+        env["WEB_FORAGER_ALLOW_PRIVATE"] = "1"
+    else:
+        env.pop("WEB_FORAGER_ALLOW_PRIVATE", None)
+    process = subprocess.Popen(
+        [node, str(cli)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        env=env,
+        close_fds=True,
+    )
+    box: dict[str, Any] = {}
+
+    def read_line() -> None:
+        try:
+            box["line"] = process.stdout.readline() if process.stdout else ""
+        except Exception:
+            box["line"] = ""
+
+    reader = threading.Thread(target=read_line, daemon=True)
+    reader.start()
+    reader.join(10.0)
+    line = str(box.get("line") or "").strip()
+    if not line:
+        _stop_render_proxy(process)
+        raise RenderUnavailable("the render pinning proxy did not start")
+    try:
+        info = json.loads(line)
+        port = int(info["port"])
+    except Exception as exc:
+        _stop_render_proxy(process)
+        raise RenderUnavailable("the render pinning proxy returned an invalid handshake") from exc
+    return process, port, token
+
+
+def _stop_render_proxy(process: Any) -> None:
+    if process is None:
+        return
+    try:
+        if process.stdin:
+            process.stdin.close()
+    except Exception:
+        pass
+    try:
+        process.terminate()
+    except Exception:
+        pass
+    try:
+        process.wait(timeout=5)
+    except Exception:
+        try:
+            process.kill()
+        except Exception:
+            pass
+
+
+def render_html(url: str, config: FetchConfig) -> str:
+    """Render a page with Playwright/Chromium through the pinning proxy.
+
+    The proxy resolves and checks each HTTP/CONNECT hop and connects to that
+    IP; Chromium is launched with it so a rebinding resolver cannot redirect a
+    rendered page or its subresources to loopback or metadata.
     """
 
-    if (
-        config.render != "always"
-        and not config.allow_private
-        and os.environ.get("WEB_FORAGER_ALLOW_UNPINNED_RENDER") != "1"
-    ):
-        raise RenderUnavailable(
-            "dynamic rendering is disabled: the Python Playwright path cannot "
-            "pin Chromium's DNS. Use browser mode (page-read) or set "
-            "WEB_FORAGER_ALLOW_UNPINNED_RENDER=1 to accept that residual."
-        )
     assert_public_url(url, allow_private=config.allow_private)
     try:
         from playwright.sync_api import sync_playwright  # type: ignore
@@ -4987,9 +5055,19 @@ def render_html(url: str, config: FetchConfig) -> str:
         ) from exc
 
     timeout_ms = max(5_000, int(config.timeout * 1000))
+    proxy_process: Any = None
     try:
+        proxy_process, proxy_port, proxy_token = _start_render_proxy(config)
         with sync_playwright() as playwright:
-            browser = playwright.chromium.launch(headless=True)
+            browser = playwright.chromium.launch(
+                headless=True,
+                proxy={
+                    "server": f"http://127.0.0.1:{proxy_port}",
+                    "username": "wf",
+                    "password": proxy_token,
+                },
+                args=["--proxy-bypass-list=<-loopback>", "--disable-quic"],
+            )
             try:
                 context = browser.new_context(user_agent=config.user_agent)
 
@@ -5049,6 +5127,8 @@ def render_html(url: str, config: FetchConfig) -> str:
         raise
     except Exception as exc:
         raise RenderUnavailable(f"Playwright rendering failed: {exc}") from exc
+    finally:
+        _stop_render_proxy(proxy_process)
 
 
 # ---------------------------------------------------------------------------

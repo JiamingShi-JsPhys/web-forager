@@ -56,7 +56,7 @@ node browser/run.js --playbook page-read --url "https://example.org/post" --agen
 
 公众号是 HTTP 模式唯一走不完的一类：`mp.weixin.qq.com` 在 robots.txt 里禁止 `/s`，即使加 `--robots-policy warn`，文章 URL 也会返回「环境异常」或跳转到验证码页，而不是正文；HTTP 记录会写成 `verification_required`（退出码 9），不会把错误页当成内容交出去。B 站视频页同样会检查：遇到 `验证码_哔哩哔哩` 拦截页时返回 `verification_required`（退出码 9），不会交出一条标题为空、统计为空的假记录。`wechat-dig` 在真实浏览器配置里打开同一个 URL：该配置已通过微信校验时能读到正文，没通过时报告 `blocked`，不会去解验证码。
 
-装好 `playwright` 与它的 Chromium 后，自带的桥会被自动启用；`--bridge` 或 `WEB_FORAGER_BRIDGE` 用于指向别处的桥。命令按空白拆分后直接启动，不经过 shell——路径含空格时加引号，参数照常写；管道、`&&` 与重定向不会被解释。`WEB_FORAGER_BROWSER_HEADFUL=1` 显示窗口；`WEB_FORAGER_BROWSER_PROFILE=/path` 复用持久化配置目录（`extension` 后端的登录态正是靠它保留）；`WEB_FORAGER_BROWSER_CDP=http://127.0.0.1:9222` 接管你已有的浏览器（`cdp`），而这不是私网隔离边界：需要 `WEB_FORAGER_BROWSER_ALLOW_UNSAFE_CDP=1`，且 `WEB_FORAGER_BROWSER_STRICT_ISOLATION=1` 会直接拒绝接管，并审计复用 profile 中是否仍授权给其他身份。自启动浏览器使用带认证的本地 pinning 代理；目标端口默认 80/443，可用 `WEB_FORAGER_BROWSER_ALLOWED_PORTS` 扩展。HTTP 上游有 30 秒建连超时和 120 秒响应总时限；CONNECT 隧道空闲 120 秒断开、最长存活 10 分钟。配置文件目录无法收紧 ACL 时默认失败；`WEB_FORAGER_BROWSER_ALLOW_UNRESTRICTED_PROFILE=1` 是不支持 DACL 的卷上的显式豁免。只按路径写 storage state 的旧桥会被拒绝，除非设置 `WEB_FORAGER_BROWSER_ALLOW_PATH_STATE=1`。桥通过可选的 `describe` 调用声明自己实现了什么；不实现 `describe` 的桥会被标记为 `declared: false`，所有能力一律为 false。
+装好 `playwright` 与它的 Chromium 后，自带的桥会被自动启用；`--bridge` 或 `WEB_FORAGER_BRIDGE` 用于指向别处的桥。命令按空白拆分后直接启动，不经过 shell——路径含空格时加引号，参数照常写；管道、`&&` 与重定向不会被解释。`WEB_FORAGER_BROWSER_HEADFUL=1` 显示窗口；`WEB_FORAGER_BROWSER_PROFILE=/path` 复用持久化配置目录（`extension` 后端的登录态正是靠它保留）；`WEB_FORAGER_BROWSER_CDP=http://127.0.0.1:9222` 接管你已有的浏览器（`cdp`），而这不是私网隔离边界：需要 `WEB_FORAGER_BROWSER_ALLOW_UNSAFE_CDP=1`，且 `WEB_FORAGER_BROWSER_STRICT_ISOLATION=1` 会直接拒绝接管，并审计复用 profile 中是否仍授权给其他身份。自启动浏览器使用带认证的本地 pinning 代理；目标端口默认 80/443，可用 `WEB_FORAGER_BROWSER_ALLOWED_PORTS` 扩展。HTTP 上游有 30 秒建连超时和 120 秒响应总时限；CONNECT 隧道空闲 120 秒断开、最长存活 10 分钟；DNS 同时最多 16 个查询，同 host 查询共享。配置文件目录无法收紧 ACL 时默认失败；`WEB_FORAGER_BROWSER_ALLOW_UNRESTRICTED_PROFILE=1` 是不支持 DACL 的卷上的显式豁免。复用已有 profile 时默认审计凭据文件上其他身份的 ACE，发现即拒绝启动，除非设置 `WEB_FORAGER_BROWSER_ALLOW_UNSAFE_PROFILE=1`；严格隔离模式连新建 profile 也审计。只按路径写 storage state 的旧桥会被拒绝，除非设置 `WEB_FORAGER_BROWSER_ALLOW_PATH_STATE=1`。桥通过可选的 `describe` 调用声明自己实现了什么；不实现 `describe` 的桥会被标记为 `declared: false`，所有能力一律为 false。
 
 登录一次的做法：运行 `python browser/launch_chrome.py`（默认使用 `~/.web-forager/browser/profile`，**CDP 默认关闭**；加 `--cdp` 才开启一个环回 CDP 端口，默认随机、`--port 9222` 可固定）。不加 `--cdp` 时，用默认后端运行浏览器即可复用该配置；加了 `--cdp` 才需要给剧本加 `--backend cdp`。CDP 本身没有认证：端口只留在本机，用完关闭浏览器。`--storage-state FILE` 在运行前载入 Playwright 状态文件；`--save-storage-state FILE` 在运行后写出，POSIX 权限为 `0600`，Windows 在写入内容之前先给临时文件套上仅属主的精确 DACL；路径落在 `--root` 内会被拒绝。这个文件包含 Cookie 与登录态：按凭据对待，不要提交进 git，也不要复制到共享机器。
 
@@ -77,7 +77,7 @@ python run.py --action find --site the-decoder.com --query "OpenAI watermark" --
 python run.py --action feed --url https://the-decoder.com/ --num-results 10
 ```
 
-`find` 尝试站点自带的搜索地址（`/?s=`、`/search?q=` 等四种），按查询词给页面链接排序并抓取最相关的几篇。`feed` 从页面的 `<link rel=alternate>` 发现 RSS/Atom 并读取。`doctor --probe` 对每个引擎各问一次，报告当前网络下哪些可用；`doctor` 还会显示正在使用的代理（凭据已抹去）。请求会遵循 `HTTPS_PROXY` / `ALL_PROXY`，`--proxy URL` 可为一次运行覆盖它们；`WEB_FORAGER_NO_ENV_PROXY=1` 会忽略环境代理（以及 requests 的其它环境配置），适用于该代理不在操作员网络边界内的情况。`--render auto` 在未设置 `WEB_FORAGER_ALLOW_UNPINNED_RENDER=1` 时不会启动 Chromium，因为该 Playwright 路径无法钉扎 Chromium 的 DNS；`--render always` 是命令行的显式开启方式，MCP 服务在未设置该环境变量时保持 `render: never`。直连请求在每一跳重定向解析一次、检查全部答案，并把检查过的 IP 钉给 socket，同时 Host、TLS SNI 与证书校验仍用原域名；当前 urllib3 无法钉扎时直接失败。走代理的请求仍会做地址检查，但目标地址由代理解析，记录会警告这一点。
+`find` 尝试站点自带的搜索地址（`/?s=`、`/search?q=` 等四种），按查询词给页面链接排序并抓取最相关的几篇。`feed` 从页面的 `<link rel=alternate>` 发现 RSS/Atom 并读取。`doctor --probe` 对每个引擎各问一次，报告当前网络下哪些可用；`doctor` 还会显示正在使用的代理（凭据已抹去）。请求会遵循 `HTTPS_PROXY` / `ALL_PROXY`，`--proxy URL` 可为一次运行覆盖它们；`WEB_FORAGER_NO_ENV_PROXY=1` 会忽略环境代理（以及 requests 的其它环境配置），适用于该代理不在操作员网络边界内的情况。Python 渲染会启动自带的 Node pinning 代理并让 Chromium 使用它，因此 `--render auto/always` 与浏览器模式使用同一套“先检查再连接”的出网路径；需要 Node.js 18+，缺少 Node 时渲染不可用（自动渲染会退回 HTTP 正文并给出警告）。直连请求在每一跳重定向解析一次、检查全部答案，并把检查过的 IP 钉给 socket，同时 Host、TLS SNI 与证书校验仍用原域名；当前 urllib3 无法钉扎时直接失败。走代理的请求仍会做地址检查，但目标地址由代理解析，记录会警告这一点。
 
 ---
 
@@ -277,7 +277,7 @@ python run.py --action scholar --source doi --query 10.1234/example.2025.0001
 
 `--agent` 保留这些退出码，并在 stdout 输出 `{"ok":false,"error":{"code","message","hint"}}` 信封。`doctor` 逐项报告依赖的版本或安装命令；缺 Playwright 返回退出码 6，缺 `pypdf` 返回退出码 7。
 
-每个联网动作都有 wall-clock 预算：`fetch` 60 秒、`research` 150 秒、`surf` 180 秒、`bili` 90 秒，其余类推。用 `--budget 秒数` 修改，`--budget 0` 关闭。预算耗尽时返回带 `budget_exhausted: true` 的部分结果，而不是挂住；如果连操作系统的 DNS 都卡住，最后的保底定时器会在「预算 + 10 秒」停止进程并返回退出码 11。MCP 调用使用 `WEB_FORAGER_TOOL_BUDGET`（默认 150 秒），超过 `WEB_FORAGER_TOOL_TIMEOUT`（默认 180 秒）的调用由服务器直接答复 `tool_timeout`，不会阻塞后续请求。
+每个联网动作都有 wall-clock 预算：`fetch` 60 秒、`research` 150 秒、`surf` 180 秒、`bili` 90 秒，其余类推。用 `--budget 秒数` 修改，`--budget 0` 关闭。预算耗尽时返回带 `budget_exhausted: true` 的部分结果，而不是挂住；如果连操作系统的 DNS 都卡住，最后的保底定时器会在「预算 + 10 秒」停止进程并返回退出码 11。MCP 调用使用 `WEB_FORAGER_TOOL_BUDGET`（默认 150 秒），超过 `WEB_FORAGER_TOOL_TIMEOUT`（默认 180 秒）的调用由服务器终止并答复 `tool_timeout`，不会阻塞后续请求（`WEB_FORAGER_MCP_WORKER=thread` 保留有上限的线程回退）。
 
 ---
 
@@ -355,7 +355,7 @@ python -m pytest tests -q
 npm run test:browser
 ```
 
-共 **695 个 Python 测试**（692 通过、3 跳过）加 **156 个浏览器测试**（151 通过、5 跳过），全部离线运行。跳过的是可选后端与真实浏览器两类用例。
+共 **695 个 Python 测试**（692 通过、3 跳过）加 **157 个浏览器测试**（152 通过、5 跳过），全部离线运行。跳过的是可选后端与真实浏览器两类用例。
 
 真实 Chromium 的出网钉扎检查是可选项，需要 Playwright 1.48+ 与它的 Chromium：
 

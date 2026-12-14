@@ -20,6 +20,7 @@ const DEFAULT_UPSTREAM_TIMEOUT_MS = 30_000;
 const DEFAULT_TUNNEL_IDLE_MS = 120_000;
 const DEFAULT_TUNNEL_MAX_MS = 600_000;
 const DEFAULT_REQUEST_MAX_MS = 120_000;
+const DEFAULT_DNS_INFLIGHT = 16;
 
 function connectTarget(raw) {
   const value = String(raw || "");
@@ -49,6 +50,7 @@ function startPinningProxy(options = {}) {
   const tunnelIdleMs = Number(options.tunnelIdleMs || DEFAULT_TUNNEL_IDLE_MS);
   const tunnelMaxMs = Number(options.tunnelMaxMs || DEFAULT_TUNNEL_MAX_MS);
   const requestMaxMs = Number(options.requestMaxMs || DEFAULT_REQUEST_MAX_MS);
+  const dnsInflightMax = Number(options.dnsInflightMax || DEFAULT_DNS_INFLIGHT);
 
   const sockets = new Set();
   const tunnels = new Set();
@@ -87,22 +89,48 @@ function startPinningProxy(options = {}) {
   }
 
   // DNS resolution and the TCP handshake both happen before any socket idle
-  // timeout can apply, so each gets its own absolute deadline.
+  // timeout can apply, so each gets its own absolute deadline.  dns.lookup()
+  // runs on libuv's threadpool and cannot be cancelled, so a caller timeout
+  // must not release the resolver slot: the slot is held until the underlying
+  // lookup settles, and dnsInflightMax caps how many can pile up.  In-flight
+  // lookups for the same host share one promise.
+  let dnsActive = 0;
+  const dnsPending = new Map();
+
   function resolveWithDeadline(host, port) {
-    return new Promise((resolve, reject) => {
+    const key = `${String(host).toLowerCase()}:${port}`;
+    const existing = dnsPending.get(key);
+    if (existing) return existing;
+    if (dnsActive >= dnsInflightMax) {
+      return Promise.reject(new Error("dns inflight limit reached"));
+    }
+    dnsActive += 1;
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      dnsActive -= 1;
+      dnsPending.delete(key);
+    };
+    const promise = new Promise((resolve, reject) => {
       const timer = deadline(upstreamTimeoutMs, () =>
         reject(new Error("resolution timeout")),
       );
-      resolver(host, port, { allowPrivate })
+      Promise.resolve()
+        .then(() => resolver(host, port, { allowPrivate }))
         .then((address) => {
           clearTimeout(timer);
+          release();
           resolve(address);
         })
         .catch((error) => {
           clearTimeout(timer);
+          release();
           reject(error);
         });
     });
+    dnsPending.set(key, promise);
+    return promise;
   }
 
   const server = http.createServer((req, res) => {

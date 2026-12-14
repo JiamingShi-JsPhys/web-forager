@@ -491,22 +491,130 @@ def _tool_error_result(
     )
 
 
-def _handle_with_budget(request: dict[str, Any]) -> Optional[dict[str, Any]]:
-    """Run one request, abandoning a tool call that outlives the watchdog.
+def _worker_mode() -> str:
+    """`process` (default) can really terminate a stuck call; `thread` is a
+    compatibility path and the only mode in which a stuck call survives."""
 
-    ``handle_request`` is synchronous; one search that never returns would hold
-    the stdin loop and every later request behind it.  The worker writes into a
-    box that only the main loop reads, so stdout keeps a single writer and
-    responses stay ordered.
+    raw = os.environ.get("WEB_FORAGER_MCP_WORKER", "").strip().lower()
+    return raw if raw in ("process", "thread") else "process"
 
-    A timed-out worker is abandoned, not killed; ``_TOOL_SLOTS`` caps how many
-    abandoned workers may still be running.  When the cap is reached the call
-    is refused with ``tool_busy`` rather than starting another thread.
-    """
 
-    timeout = _tool_timeout()
-    if timeout <= 0 or request.get("method") != "tools/call":
-        return handle_request(request)
+_TOOL_STATE_KEYS = (
+    "_SESSION_CALLS",
+    "_EMPTY_SEARCHES",
+    "_NO_ANSWER",
+    "_SESSION_BUDGET",
+    "_LAST_RESEARCH_QUERY",
+)
+
+
+def _capture_tool_state() -> dict[str, Any]:
+    state: dict[str, Any] = {}
+    for key in _TOOL_STATE_KEYS:
+        value = globals().get(key)
+        state[key] = dict(value) if isinstance(value, dict) else value
+    return state
+
+
+def _apply_tool_state(state: Optional[dict[str, Any]]) -> None:
+    for key, value in (state or {}).items():
+        if key in _TOOL_STATE_KEYS:
+            globals()[key] = value
+
+
+_TOOL_WORKER: Any = None
+_TOOL_WORKER_LOCK = threading.Lock()
+
+
+def _stop_tool_worker() -> None:
+    global _TOOL_WORKER
+    workspace = _TOOL_WORKER
+    _TOOL_WORKER = None
+    if not workspace:
+        return
+    process, connection = workspace
+    try:
+        connection.close()
+    except OSError:
+        pass
+    try:
+        process.terminate()
+    except Exception:
+        pass
+    try:
+        process.join(5.0)
+    except Exception:
+        pass
+    if process.is_alive():
+        try:
+            process.kill()
+        except Exception:
+            pass
+        try:
+            process.join(1.0)
+        except Exception:
+            pass
+    try:
+        process.close()
+    except Exception:
+        pass
+
+
+def _run_tool_child(connection: Any) -> None:
+    """Long-lived child: run tool calls until the pipe closes."""
+
+    while True:
+        try:
+            request, state = connection.recv()
+        except (EOFError, OSError):
+            break
+        _apply_tool_state(state)
+        delay = 0.0
+        try:
+            delay = float(os.environ.get("WEB_FORAGER_TEST_CHILD_SLEEP", "0") or 0)
+        except ValueError:
+            delay = 0.0
+        if delay > 0:
+            time.sleep(delay)
+        try:
+            response = handle_request(request)
+        except BaseException as exc:  # a worker must never kill the server
+            response = _error(
+                request.get("id"), -32603, f"internal error: {exc.__class__.__name__}"
+            )
+        try:
+            connection.send((response, _capture_tool_state()))
+        except (BrokenPipeError, OSError):
+            break
+    try:
+        connection.close()
+    except OSError:
+        pass
+
+
+def _ensure_tool_worker(context: Any) -> Any:
+    global _TOOL_WORKER
+    if _TOOL_WORKER is not None and _TOOL_WORKER[0].is_alive():
+        return _TOOL_WORKER
+    _stop_tool_worker()
+    parent_connection, child_connection = context.Pipe()
+    process = context.Process(
+        target=_run_tool_child, args=(child_connection,), daemon=True
+    )
+    try:
+        process.start()
+    except BaseException:
+        child_connection.close()
+        parent_connection.close()
+        raise
+    child_connection.close()
+    _TOOL_WORKER = (process, parent_connection)
+    return _TOOL_WORKER
+
+
+def _handle_in_thread(
+    request: dict[str, Any], timeout: float
+) -> Optional[dict[str, Any]]:
     if not _TOOL_SLOTS.acquire(blocking=False):
         return _tool_error_result(
             request,
@@ -542,6 +650,70 @@ def _handle_with_budget(request: dict[str, Any]) -> Optional[dict[str, Any]]:
             "narrow the query, lower max_pages/focus, or raise WEB_FORAGER_TOOL_TIMEOUT",
         )
     return box.get("response")
+
+
+def _handle_in_process(
+    request: dict[str, Any], timeout: float
+) -> Optional[dict[str, Any]]:
+    """Run a tool call in a reusable child process; terminate on timeout.
+
+    The child is reused while calls complete, so the import cost is paid once.
+    A timed-out call terminates the child, which really stops the network work;
+    the next call starts a fresh worker with the last successful guidance
+    state.  ``tool_timeout`` is therefore a cancellation, not a promise.
+    """
+
+    import multiprocessing
+
+    context = multiprocessing.get_context("fork" if os.name != "nt" else "spawn")
+    with _TOOL_WORKER_LOCK:
+        try:
+            process, connection = _ensure_tool_worker(context)
+            connection.send((request, _capture_tool_state()))
+        except Exception as exc:
+            _stop_tool_worker()
+            return _error(
+                request.get("id"),
+                -32603,
+                f"could not start the tool worker: {exc.__class__.__name__}",
+            )
+        if connection.poll(timeout):
+            try:
+                response, state = connection.recv()
+            except (EOFError, OSError):
+                response, state = None, None
+            _apply_tool_state(state)
+            if response is not None:
+                return response
+            _stop_tool_worker()
+            return _error(
+                request.get("id"), -32603, "the tool worker exited without a response"
+            )
+        _stop_tool_worker()
+        return _tool_error_result(
+            request,
+            "tool_timeout",
+            f"the tool call exceeded its {timeout:g}s wall-clock budget and was terminated",
+            "narrow the query, lower max_pages/focus, or raise WEB_FORAGER_TOOL_TIMEOUT",
+        )
+
+
+def _handle_with_budget(request: dict[str, Any]) -> Optional[dict[str, Any]]:
+    """Run one request, terminating a tool call that outlives the watchdog.
+
+    ``handle_request`` is synchronous; one search that never returns would hold
+    the stdin loop and every later request behind it.  In process mode the call
+    runs in a child that is terminated on timeout, so the network work really
+    stops; thread mode is a compatibility fallback that only bounds the number
+    of abandoned workers.
+    """
+
+    timeout = _tool_timeout()
+    if timeout <= 0 or request.get("method") != "tools/call":
+        return handle_request(request)
+    if _worker_mode() == "thread":
+        return _handle_in_thread(request, timeout)
+    return _handle_in_process(request, timeout)
 
 
 def _bounded_int(value: Any, default: int, low: int, high: int) -> int:
@@ -592,13 +764,6 @@ def _config(arguments: dict[str, Any]) -> engine.FetchConfig:
         accept_language=_operator_accept_language(arguments),
         verbose=False,
     )
-    if (
-        config.render in ("auto", "always")
-        and os.environ.get("WEB_FORAGER_ALLOW_UNPINNED_RENDER") != "1"
-    ):
-        # The agent surface never renders through the unpinned Python Chromium
-        # path; browser mode is the pinned renderer.
-        config.render = "never"
     config.validate()
     return config
 

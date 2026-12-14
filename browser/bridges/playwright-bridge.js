@@ -222,6 +222,7 @@ async function start() {
       // default; WEB_FORAGER_BROWSER_PROFILE=off gives the old throwaway browser.
       const profile = profilePath();
       if (profile) {
+        const profileExisted = fs.existsSync(profile);
         fs.mkdirSync(profile, { recursive: true, mode: 0o700 });
         if (!restrictPath(profile, { directory: true })) {
           if (process.env.WEB_FORAGER_BROWSER_ALLOW_UNRESTRICTED_PROFILE !== "1") {
@@ -235,13 +236,28 @@ async function start() {
             "playwright-bridge: browser profile permissions were not restricted\n",
           );
         }
-        if (process.env.WEB_FORAGER_BROWSER_STRICT_ISOLATION === "1") {
+        // A reused profile may still grant another local identity through an
+        // explicit ACE that `icacls /grant:r` does not remove. Audit it by
+        // default when the profile already existed; strict isolation audits
+        // every profile. The audit is limited to credential-bearing files.
+        if (
+          profileExisted ||
+          process.env.WEB_FORAGER_BROWSER_STRICT_ISOLATION === "1"
+        ) {
           const foreign = findForeignAces(profile);
           if (foreign.length) {
-            throw new Error(
-              "the browser profile has ACLs for another identity: " +
-                foreign.slice(0, 3).join(", "),
-            );
+            if (process.env.WEB_FORAGER_BROWSER_ALLOW_UNSAFE_PROFILE === "1") {
+              process.stderr.write(
+                "playwright-bridge: reusing a profile with another identity's ACLs\n",
+              );
+            } else {
+              throw new Error(
+                "the browser profile has ACLs for another identity: " +
+                  foreign.slice(0, 3).join(", ") +
+                  "; set WEB_FORAGER_BROWSER_ALLOW_UNSAFE_PROFILE=1 only if " +
+                  "you trust every identity listed",
+              );
+            }
           }
         }
         candidateContext = await playwright.chromium.launchPersistentContext(profile, {

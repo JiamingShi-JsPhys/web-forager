@@ -250,9 +250,53 @@ def test_render_fallback_can_be_switched_off(monkeypatch: pytest.MonkeyPatch) ->
     assert called["count"] == 0
 
 
-def test_dynamic_rendering_requires_an_explicit_opt_in(monkeypatch):
-    monkeypatch.delenv("WEB_FORAGER_ALLOW_UNPINNED_RENDER", raising=False)
-    with pytest.raises(engine.RenderUnavailable):
-        engine.render_html(
-            "https://example.org/", engine.FetchConfig(render="auto", allow_private=False)
+
+
+@pytest.mark.skipif(
+    __import__("shutil").which("node") is None, reason="node is required"
+)
+def test_the_render_proxy_pins_and_requires_auth():
+    import http.server
+    import threading
+
+    body = b"proxied-ok"
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802 - stdlib spelling
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    process = None
+    session = engine.requests.Session()
+    session.trust_env = False
+    try:
+        process, proxy_port, token = engine._start_render_proxy(
+            engine.FetchConfig(allow_private=True)
         )
+        url = f"http://127.0.0.1:{port}/"
+        allowed = session.get(
+            url,
+            proxies={"http": f"http://wf:{token}@127.0.0.1:{proxy_port}"},
+            timeout=5,
+        )
+        assert allowed.status_code == 200
+        assert allowed.content == body
+        denied = session.get(
+            url, proxies={"http": f"http://127.0.0.1:{proxy_port}"}, timeout=5
+        )
+        assert denied.status_code == 407
+    finally:
+        engine._stop_render_proxy(process)
+        session.close()
+        server.shutdown()
+        server.server_close()

@@ -396,3 +396,52 @@ test("a trickling HTTP response is bounded by an absolute deadline", async () =>
     target.close();
   }
 });
+
+test("DNS in-flight lookups are bounded and deduplicated", async () => {
+  let calls = 0;
+  const pending = [];
+  const target = await startTarget((req, res) => res.end("ok"));
+  const proxy = await startPinningProxy({
+    allowPrivate: true,
+    allowedPorts: null,
+    upstreamTimeoutMs: 50,
+    dnsInflightMax: 2,
+    resolve: () => {
+      calls += 1;
+      return new Promise((resolve) => pending.push(() => resolve("127.0.0.1")));
+    },
+  });
+  const via = (host) =>
+    new Promise((resolve, reject) => {
+      const request = http.request(
+        {
+          host: "127.0.0.1",
+          port: proxy.port,
+          path: `http://${host}:${target.port}/`,
+          headers: { host: `${host}:${target.port}` },
+        },
+        (response) => {
+          response.resume();
+          response.on("end", () => resolve(response.statusCode));
+        },
+      );
+      request.on("error", reject);
+      request.end();
+    });
+  try {
+    assert.equal(await via("h1.test"), 502);
+    assert.equal(await via("h1.test"), 502, "the in-flight lookup is shared");
+    assert.equal(calls, 1);
+    assert.equal(await via("h2.test"), 502);
+    assert.equal(calls, 2);
+    assert.equal(await via("h3.test"), 502, "the limit is enforced");
+    assert.equal(calls, 2, "no resolver call past the limit");
+    pending.forEach((resolve) => resolve());
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.equal(await via("h4.test"), 502);
+    assert.equal(calls, 3, "a slot was released when the lookup settled");
+  } finally {
+    await proxy.close();
+    target.server.close();
+  }
+});

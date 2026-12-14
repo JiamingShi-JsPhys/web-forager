@@ -191,8 +191,3 @@ def test_numeric_tool_arguments_are_clamped():
     assert config.search_pages == 5
 
 
-def test_mcp_never_uses_the_unpinned_renderer(monkeypatch):
-    monkeypatch.delenv("WEB_FORAGER_ALLOW_UNPINNED_RENDER", raising=False)
-    assert mcp_server._config({"render": "always"}).render == "never"
-    monkeypatch.setenv("WEB_FORAGER_ALLOW_UNPINNED_RENDER", "1")
-    assert mcp_server._config({"render": "always"}).render == "always"

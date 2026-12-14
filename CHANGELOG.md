@@ -1,5 +1,39 @@
 # Changelog
 
+## 1.3.4-beta.14 — 2026-12-14
+
+### Hardened (Python rendering)
+
+- **Python Playwright rendering now uses the pinning proxy.** `render_html()` starts `browser/lib/pinning-proxy-cli.js`, waits for its port/token handshake, launches Chromium with that authenticated proxy (`--proxy-bypass-list=<-loopback>`, QUIC off) and stops it afterwards. A rendering request and every subresource now connect to the IP the proxy checked; the route guard stays as a second layer. Node.js 18+ is required; without it rendering raises `RenderUnavailable` and an automatic render falls back to the HTTP body with a warning. A test starts the proxy, fetches a local page through it with and without the token, and asserts 200/407.
+
+### Fixed (MCP cancellation)
+
+- **A timed-out MCP tool call is terminated, not abandoned.** The Python server runs tool calls in a reusable child process (spawn on Windows, fork on POSIX). A call that exceeds `WEB_FORAGER_TOOL_TIMEOUT` terminates the child, so the network work actually stops; the next call starts a fresh worker with the last successful guidance state. The child is reused while calls complete, so the import cost is paid once. `WEB_FORAGER_MCP_WORKER=thread` keeps the old bounded-thread fallback for compatibility. A test makes the child sleep past the deadline and asserts the worker is gone; a probe confirms two sequential calls reuse the worker and keep `_SESSION_CALLS`.
+
+### Hardened (bilibili API)
+
+- **The Bili JSON helpers use a pinned request.** Browser-mode search used global `fetch` to `www.bilibili.com` and `api.bilibili.com`; it now resolves once, checks every answer and connects to that IP with the original Host/SNI, re-pinning each redirect. The fixed hosts made this low risk, but the last unpinned browser fetch is gone. A live smoke test returned two search items.
+
+### Hardened (browser proxy)
+
+- **DNS lookups are bounded independently of active requests.** `dns.lookup()` runs on libuv's threadpool and cannot be cancelled, so a caller timeout no longer frees the resolver slot. Up to 16 lookups may be in flight, the same host shares one promise, and a full pool refuses the next lookup instead of queueing it. A test holds two lookups open, asserts the third is refused without a resolver call, releases them and checks the slot returns.
+
+### Hardened (Windows profile)
+
+- **A reused profile is audited by default.** When the profile directory already existed, the bridge walks its credential files (`Cookies`, `Login Data`, `Local State`, `Web Data`, `History` and journals), allows AppContainer SIDs and checks the owner. A foreign ACE refuses the run unless `WEB_FORAGER_BROWSER_ALLOW_UNSAFE_PROFILE=1`; strict isolation also audits a new profile.
+
+### Measured
+
+- 695 collected Python tests (692 passed, 3 skipped), 157 browser tests (152 passed; 5 real-Chromium tests skip when Playwright is absent), real Chromium 5/5, and the frozen 268-entry corpus 268/268 with the same gate matrix: `mark` 220/220 malicious delivered, `strict` 98/220, `paranoid` 0/220.
+
+### Still residual
+
+- **The browser DNS pool bounds lookups but cannot cancel `dns.lookup()`.**
+- **A request through an external proxy is checked but the proxy chooses the target IP.**
+- **CDP attach and WebRTC UDP need OS/container egress control.**
+- **`WEB_FORAGER_MCP_WORKER=thread` keeps the bounded-thread fallback, which cannot cancel.**
+- `color: var(--x)`, cross-origin CSS, images, PDF Form XObject and screenshot content remain text-screen boundaries.
+
 ## 1.3.4-beta.13 — 2026-12-14
 
 ### Fixed (Python SSRF guard)
@@ -20,7 +54,7 @@
 
 - **`robots.txt` is fetched from the checked IP.** Browser mode used to resolve the name once in `netguard`, then hand the URL to `http.get`, which resolved it again; a rebinding resolver could send the robots request to loopback or metadata and leak the HTTP status. The request now connects to the `resolvePublicAddress()` answer with the original `Host` and TLS `servername`, and re-pins every redirect. A test uses a hostname that does not resolve at all and still reaches the fixture through the pinned IP.
 - **IPv6 site-local `fec0::/10` is blocked**, and `isBlockedIp()` canonicalizes uncompressed and IPv4-mapped spellings before its prefix checks, so `0:0:0:0:0:0:0:1` and `fec0:0:0:0:0:0:0:1` are refused without relying on URL normalization. Python adds the same range and `is_site_local`.
-- **The strict-isolation profile audit is scoped to credential files.** It now checks `Cookies`, `Login Data`, `Local State`, `Web Data`, `History` and their journals, allows AppContainer SIDs (`S-1-15-*`), and checks the owner SID. Chromium's sandbox ACEs on cache and log files no longer make every used profile fail; the real profile on this machine passes, while a `Users` ACE on `Cookies` is still refused.
+- **The strict-isolation profile audit is scoped to credential files.** It checks `Cookies`, `Login Data`, `Local State`, `Web Data`, `History` and their journals, allows AppContainer SIDs (`S-1-15-*`), and checks the owner SID. Chromium's sandbox ACEs on cache and log files no longer make every used profile fail; a `Users` ACE on `Cookies` is still refused.
 - **`browser_run` is bounded to two concurrent runs.** A looping client gets `tool_busy` instead of spawning an unbounded CLI -> bridge -> Chromium chain.
 - **Session temp files use a random name and `wx`/0600**, matching the storage-state pattern; `launch_chrome.py` applies an owner-only `icacls` ACL to the sign-in profile on Windows.
 - **The bridge itself only opens http(s).** `goto()` validates the scheme before `start()`, so a caller that bypasses the playbooks cannot turn the bridge into a `file://` reader. A real-Chromium test spawns the bridge and asserts a `file://` navigation is refused.

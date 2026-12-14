@@ -2,30 +2,51 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const https = require("node:https");
+const { EventEmitter } = require("node:events");
 
+const netguard = require("../lib/netguard");
 const { searchVideos, stripTags } = require("../lib/bili-api");
 
-function withFetch(stub, body) {
-  const saved = global.fetch;
+function withPinned(responder, body) {
+  const savedRequest = https.request;
+  const savedResolve = netguard.resolvePublicAddress;
+  netguard.resolvePublicAddress = async () => "93.184.216.34";
+  https.request = (options, callback) => {
+    const request = new EventEmitter();
+    request.setTimeout = () => request;
+    request.destroy = (error) => request.emit("error", error);
+    request.end = () => {
+      const answer = responder(options) || {};
+      const response = new EventEmitter();
+      response.statusCode = answer.status || 200;
+      response.headers = answer.headers || {};
+      callback(response);
+      process.nextTick(() => {
+        if (answer.body) response.emit("data", Buffer.from(answer.body));
+        response.emit("end");
+      });
+    };
+    return request;
+  };
   const savedEnv = process.env.WEB_FORAGER_BILI_API;
   delete process.env.WEB_FORAGER_BILI_API;
-  global.fetch = stub;
   return Promise.resolve()
     .then(body)
     .finally(() => {
-      global.fetch = saved;
+      https.request = savedRequest;
+      netguard.resolvePublicAddress = savedResolve;
       if (savedEnv === undefined) delete process.env.WEB_FORAGER_BILI_API;
       else process.env.WEB_FORAGER_BILI_API = savedEnv;
     });
 }
 
 test("searchVideos maps titles, urls and bvids", () =>
-  withFetch(
-    async (url) => {
-      if (String(url).includes("api.bilibili.com")) {
+  withPinned(
+    (options) => {
+      if (String(options.headers.Host).includes("api.bilibili.com")) {
         return {
-          ok: true,
-          json: async () => ({
+          body: JSON.stringify({
             code: 0,
             data: {
               result: [
@@ -43,7 +64,7 @@ test("searchVideos maps titles, urls and bvids", () =>
           }),
         };
       }
-      return { ok: true, headers: new Map(), json: async () => ({}) };
+      return {};
     },
     async () => {
       const items = await searchVideos("张三", 5);
@@ -56,12 +77,12 @@ test("searchVideos maps titles, urls and bvids", () =>
   ));
 
 test("searchVideos refuses a non-zero API code", () =>
-  withFetch(
-    async (url) => {
-      if (String(url).includes("api.bilibili.com")) {
-        return { ok: true, json: async () => ({ code: -412, message: "请求被拦截" }) };
+  withPinned(
+    (options) => {
+      if (String(options.headers.Host).includes("api.bilibili.com")) {
+        return { body: JSON.stringify({ code: -412, message: "请求被拦截" }) };
       }
-      return { ok: true, headers: new Map(), json: async () => ({}) };
+      return {};
     },
     async () => {
       await assert.rejects(() => searchVideos("test", 3), /code -412/);
@@ -81,23 +102,19 @@ test("searchVideos stays out of the way when disabled", async () => {
 
 test("the buvid3 cookie is sent but never appears in the result", () => {
   let apiCookie = "";
-  return withFetch(
-    async (url, options) => {
-      const headers = (options && options.headers) || {};
-      if (String(url).includes("api.bilibili.com")) {
-        apiCookie = headers.cookie || "";
+  return withPinned(
+    (options) => {
+      if (String(options.headers.Host).includes("api.bilibili.com")) {
+        apiCookie = options.headers.cookie || "";
         return {
-          ok: true,
-          json: async () => ({
+          body: JSON.stringify({
             code: 0,
             data: { result: [{ title: "t", bvid: "BV1", arcurl: "https://b/x" }] },
           }),
         };
       }
       return {
-        ok: true,
-        headers: { getSetCookie: () => ["buvid3=SECRETVALUE; Path=/; HttpOnly"] },
-        json: async () => ({}),
+        headers: { "set-cookie": ["buvid3=SECRETVALUE; Path=/; HttpOnly"] },
       };
     },
     async () => {

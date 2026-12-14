@@ -78,6 +78,7 @@ def test_mcp_watchdog_answers_when_a_tool_hangs(monkeypatch):
         return {"jsonrpc": "2.0", "id": request.get("id"), "result": {}}
 
     monkeypatch.setattr(mcp_server, "handle_request", slow)
+    monkeypatch.setenv("WEB_FORAGER_MCP_WORKER", "thread")
     monkeypatch.setenv("WEB_FORAGER_TOOL_TIMEOUT", "0.05")
     request = {
         "jsonrpc": "2.0",
@@ -145,6 +146,7 @@ def test_abandoned_tool_workers_are_bounded(monkeypatch):
         return {"jsonrpc": "2.0", "id": request.get("id"), "result": {}}
 
     monkeypatch.setattr(mcp_server, "handle_request", blocked)
+    monkeypatch.setenv("WEB_FORAGER_MCP_WORKER", "thread")
     monkeypatch.setenv("WEB_FORAGER_TOOL_TIMEOUT", "0.02")
     slots = threading.BoundedSemaphore(mcp_server._TOOL_MAX_WORKERS)
     monkeypatch.setattr(mcp_server, "_TOOL_SLOTS", slots)
@@ -173,3 +175,32 @@ def test_abandoned_tool_workers_are_bounded(monkeypatch):
     for _ in range(acquired):
         slots.release()
     assert acquired == mcp_server._TOOL_MAX_WORKERS, "tool slots were not released"
+
+
+def test_process_worker_is_terminated_on_timeout(monkeypatch):
+    import multiprocessing
+
+    monkeypatch.setenv("WEB_FORAGER_MCP_WORKER", "process")
+    monkeypatch.setenv("WEB_FORAGER_TEST_CHILD_SLEEP", "10")
+    monkeypatch.setenv("WEB_FORAGER_TOOL_TIMEOUT", "0.3")
+    request = {
+        "jsonrpc": "2.0",
+        "id": 5,
+        "method": "tools/call",
+        "params": {"name": "web_fetch", "arguments": {}},
+    }
+    started = time.monotonic()
+    response = mcp_server._handle_with_budget(request)
+    elapsed = time.monotonic() - started
+    payload = json.loads(response["result"]["content"][0]["text"])
+    assert payload["error"]["code"] == "tool_timeout"
+    assert elapsed < 5.0
+
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        if not any(child.is_alive() for child in multiprocessing.active_children()):
+            break
+        time.sleep(0.05)
+    assert not [
+        child for child in multiprocessing.active_children() if child.is_alive()
+    ]
