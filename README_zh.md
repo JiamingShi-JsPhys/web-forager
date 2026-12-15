@@ -13,6 +13,11 @@
 
 **版本：** 1.3.4 ｜ **许可：** MIT ｜ **Python：** 3.10+ ｜ **Node：** 18+（浏览器模式）
 
+> **AI prompt injection safety challenge 参赛作品：** [`challenge/prompt-injection-safety/`](challenge/prompt-injection-safety/README.md)
+> —— 在不可信网页内容与 agent 工具调用之间的失败关闭授权闸，基于本仓库自身的引擎与注入筛查。
+> 一条命令复现 7 用例矩阵：`cd challenge/prompt-injection-safety && python demo.py --check`；
+> 无防护 5/5 攻击成功，仅筛查 3/5（strict）/ 1/5（paranoid），加授权闸 0/5 且 4/4 正当调用保留。
+
 ## 它能做什么
 
 给它一个网址、一个问题或一个文件。它把页面整理成干净的 Markdown（带元数据与表格），

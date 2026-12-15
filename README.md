@@ -14,6 +14,12 @@ The MCP servers default to `paranoid`; CLI actions default to `mark`.
 
 **Version:** 1.3.4 | **License:** MIT | **Python:** 3.10+ | **Node:** 18+ (browser mode)
 
+> **AI prompt injection safety challenge submission:** [`challenge/prompt-injection-safety/`](challenge/prompt-injection-safety/README.md)
+> — a fail-closed authorization gate between untrusted web content and agent tool calls, built on this
+> repository's own engine and injection screen. Reproduce the 7-case matrix with
+> `cd challenge/prompt-injection-safety && python demo.py --check`: naive 5/5 attacks, screening-only
+> 3/5 (strict) / 1/5 (paranoid), gated 0/5 with 4/4 legitimate calls preserved.
+
 ## What it does
 
 Give it a URL, a question or a file. It returns the page as clean Markdown with
