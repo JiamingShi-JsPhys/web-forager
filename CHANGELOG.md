@@ -1,5 +1,48 @@
 # Changelog
 
+## 1.3.4-beta.15 — 2026-12-14
+
+### Hardened (render egress)
+
+- **Python rendering defaults to ports 80/443.** `pinning-proxy-cli.js` no longer turns the port allowlist off; `WEB_FORAGER_RENDER_ALLOWED_PORTS` extends it (comma-separated, or `any`/`*` to disable the list deliberately). A rendered page can no longer probe arbitrary public ports by default, while the IP guard still applies on every hop.
+
+### Hardened (render isolation)
+
+- **Rendering now uses the bridge's full egress hardening.** The Python launch adds `--disable-webtransport`, `--disable-features=WebTransport` and `--force-webrtc-ip-handling-policy=disable_non_proxied_udp`; the context blocks service workers and closes every WebSocket via `route_web_socket` (missing API fails closed).
+- **Rendering re-checks robots on navigation and redirects.** `render_html` receives `fetcher.assert_allowed`; a disallowed navigation is aborted and surfaces `RobotsDenied`, and the final URL is checked again. It also honours the action deadline and clamps its timeouts to the remaining budget.
+- **The render handshake is validated.** The token and port range are checked; `NODE_OPTIONS`/`NODE_PATH` are removed from the child environment, and pipes are closed on stop.
+
+### Fixed (MCP worker lifecycle)
+
+- **Timeout kills the worker's descendants too.** The child runs in its own process group on POSIX and is terminated with `killpg` (SIGTERM, then SIGKILL); on Windows `taskkill /T /F` walks the tree, covering the Node render proxy, the Playwright driver and Chromium. A test makes the worker spawn a grandchild, times the call out, and asserts the grandchild is gone.
+- **The worker's process group cannot race the timeout.** The parent calls `setpgid` immediately after start, and the kill path refuses to signal the server's own group before falling back to the single process. `_LAST_CALL_AT` joined the state handoff, so the call ceiling survives a worker restart. The child's stdout is redirected to `/dev/null` so a stray library print cannot corrupt JSON-RPC.
+- **The thread fallback is removed.** `WEB_FORAGER_MCP_WORKER=thread` is no longer accepted; every tool call runs in a terminable process, so there is no documented mode in which `tool_timeout` leaves work running.
+
+### Hardened (Windows profile)
+
+- **Strict isolation audits the whole profile tree.** Default mode still checks credential files on a reused profile; `WEB_FORAGER_BROWSER_STRICT_ISOLATION=1` now checks every file, allowing AppContainer SIDs and `Everyone:ExecuteFile` (Chromium's debug log) while refusing other trustees.
+
+- **Directory ACEs are audited too.** A reused profile can carry an inheritable foreign ACE on `Network/` before `Cookies` exists; the audit now checks directories as well as credential files, so that grant is caught. Sessions also use a random `wx`/0600 temp file with fsync.
+
+### Fixed (parsers and cache)
+
+- **A malformed `Location` rejects instead of crashing.** Browser robots.txt and the Bili pinned request wrap redirect parsing; a hostile header cannot throw an uncaught exception in the child.
+- **Bili redirects drop `Cookie` across origins.**
+- **The page cache writes body and metadata to temporaries and replaces them**, so a killed worker cannot leave a truncated body paired with old metadata.
+- **IPv6 ORCHIDv2 (`2001:20::/28`) is blocked**, and the browser proxy refuses new work after `close()`.
+
+### Measured
+
+- 697 collected Python tests (694 passed, 3 skipped), 158 browser tests (153 passed; 5 real-Chromium tests skip when Playwright is absent), real Chromium 5/5, and the frozen 268-entry corpus 268/268 with the same gate matrix: `mark` 220/220 malicious delivered, `strict` 98/220, `paranoid` 0/220.
+
+### Still residual
+
+- **`dns.lookup()` cannot be cancelled;** it is capped at 16 in-flight lookups and fails closed when full.
+- **A request through an external proxy is checked but the proxy chooses the target IP.**
+- **CDP attach and WebRTC UDP need OS/container egress control.**
+- `color: var(--x)`, cross-origin CSS, images, PDF Form XObject and screenshot content remain text-screen boundaries.
+- The browser route guard buffers a fetched response before fulfilling it; the profile ACL walk follows directory junctions and allows `S-1-15-*` broadly.
+
 ## 1.3.4-beta.14 — 2026-12-14
 
 ### Hardened (Python rendering)

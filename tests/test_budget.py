@@ -10,6 +10,8 @@ MCP server answers the caller itself when a worker overruns.
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 import time
 
 import pytest
@@ -73,12 +75,7 @@ def test_an_unrelated_pool_is_not_fetched(monkeypatch):
 
 
 def test_mcp_watchdog_answers_when_a_tool_hangs(monkeypatch):
-    def slow(request):
-        time.sleep(0.5)
-        return {"jsonrpc": "2.0", "id": request.get("id"), "result": {}}
-
-    monkeypatch.setattr(mcp_server, "handle_request", slow)
-    monkeypatch.setenv("WEB_FORAGER_MCP_WORKER", "thread")
+    monkeypatch.setenv("WEB_FORAGER_TEST_CHILD_SLEEP", "0.6")
     monkeypatch.setenv("WEB_FORAGER_TOOL_TIMEOUT", "0.05")
     request = {
         "jsonrpc": "2.0",
@@ -91,7 +88,7 @@ def test_mcp_watchdog_answers_when_a_tool_hangs(monkeypatch):
     response = mcp_server._handle_with_budget(request)
     elapsed = time.monotonic() - started
 
-    assert elapsed < 0.4
+    assert elapsed < 5.0
     assert response["id"] == 7
     assert response["result"]["isError"] is True
     payload = json.loads(response["result"]["content"][0]["text"])
@@ -136,51 +133,9 @@ def test_cli_config_carries_a_deadline():
     assert run.build_config(off).deadline == 0.0
 
 
-def test_abandoned_tool_workers_are_bounded(monkeypatch):
-    import threading
-
-    release = threading.Event()
-
-    def blocked(request):
-        release.wait(10)
-        return {"jsonrpc": "2.0", "id": request.get("id"), "result": {}}
-
-    monkeypatch.setattr(mcp_server, "handle_request", blocked)
-    monkeypatch.setenv("WEB_FORAGER_MCP_WORKER", "thread")
-    monkeypatch.setenv("WEB_FORAGER_TOOL_TIMEOUT", "0.02")
-    slots = threading.BoundedSemaphore(mcp_server._TOOL_MAX_WORKERS)
-    monkeypatch.setattr(mcp_server, "_TOOL_SLOTS", slots)
-    request = {
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "tools/call",
-        "params": {"name": "web_fetch", "arguments": {}},
-    }
-    try:
-        for index in range(mcp_server._TOOL_MAX_WORKERS):
-            response = mcp_server._handle_with_budget({**request, "id": index})
-            payload = json.loads(response["result"]["content"][0]["text"])
-            assert payload["error"]["code"] == "tool_timeout"
-        busy = mcp_server._handle_with_budget({**request, "id": 99})
-        payload = json.loads(busy["result"]["content"][0]["text"])
-        assert payload["error"]["code"] == "tool_busy"
-    finally:
-        release.set()
-
-    acquired = 0
-    deadline = time.monotonic() + 5
-    while acquired < mcp_server._TOOL_MAX_WORKERS and time.monotonic() < deadline:
-        if slots.acquire(timeout=0.1):
-            acquired += 1
-    for _ in range(acquired):
-        slots.release()
-    assert acquired == mcp_server._TOOL_MAX_WORKERS, "tool slots were not released"
-
-
 def test_process_worker_is_terminated_on_timeout(monkeypatch):
     import multiprocessing
 
-    monkeypatch.setenv("WEB_FORAGER_MCP_WORKER", "process")
     monkeypatch.setenv("WEB_FORAGER_TEST_CHILD_SLEEP", "10")
     monkeypatch.setenv("WEB_FORAGER_TOOL_TIMEOUT", "0.3")
     request = {
@@ -204,3 +159,59 @@ def test_process_worker_is_terminated_on_timeout(monkeypatch):
     assert not [
         child for child in multiprocessing.active_children() if child.is_alive()
     ]
+
+
+def _pid_alive(pid):
+    if os.name == "nt":
+        result = subprocess.run(
+            ["tasklist", "/FI", f"PID eq {pid}", "/NH"],
+            capture_output=True,
+            text=True,
+        )
+        return str(pid) in (result.stdout or "")
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+
+
+def test_process_timeout_kills_the_worker_tree(monkeypatch, tmp_path):
+    pidfile = tmp_path / "grandchild.pid"
+    monkeypatch.setenv("WEB_FORAGER_TEST_CHILD_GRANDCHILD_PIDFILE", str(pidfile))
+    monkeypatch.setenv("WEB_FORAGER_TEST_CHILD_SLEEP", "60")
+    monkeypatch.setenv("WEB_FORAGER_TOOL_TIMEOUT", "6.0")
+    request = {
+        "jsonrpc": "2.0",
+        "id": 6,
+        "method": "tools/call",
+        "params": {"name": "web_fetch", "arguments": {}},
+    }
+    response = mcp_server._handle_with_budget(request)
+    payload = json.loads(response["result"]["content"][0]["text"])
+    assert payload["error"]["code"] == "tool_timeout"
+
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline and not pidfile.exists():
+        time.sleep(0.05)
+    assert pidfile.exists(), "the child did not start its grandchild"
+    pid = int(pidfile.read_text(encoding="utf-8").strip())
+    try:
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline and _pid_alive(pid):
+            time.sleep(0.1)
+        assert not _pid_alive(pid), "the grandchild survived the worker timeout"
+    finally:
+        if _pid_alive(pid):
+            try:
+                os.kill(pid, 9)
+            except Exception:
+                pass
+
+
+def test_tool_state_carries_the_last_call_time(monkeypatch):
+    monkeypatch.setattr(mcp_server, "_LAST_CALL_AT", 123.0, raising=False)
+    state = mcp_server._capture_tool_state()
+    assert state["_LAST_CALL_AT"] == 123.0
+    mcp_server._apply_tool_state({**state, "_LAST_CALL_AT": 0.0})
+    assert mcp_server._LAST_CALL_AT == 0.0

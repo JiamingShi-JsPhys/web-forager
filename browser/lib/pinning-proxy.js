@@ -54,6 +54,7 @@ function startPinningProxy(options = {}) {
 
   const sockets = new Set();
   const tunnels = new Set();
+  let shuttingDown = false;
   const upstreams = new Set();
   let active = 0;
 
@@ -121,6 +122,10 @@ function startPinningProxy(options = {}) {
         .then((address) => {
           clearTimeout(timer);
           release();
+          if (shuttingDown) {
+            reject(new Error("proxy closed"));
+            return;
+          }
           resolve(address);
         })
         .catch((error) => {
@@ -134,6 +139,11 @@ function startPinningProxy(options = {}) {
   }
 
   const server = http.createServer((req, res) => {
+    if (shuttingDown) {
+      res.writeHead(503, { "Content-Length": "0" });
+      res.end();
+      return;
+    }
     // A WebSocket starts as an HTTP Upgrade.  The bridge also routes and
     // closes ws/wss, but the proxy must not tunnel an upgrade either.
     if (String(req.headers.upgrade || "").toLowerCase() === "websocket") {
@@ -259,6 +269,10 @@ function startPinningProxy(options = {}) {
   });
 
   server.on("connect", (req, clientSocket, head) => {
+    if (shuttingDown) {
+      clientSocket.end("HTTP/1.1 503 Service Unavailable\r\n\r\n");
+      return;
+    }
     sockets.add(clientSocket);
     clientSocket.on("close", () => sockets.delete(clientSocket));
     if (!authorized(req)) {
@@ -348,6 +362,7 @@ function startPinningProxy(options = {}) {
         port: server.address().port,
         close: () =>
           new Promise((done) => {
+            shuttingDown = true;
             for (const upstream of upstreams) upstream.destroy();
             for (const tunnel of tunnels) tunnel.destroy();
             for (const socket of sockets) socket.destroy();

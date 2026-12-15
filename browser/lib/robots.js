@@ -138,7 +138,14 @@ async function fetchText(url, redirects = 0) {
             reject(new Error("too many robots.txt redirects"));
             return;
           }
-          resolve(fetchText(new URL(response.headers.location, parsed).toString(), redirects + 1));
+          let next;
+          try {
+            next = new URL(response.headers.location, parsed).toString();
+          } catch {
+            reject(new Error("invalid robots.txt redirect"));
+            return;
+          }
+          resolve(fetchText(next, redirects + 1));
           return;
         }
         let body = "";

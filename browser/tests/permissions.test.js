@@ -85,17 +85,47 @@ test(
     try {
       assert.equal(restrictPath(directory, { directory: true }), true);
       assert.deepEqual(findForeignAces(directory), []);
-      // Sandbox/cache noise is not a credential file.
+      // Sandbox/cache noise is not a credential file in default mode.
       spawnSync("icacls", [log, "/grant", "*S-1-5-32-545:R"], {
         stdio: "ignore",
       });
       assert.deepEqual(findForeignAces(directory), []);
+      assert.ok(
+        findForeignAces(directory, { allFiles: true }).length > 0,
+        "strict mode checks the whole tree",
+      );
       spawnSync("icacls", [cookies, "/grant", "*S-1-5-32-545:R"], {
         stdio: "ignore",
       });
       assert.ok(
         findForeignAces(directory).length > 0,
         "the Users ACE on Cookies is reported",
+      );
+    } finally {
+      spawnSync("icacls", [directory, "/reset", "/T"], { stdio: "ignore" });
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+  },
+);
+
+test(
+  "Windows detects an inheritable ACE on a profile directory",
+  { skip: process.platform !== "win32" },
+  () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "wf-acl-dir-"));
+    const network = path.join(directory, "Network");
+    fs.mkdirSync(network);
+    try {
+      assert.equal(restrictPath(directory, { directory: true }), true);
+      assert.deepEqual(findForeignAces(directory), []);
+      spawnSync(
+        "icacls",
+        [network, "/grant", "*S-1-5-32-545:(OI)(CI)(R)"],
+        { stdio: "ignore" },
+      );
+      assert.ok(
+        findForeignAces(directory).length > 0,
+        "the directory ACE is reported before Cookies exists",
       );
     } finally {
       spawnSync("icacls", [directory, "/reset", "/T"], { stdio: "ignore" });

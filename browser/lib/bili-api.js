@@ -62,13 +62,16 @@ async function pinnedRequest(rawUrl, headers = {}, redirects = 0) {
           reject(new Error("too many redirects"));
           return;
         }
-        resolve(
-          pinnedRequest(
-            new URL(response.headers.location, parsed).toString(),
-            headers,
-            redirects + 1,
-          ),
-        );
+        let next;
+        try {
+          next = new URL(response.headers.location, parsed);
+        } catch {
+          reject(new Error("invalid redirect"));
+          return;
+        }
+        const nextHeaders = { ...headers };
+        if (next.origin !== parsed.origin) delete nextHeaders.cookie;
+        resolve(pinnedRequest(next.toString(), nextHeaders, redirects + 1));
         return;
       }
       const chunks = [];

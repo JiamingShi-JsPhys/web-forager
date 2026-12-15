@@ -9,6 +9,8 @@ engine as eight tools.  Diagnostics go to stderr only, never to stdout.
 from __future__ import annotations
 
 import json
+import signal
+import subprocess
 import os
 import sys
 import threading
@@ -470,12 +472,6 @@ def _tool_timeout() -> float:
     return max(0.0, value)
 
 
-# A timed-out worker cannot be cancelled. It keeps its slot until the call
-# returns, and the semaphore bounds how many such workers can accumulate.
-_TOOL_MAX_WORKERS = 4
-_TOOL_SLOTS = threading.BoundedSemaphore(_TOOL_MAX_WORKERS)
-
-
 def _tool_error_result(
     request: dict[str, Any], code: str, message: str, hint: str
 ) -> dict[str, Any]:
@@ -491,20 +487,13 @@ def _tool_error_result(
     )
 
 
-def _worker_mode() -> str:
-    """`process` (default) can really terminate a stuck call; `thread` is a
-    compatibility path and the only mode in which a stuck call survives."""
-
-    raw = os.environ.get("WEB_FORAGER_MCP_WORKER", "").strip().lower()
-    return raw if raw in ("process", "thread") else "process"
-
-
 _TOOL_STATE_KEYS = (
     "_SESSION_CALLS",
     "_EMPTY_SEARCHES",
     "_NO_ANSWER",
     "_SESSION_BUDGET",
     "_LAST_RESEARCH_QUERY",
+    "_LAST_CALL_AT",
 )
 
 
@@ -526,6 +515,63 @@ _TOOL_WORKER: Any = None
 _TOOL_WORKER_LOCK = threading.Lock()
 
 
+def _tool_worker_init() -> None:
+    """Detach the worker's process group and keep it off the protocol stdout."""
+
+    if os.name != "nt":
+        try:
+            os.setsid()
+        except OSError:
+            pass
+    try:
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(devnull, 1)
+        os.close(devnull)
+    except OSError:
+        pass
+
+
+def _terminate_worker_tree(process: Any, force: bool = False) -> None:
+    pid = process.pid
+    if not pid:
+        return
+    if os.name == "nt":
+        # terminate()/kill() do not walk descendants. taskkill /T does, and
+        # covers the Node render proxy, Playwright driver and Chromium.
+        try:
+            subprocess.run(
+                ["taskkill", "/pid", str(pid), "/T", "/F"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=10,
+                check=False,
+            )
+        except Exception:
+            pass
+        return
+    sig = signal.SIGKILL if force else signal.SIGTERM
+    try:
+        group = os.getpgid(pid)
+    except OSError:
+        group = -1
+    try:
+        own = os.getpgid(0)
+    except OSError:
+        own = -1
+    if group > 0 and group != own:
+        try:
+            os.killpg(group, sig)
+            return
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+    # The child has not made its own group yet; never signal the server's
+    # group. Fall back to the single process.
+    try:
+        process.send_signal(sig)
+    except Exception:
+        pass
+
+
 def _stop_tool_worker() -> None:
     global _TOOL_WORKER
     workspace = _TOOL_WORKER
@@ -537,15 +583,13 @@ def _stop_tool_worker() -> None:
         connection.close()
     except OSError:
         pass
-    try:
-        process.terminate()
-    except Exception:
-        pass
+    _terminate_worker_tree(process)
     try:
         process.join(5.0)
     except Exception:
         pass
     if process.is_alive():
+        _terminate_worker_tree(process, force=True)
         try:
             process.kill()
         except Exception:
@@ -563,12 +607,23 @@ def _stop_tool_worker() -> None:
 def _run_tool_child(connection: Any) -> None:
     """Long-lived child: run tool calls until the pipe closes."""
 
+    _tool_worker_init()
     while True:
         try:
             request, state = connection.recv()
         except (EOFError, OSError):
             break
         _apply_tool_state(state)
+        pidfile = os.environ.get("WEB_FORAGER_TEST_CHILD_GRANDCHILD_PIDFILE", "")
+        if pidfile:
+            try:
+                grandchild = subprocess.Popen(
+                    [sys.executable, "-c", "import time; time.sleep(60)"]
+                )
+                with open(pidfile, "w", encoding="utf-8") as handle:
+                    handle.write(str(grandchild.pid))
+            except Exception:
+                pass
         delay = 0.0
         try:
             delay = float(os.environ.get("WEB_FORAGER_TEST_CHILD_SLEEP", "0") or 0)
@@ -599,7 +654,9 @@ def _ensure_tool_worker(context: Any) -> Any:
     _stop_tool_worker()
     parent_connection, child_connection = context.Pipe()
     process = context.Process(
-        target=_run_tool_child, args=(child_connection,), daemon=True
+        target=_run_tool_child,
+        args=(child_connection,),
+        daemon=True,
     )
     try:
         process.start()
@@ -608,48 +665,15 @@ def _ensure_tool_worker(context: Any) -> Any:
         parent_connection.close()
         raise
     child_connection.close()
+    if os.name != "nt":
+        # Establish the group from the parent so a fast timeout cannot see the
+        # server's own group before the child calls setsid().
+        try:
+            os.setpgid(process.pid, process.pid)
+        except OSError:
+            pass
     _TOOL_WORKER = (process, parent_connection)
     return _TOOL_WORKER
-
-
-def _handle_in_thread(
-    request: dict[str, Any], timeout: float
-) -> Optional[dict[str, Any]]:
-    if not _TOOL_SLOTS.acquire(blocking=False):
-        return _tool_error_result(
-            request,
-            "tool_busy",
-            "too many timed-out tool calls are still running",
-            "wait for the earlier calls to finish or restart the server",
-        )
-    slots = _TOOL_SLOTS
-    box: dict[str, Any] = {}
-
-    def run() -> None:
-        try:
-            box["response"] = handle_request(request)
-        except BaseException as exc:  # a worker must never kill the server
-            box["response"] = _error(
-                request.get("id"), -32603, f"internal error: {exc.__class__.__name__}"
-            )
-        finally:
-            slots.release()
-
-    worker = threading.Thread(target=run, daemon=True)
-    try:
-        worker.start()
-    except BaseException:
-        slots.release()
-        raise
-    worker.join(timeout)
-    if worker.is_alive():
-        return _tool_error_result(
-            request,
-            "tool_timeout",
-            f"the tool call exceeded its {timeout:g}s wall-clock budget and was abandoned",
-            "narrow the query, lower max_pages/focus, or raise WEB_FORAGER_TOOL_TIMEOUT",
-        )
-    return box.get("response")
 
 
 def _handle_in_process(
@@ -658,9 +682,9 @@ def _handle_in_process(
     """Run a tool call in a reusable child process; terminate on timeout.
 
     The child is reused while calls complete, so the import cost is paid once.
-    A timed-out call terminates the child, which really stops the network work;
-    the next call starts a fresh worker with the last successful guidance
-    state.  ``tool_timeout`` is therefore a cancellation, not a promise.
+    A timed-out call terminates the child's whole process group (or the tree
+    via taskkill on Windows), so the network work really stops; the next call
+    starts a fresh worker with the last successful guidance state.
     """
 
     import multiprocessing
@@ -702,17 +726,14 @@ def _handle_with_budget(request: dict[str, Any]) -> Optional[dict[str, Any]]:
     """Run one request, terminating a tool call that outlives the watchdog.
 
     ``handle_request`` is synchronous; one search that never returns would hold
-    the stdin loop and every later request behind it.  In process mode the call
-    runs in a child that is terminated on timeout, so the network work really
-    stops; thread mode is a compatibility fallback that only bounds the number
-    of abandoned workers.
+    the stdin loop and every later request behind it. The call runs in a child
+    process that is terminated on timeout, so the network work and its
+    descendants stop; there is no thread fallback.
     """
 
     timeout = _tool_timeout()
     if timeout <= 0 or request.get("method") != "tools/call":
         return handle_request(request)
-    if _worker_mode() == "thread":
-        return _handle_in_thread(request, timeout)
     return _handle_in_process(request, timeout)
 
 

@@ -215,6 +215,7 @@ async function start() {
         server: `http://127.0.0.1:${proxyHandle.port}`,
         username: "wf",
         password: proxyToken,
+        bypass: "<-loopback>",
       };
       const headless = process.env.WEB_FORAGER_BROWSER_HEADFUL !== "1";
       // A fresh context per run has no cookies, and Bilibili, Sogou and Zhihu
@@ -244,7 +245,9 @@ async function start() {
           profileExisted ||
           process.env.WEB_FORAGER_BROWSER_STRICT_ISOLATION === "1"
         ) {
-          const foreign = findForeignAces(profile);
+          const foreign = findForeignAces(profile, {
+            allFiles: process.env.WEB_FORAGER_BROWSER_STRICT_ISOLATION === "1",
+          });
           if (foreign.length) {
             if (process.env.WEB_FORAGER_BROWSER_ALLOW_UNSAFE_PROFILE === "1") {
               process.stderr.write(

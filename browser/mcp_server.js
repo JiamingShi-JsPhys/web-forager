@@ -192,9 +192,18 @@ function childEnv(extra = {}) {
   for (const [key, value] of Object.entries(process.env)) {
     if (key.startsWith("WEB_FORAGER_")) env[key] = value;
   }
-  // MCP runs never reach loopback or the LAN, even when the same person set
-  // WEB_FORAGER_ALLOW_PRIVATE for a CLI run.
+  // MCP runs never inherit an operator's unsafe-browser escape hatch: an
+  // agent call must not silently attach over CDP or reuse a weakened profile.
   env.WEB_FORAGER_ALLOW_PRIVATE = "";
+  for (const key of [
+    "WEB_FORAGER_BROWSER_CDP",
+    "WEB_FORAGER_BROWSER_ALLOW_UNSAFE_CDP",
+    "WEB_FORAGER_BROWSER_ALLOW_UNSAFE_PROFILE",
+    "WEB_FORAGER_BROWSER_ALLOW_PATH_STATE",
+    "WEB_FORAGER_BROWSER_ALLOW_UNRESTRICTED_PROFILE",
+  ]) {
+    env[key] = "";
+  }
   return { ...env, ...extra };
 }
 

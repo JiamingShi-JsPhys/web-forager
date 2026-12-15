@@ -208,7 +208,14 @@ async function main() {
   // The bridge is a child process and reads the same switch for its request
   // filter, so an explicit --allow-private must reach it as an environment
   // variable too.
-  if (options.allowPrivate) process.env.WEB_FORAGER_ALLOW_PRIVATE = "1";
+  if (
+    options.allowPrivate === true ||
+    ["1", "true", "yes", "on"].includes(
+      String(options.allowPrivate || "").trim().toLowerCase(),
+    )
+  ) {
+    process.env.WEB_FORAGER_ALLOW_PRIVATE = "1";
+  }
   if (!["off", "mark", "strict", "paranoid"].includes(options.inputGate || "mark")) {
     return fail(
       new ActorError("argument", `--input-gate must be off, mark, strict or paranoid (got ${options.inputGate})`),

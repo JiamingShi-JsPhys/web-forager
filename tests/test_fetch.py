@@ -217,7 +217,7 @@ def test_fetch_page_renders_a_minimal_html_shell(monkeypatch: pytest.MonkeyPatch
         + "Rendered body. " * 60
         + "</p></body></html>"
     )
-    monkeypatch.setattr(engine, "render_html", lambda url, config: rendered)
+    monkeypatch.setattr(engine, "render_html", lambda url, config, *_: rendered)
 
     page = engine.fetch_page(
         "https://example.org/shell", local_config(render="auto"), fetcher=_ShellFetcher(shell)
@@ -255,7 +255,7 @@ def test_render_fallback_can_be_switched_off(monkeypatch: pytest.MonkeyPatch) ->
 @pytest.mark.skipif(
     __import__("shutil").which("node") is None, reason="node is required"
 )
-def test_the_render_proxy_pins_and_requires_auth():
+def test_the_render_proxy_pins_and_requires_auth(monkeypatch):
     import http.server
     import threading
 
@@ -280,6 +280,7 @@ def test_the_render_proxy_pins_and_requires_auth():
     session = engine.requests.Session()
     session.trust_env = False
     try:
+        monkeypatch.setenv("WEB_FORAGER_RENDER_ALLOWED_PORTS", str(port))
         process, proxy_port, token = engine._start_render_proxy(
             engine.FetchConfig(allow_private=True)
         )
@@ -295,6 +296,46 @@ def test_the_render_proxy_pins_and_requires_auth():
             url, proxies={"http": f"http://127.0.0.1:{proxy_port}"}, timeout=5
         )
         assert denied.status_code == 407
+    finally:
+        engine._stop_render_proxy(process)
+        session.close()
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.skipif(
+    __import__("shutil").which("node") is None, reason="node is required"
+)
+def test_the_render_proxy_defaults_to_80_and_443(monkeypatch):
+    import http.server
+    import threading
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802 - stdlib spelling
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    process = None
+    session = engine.requests.Session()
+    session.trust_env = False
+    try:
+        monkeypatch.delenv("WEB_FORAGER_RENDER_ALLOWED_PORTS", raising=False)
+        process, proxy_port, token = engine._start_render_proxy(
+            engine.FetchConfig(allow_private=True)
+        )
+        response = session.get(
+            f"http://127.0.0.1:{port}/",
+            proxies={"http": f"http://wf:{token}@127.0.0.1:{proxy_port}"},
+            timeout=5,
+        )
+        assert response.status_code == 403
     finally:
         engine._stop_render_proxy(process)
         session.close()

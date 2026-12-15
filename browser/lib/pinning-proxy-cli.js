@@ -19,12 +19,23 @@ async function main() {
     crypto.randomBytes(16).toString("hex");
   const allowPrivate =
     String(process.env.WEB_FORAGER_ALLOW_PRIVATE || "").trim() === "1";
+  const rawPorts = String(process.env.WEB_FORAGER_RENDER_ALLOWED_PORTS || "").trim();
+  let allowedPorts = [80, 443];
+  if (/^(any|\*)$/i.test(rawPorts)) {
+    allowedPorts = null;
+  } else if (rawPorts) {
+    const parsed = rawPorts
+      .split(",")
+      .map((value) => Number(value.trim()))
+      .filter((value) => Number.isInteger(value) && value > 0 && value < 65536);
+    if (parsed.length) allowedPorts = parsed;
+  }
   const proxy = await startPinningProxy({
     allowPrivate,
     token,
-    // A rendered page may legitimately use a non-standard port; the address
-    // guard, not the port list, is the boundary here.
-    allowedPorts: null,
+    // Rendering defaults to the same 80/443 policy as browser mode; an
+    // operator who needs 8080/8443 adds it explicitly.
+    allowedPorts,
   });
   process.stdout.write(`${JSON.stringify({ port: proxy.port, token })}\n`);
 

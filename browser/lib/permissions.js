@@ -47,7 +47,10 @@ function restrictExactWindows(target) {
     ["-NoProfile", "-NonInteractive", "-Command", script],
     {
       stdio: "ignore",
-      env: { ...process.env, WF_ACL_PATH: target },
+      env: {
+        ...process.env,
+        WF_ACL_PATH: target,
+      },
     },
   );
   return Boolean(result && !result.error && result.status === 0);
@@ -60,8 +63,9 @@ module.exports = { restrictPath, findForeignAces };
 // cache/log files, and treating those as foreign would refuse every profile
 // that has ever been launched. `icacls /T` with `/grant:r` also leaves
 // unrelated explicit ACEs in place, so strict isolation must see them here.
-function findForeignAces(target) {
+function findForeignAces(target, options = {}) {
   if (process.platform !== "win32") return [];
+  const allFiles = Boolean(options.allFiles);
   const script = [
     "$ErrorActionPreference='Stop'",
     "$p=$env:WF_ACL_PATH",
@@ -69,7 +73,11 @@ function findForeignAces(target) {
     "$allowed=@($me,'S-1-5-18','S-1-5-32-544','S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')",
     "$sensitive=@('Cookies','Cookies-journal','Login Data','Login Data For Account','Login Data-journal','Local State','Web Data','Web Data-journal','History','History-journal')",
     "$bad=@()",
-    "$items=@(Get-ChildItem -LiteralPath $p -Recurse -Force -File -ErrorAction Stop | Where-Object { $sensitive -contains $_.Name })",
+    "if($env:WF_ACL_ALL_FILES -eq '1'){",
+    "  $items=@(Get-ChildItem -LiteralPath $p -Recurse -Force -File -ErrorAction Stop)",
+    "} else {",
+    "  $items=@(Get-ChildItem -LiteralPath $p -Recurse -Force -ErrorAction Stop | Where-Object { $_.PSIsContainer -or $sensitive -contains $_.Name })",
+    "}",
     "foreach($item in $items){",
     "  $acl=Get-Acl -LiteralPath $item.FullName",
     "  try { $owner=$acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value }",
@@ -78,6 +86,7 @@ function findForeignAces(target) {
     "  foreach($rule in $acl.Access){",
     "    try { $sid=$rule.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value }",
     "    catch { $sid=$rule.IdentityReference.Value }",
+    "    if($sid -eq 'S-1-1-0' -and [string]$rule.FileSystemRights -eq 'ExecuteFile'){ continue }",
     "    if($allowed -notcontains $sid -and -not $sid.StartsWith('S-1-15-')){ $bad += $rule.IdentityReference.Value }",
     "  }",
     "}",
@@ -88,7 +97,11 @@ function findForeignAces(target) {
     ["-NoProfile", "-NonInteractive", "-Command", script],
     {
       encoding: "utf8",
-      env: { ...process.env, WF_ACL_PATH: target },
+      env: {
+        ...process.env,
+        WF_ACL_PATH: target,
+        WF_ACL_ALL_FILES: allFiles ? "1" : "0",
+      },
     },
   );
   if (result && !result.error && result.status === 0) return [];

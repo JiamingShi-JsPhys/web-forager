@@ -1,7 +1,7 @@
-# Security audit — 1.3.4-beta.14
+# Security audit — 1.3.4-beta.15
 
 **Date:** 2026-12-14  
-**Baseline:** the `1.3.4-beta.14` tree, carrying the `1.3.3` stable-release
+**Baseline:** the `1.3.4-beta.15` tree, carrying the `1.3.3` stable-release
 review (delivery completeness, CSS/PDF coverage, DNS guard, error and
 session paths) on top of the `1.3.3-beta` through `1.3.3-beta.4` work  
 **Scope:** every delivery path in the repository — HTTP fetch, the Python and
@@ -66,9 +66,9 @@ support it.
 | An HTTP response could trickle forever | `requestMaxMs` (default 120 s) bounds headers plus the whole body in addition to the handshake and socket-idle timeouts | `browser/tests/pinning-proxy.test.js::a trickling HTTP response is bounded by an absolute deadline` |
 | A timed-out DNS worker could accumulate threads | A bounded semaphore of 8 slots; a blocked worker holds its slot until the resolver returns, and a full pool refuses new lookups | `tests/test_dns_pinning.py::test_dns_workers_are_bounded_and_fail_closed` |
 | Abandoned MCP tool workers could accumulate | A bounded semaphore of 4 slots; the next call gets `tool_busy` instead of another thread | `tests/test_budget.py::test_abandoned_tool_workers_are_bounded` |
-| A reused Windows profile could keep another identity's explicit ACE | A profile that already existed is audited by default for credential-file ACEs; strict isolation also audits new profiles; AppContainer SIDs are allowed and the owner is checked; `WEB_FORAGER_BROWSER_ALLOW_UNSAFE_PROFILE=1` is the explicit opt-out | `browser/tests/permissions.test.js::Windows detects a foreign ACE inside a profile tree` |
+| A reused Windows profile could keep another identity's explicit ACE | A profile that already existed is audited by default for credential-file and directory ACEs (an inheritable ACE on `Network/` is caught before `Cookies` exists); strict isolation audits every file; AppContainer SIDs and `Everyone:ExecuteFile` are allowed; `WEB_FORAGER_BROWSER_ALLOW_UNSAFE_PROFILE=1` is the opt-out | `browser/tests/permissions.test.js::Windows detects a foreign ACE inside a profile tree`, `::Windows detects an inheritable ACE on a profile directory` |
 | Browser robots.txt was checked then resolved a second time | `fetchText()` connects to the `resolvePublicAddress()` answer with the original Host/SNI and re-pins every redirect | `browser/tests/robots.test.js::robots.txt connects to the checked address, not a second DNS answer` |
-| IPv6 site-local and uncompressed forms were treated as public | `fec0::/10` is blocked and IPv6 input is canonicalized before the prefix checks in both languages | `browser/tests/netguard.test.js`, `tests/test_netguard.py` |
+| IPv6 site-local, ORCHIDv2 and uncompressed forms were treated as public | `fec0::/10` is blocked and IPv6 input is canonicalized before the prefix checks in both languages | `browser/tests/netguard.test.js`, `tests/test_netguard.py` |
 | `browser_run` could spawn unbounded browser chains | Two concurrent runs; the next gets `tool_busy` | `browser/tests/mcp-boundaries.test.js::browser_run concurrency is bounded` |
 | Session temp files were predictable and symlink-following | Random name, `wx`/0600 creation and fsync before rename | browser suite |
 | Proxy timers survived a client abort | `res.close` and `req.aborted` clear both setup and response timers | `browser/tests/pinning-proxy.test.js` |
@@ -85,7 +85,7 @@ support it.
 | A backslash split the authority between `urlsplit` and urllib3 | `normalize_url()` refuses a raw backslash; the guard and the client now parse the same URL | `tests/test_dns_pinning.py::test_a_backslash_authority_is_refused` |
 | Capital-sigma IDNA made the pin key miss the client host | `_canonical_host()` lowercases and IDNA-encodes per label with `strict`/`std3`, matching urllib3's `_normalize_host`; the guard resolves that same name | `tests/test_dns_pinning.py::test_the_sigma_canonicalisation_matches_urllib3`, `::test_a_sigma_hostname_uses_the_pinned_address` |
 | Any unexpected connection host fell back to the original resolver | Each hop records the one authorised host; another host raises `PinningUnavailable`, and a private literal is refused | `tests/test_dns_pinning.py::test_an_unexpected_connection_host_is_refused` |
-| Python Playwright rendering could escape the HTTP pin | Rendering starts the bundled Node pinning proxy and launches Chromium with it (token auth, loopback bypass removed, QUIC off); Node.js is required, and a missing Node leaves rendering unavailable | `tests/test_fetch.py::test_the_render_proxy_pins_and_requires_auth` |
+| Python Playwright rendering could escape the HTTP pin | Rendering starts the bundled Node pinning proxy and launches Chromium with it (token auth, loopback bypass removed, QUIC off, WebTransport off, WebRTC non-proxied UDP disabled); service workers are blocked, WebSockets closed, robots re-checked per navigation, and the action deadline is enforced. Target ports default to 80/443 (`WEB_FORAGER_RENDER_ALLOWED_PORTS` extends); Node.js is required | `tests/test_fetch.py::test_the_render_proxy_pins_and_requires_auth`, `::test_the_render_proxy_defaults_to_80_and_443` |
 | robots.txt ignored `--proxy` and the environment opt-out | The robots download uses a session configured from the same `FetchConfig` | `tests/test_dns_pinning.py` (proxy policy) |
 | The hook did not verify HTTPSConnection | Readiness requires both connection classes to use the pinning method | `tests/test_dns_pinning.py::test_the_connection_hook_is_installed` |
 | Per-host rule files omitted the strongest clauses | The six files now carry the anti-override/non-disclosure paragraph from `AGENTS.md` | documentation (no test) |
@@ -131,9 +131,8 @@ These are known and documented; they are not silent.
 - **The MCP watchdog timeout terminates the worker.** The Python server runs a
   tool call in a reusable child process; `tool_timeout` terminates it, so a
   blocked network or native call really stops. The next call starts a fresh
-  worker with the last successful guidance state. `WEB_FORAGER_MCP_WORKER=thread`
-  keeps the old bounded-thread fallback (4 abandoned workers, then `tool_busy`)
-  for compatibility; only that mode cannot cancel. The browser MCP timeout path
+  worker with the last successful guidance state. There is no thread fallback,
+  so every tool call is cancellable. The browser MCP timeout path
   calls `terminateTree()`, which uses `taskkill /T /F` on Windows and a process
   group with SIGTERM then SIGKILL on POSIX; only the Windows `taskkill` failure
   fallback kills the CLI child alone.
@@ -191,7 +190,8 @@ These are known and documented; they are not silent.
   action.
 - **Python rendering uses the local pinning proxy directly.** An external
   `--proxy` or environment proxy is not chained through it; the rendered page
-  egresses from this process, with the proxy checking every address.
+  egresses from this process, with the proxy checking every address and the
+  target port defaulting to 80/443.
 - **An EPUB second-level `@import` is not followed**; the layer is marked
   incomplete and `paranoid` withholds. A feed summary's external stylesheet is
   likewise not fetched.
@@ -205,6 +205,9 @@ These are known and documented; they are not silent.
   Form XObject boundaries. A PDF containing a form reports
   `form_xobjects > 0` and `checked: false`; the record is `inconclusive` and
   `paranoid` withholds it. The state itself is still not isolated.
+- **The browser route guard buffers a fetched response before fulfilling it.** There is no explicit byte cap on `route.fetch`; a very large public body can pressure bridge memory.
+- **The profile ACL walk follows directory junctions.** `Get-ChildItem -Recurse` can leave the profile through a reparse point; writing one requires write access to the profile.
+- **`S-1-15-*` is allowed broadly** as the Chromium sandbox/AppContainer identity; an owner/admin could grant such a package access to a credential file.
 - **Cross-origin stylesheets are not fetched.** Same-origin `<link
   rel="stylesheet">` files and one `@import` level are read under
   `strict`/`paranoid`, so a `display:none` class from a linked sheet is applied
@@ -253,8 +256,8 @@ has no row, so the table cannot drift from the code.
 ## Verification
 
 ```bash
-python -m pytest                      # 695 collected: 692 passed, 3 skipped
-node --test "browser/tests/*.test.js" # 157 tests: 152 passed, 5 skipped without Playwright
+python -m pytest                      # 697 collected: 694 passed, 3 skipped
+node --test "browser/tests/*.test.js" # 158 tests: 153 passed, 5 skipped without Playwright
 python run.py --action eval-injection --gates off,mark,strict,paranoid
 ```
 

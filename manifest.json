@@ -1,6 +1,6 @@
 {
   "name": "web-forager",
-  "version": "1.3.4-beta.14",
+  "version": "1.3.4-beta.15",
   "stage": "domain_extensions",
   "input_types": [
     "url",

@@ -57,7 +57,7 @@ from bs4.element import NavigableString, Tag
 
 from . import delivery, untrusted
 
-__version__ = "1.3.4-beta.14"
+__version__ = "1.3.4-beta.15"
 
 DEFAULT_USER_AGENT = (
     f"WebForager/{__version__} (Information Gathering; "
@@ -492,6 +492,7 @@ _BLOCKED_NETWORKS = tuple(
         "::1/128",
         "64:ff9b::/96",
         "100::/64",
+        "2001:20::/28",
         "2001:db8::/32",
         "fc00::/7",
         "fec0::/10",
@@ -1886,12 +1887,17 @@ class HttpFetcher:
             if str(key).lower() not in ("authorization", "proxy-authorization")
         }
         meta_path, body_path = self._cache_paths(url)
+        body_tmp = body_path.with_name(f"{body_path.stem}.tmp{body_path.suffix}")
+        meta_tmp = meta_path.with_name(f"{meta_path.stem}.tmp{meta_path.suffix}")
         try:
             meta_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             _private_path(meta_path.parent, 0o700)
-            body_path.write_bytes(response.content)
-            _private_path(body_path, 0o600)
-            meta_path.write_text(
+            # Write both files to temporaries and replace them, so a worker
+            # killed mid-write cannot leave a truncated body that the next
+            # read pairs with the old metadata.
+            body_tmp.write_bytes(response.content)
+            _private_path(body_tmp, 0o600)
+            meta_tmp.write_text(
                 json.dumps(
                     {
                         "url": url,
@@ -1907,8 +1913,15 @@ class HttpFetcher:
                 ),
                 encoding="utf-8",
             )
-            _private_path(meta_path, 0o600)
+            _private_path(meta_tmp, 0o600)
+            os.replace(body_tmp, body_path)
+            os.replace(meta_tmp, meta_path)
         except OSError as exc:  # a cache failure must never fail the fetch
+            for leftover in (body_tmp, meta_tmp):
+                try:
+                    leftover.unlink()
+                except OSError:
+                    pass
             log(f"cache write skipped ({exc})", self.config)
 
     def _read_response(self, response: requests.Response, requested_url: str) -> HttpResponse:
@@ -4974,6 +4987,8 @@ def _start_render_proxy(config: FetchConfig) -> tuple[Any, int, str]:
     token = secrets.token_hex(16)
     env = dict(os.environ)
     env["WEB_FORAGER_PROXY_TOKEN"] = token
+    env.pop("NODE_OPTIONS", None)
+    env.pop("NODE_PATH", None)
     if config.allow_private:
         env["WEB_FORAGER_ALLOW_PRIVATE"] = "1"
     else:
@@ -5005,6 +5020,8 @@ def _start_render_proxy(config: FetchConfig) -> tuple[Any, int, str]:
     try:
         info = json.loads(line)
         port = int(info["port"])
+        if info.get("token") != token or not 0 < port < 65536:
+            raise ValueError("handshake mismatch")
     except Exception as exc:
         _stop_render_proxy(process)
         raise RenderUnavailable("the render pinning proxy returned an invalid handshake") from exc
@@ -5014,11 +5031,12 @@ def _start_render_proxy(config: FetchConfig) -> tuple[Any, int, str]:
 def _stop_render_proxy(process: Any) -> None:
     if process is None:
         return
-    try:
-        if process.stdin:
-            process.stdin.close()
-    except Exception:
-        pass
+    for stream in (process.stdin, process.stdout, process.stderr):
+        try:
+            if stream:
+                stream.close()
+        except Exception:
+            pass
     try:
         process.terminate()
     except Exception:
@@ -5032,15 +5050,24 @@ def _stop_render_proxy(process: Any) -> None:
             pass
 
 
-def render_html(url: str, config: FetchConfig) -> str:
+def render_html(
+    url: str,
+    config: FetchConfig,
+    robots_guard: Any = None,
+) -> str:
     """Render a page with Playwright/Chromium through the pinning proxy.
 
     The proxy resolves and checks each HTTP/CONNECT hop and connects to that
     IP; Chromium is launched with it so a rebinding resolver cannot redirect a
-    rendered page or its subresources to loopback or metadata.
+    rendered page or its subresources to loopback or metadata. WebSockets are
+    closed, service workers are blocked, and a navigation that robots.txt
+    forbids is refused.
     """
 
+    ensure_budget(config)
     assert_public_url(url, allow_private=config.allow_private)
+    if robots_guard is not None:
+        robots_guard(url)
     try:
         from playwright.sync_api import sync_playwright  # type: ignore
     except ImportError as exc:
@@ -5054,7 +5081,10 @@ def render_html(url: str, config: FetchConfig) -> str:
             "pip install playwright && playwright install chromium"
         ) from exc
 
+    left = remaining_budget(config)
     timeout_ms = max(5_000, int(config.timeout * 1000))
+    if left != float("inf"):
+        timeout_ms = max(2_000, min(timeout_ms, int(left * 1000)))
     proxy_process: Any = None
     try:
         proxy_process, proxy_port, proxy_token = _start_render_proxy(config)
@@ -5066,10 +5096,28 @@ def render_html(url: str, config: FetchConfig) -> str:
                     "username": "wf",
                     "password": proxy_token,
                 },
-                args=["--proxy-bypass-list=<-loopback>", "--disable-quic"],
+                args=[
+                    "--proxy-bypass-list=<-loopback>",
+                    "--disable-quic",
+                    "--disable-webtransport",
+                    "--disable-features=WebTransport",
+                    "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+                ],
             )
             try:
-                context = browser.new_context(user_agent=config.user_agent)
+                context = browser.new_context(
+                    user_agent=config.user_agent,
+                    service_workers="block",
+                )
+                try:
+                    context.route_web_socket("**/*", lambda socket: socket.close())
+                except AttributeError as exc:
+                    raise RenderUnavailable(
+                        "Playwright 1.48+ is required for WebSocket isolation "
+                        "in rendering"
+                    ) from exc
+
+                denied: list[str] = []
 
                 def guard_request(route: Any) -> None:
                     """Block private/file subresources, not just the document.
@@ -5090,7 +5138,16 @@ def render_html(url: str, config: FetchConfig) -> str:
                             assert_public_url(
                                 request_url, allow_private=config.allow_private
                             )
+                            if (
+                                robots_guard is not None
+                                and route.request.is_navigation_request()
+                            ):
+                                robots_guard(request_url)
                         except UnsafeAddress:
+                            route.abort()
+                            return
+                        except RobotsDenied:
+                            denied.append(request_url)
                             route.abort()
                             return
                     route.continue_()
@@ -5098,10 +5155,23 @@ def render_html(url: str, config: FetchConfig) -> str:
                 context.route("**/*", guard_request)
                 page = context.new_page()
                 page.set_default_timeout(timeout_ms)
-                page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
-                # A JS or meta redirect can land on a private address; check
-                # where the document actually ended up before reading it.
+                try:
+                    page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+                except Exception:
+                    if denied:
+                        raise RobotsDenied(
+                            f"robots.txt disallows rendering {denied[0]}"
+                        )
+                    raise
+                if denied:
+                    raise RobotsDenied(
+                        f"robots.txt disallows rendering {denied[0]}"
+                    )
+                # A JS or meta redirect can land on a private or disallowed
+                # address; check where the document actually ended up.
                 assert_public_url(page.url, allow_private=config.allow_private)
+                if robots_guard is not None:
+                    robots_guard(page.url)
                 try:
                     page.wait_for_load_state("networkidle", timeout=min(5_000, timeout_ms))
                 except Exception:
@@ -5655,7 +5725,7 @@ def fetch_page(
 
         if config.render == "always":
             fetcher.limiter.wait(url, extra_delay)
-            html = render_html(url, config)
+            html = render_html(url, config, fetcher.assert_allowed)
             rendered = True
         else:
             proxy_uses = getattr(fetcher, "proxy_uses", 0)
@@ -5675,7 +5745,7 @@ def fetch_page(
             html = response.text
             if config.render == "auto" and looks_dynamic(html):
                 try:
-                    rendered_html = render_html(url, config)
+                    rendered_html = render_html(url, config, fetcher.assert_allowed)
                     if rendered_html and len(rendered_html) > len(html):
                         html = rendered_html
                         rendered = True
@@ -5698,7 +5768,7 @@ def fetch_page(
                 and looks_like_html_shell(html)
             ):
                 try:
-                    rendered_html = render_html(url, config)
+                    rendered_html = render_html(url, config, fetcher.assert_allowed)
                     if rendered_html and len(rendered_html) > len(html):
                         html = rendered_html
                         rendered = True
