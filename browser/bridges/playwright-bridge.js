@@ -24,12 +24,15 @@ let playwright;
 try {
   playwright = require("playwright");
 } catch (error) {
-  process.stderr.write(
+  const message =
     "playwright-bridge: playwright is not installed.\n" +
-      "Install it with `npm i playwright && npx playwright install chromium`, " +
-      "or point WEB_FORAGER_BRIDGE at your own bridge implementing the same protocol.\n",
-  );
-  process.exit(3);
+    "Install it with `npm i playwright && npx playwright install chromium`, " +
+    "or point WEB_FORAGER_BRIDGE at your own bridge implementing the same protocol.\n";
+  if (require.main === module) {
+    process.stderr.write(message);
+    process.exit(3);
+  }
+  playwright = null;
 }
 
 // Every request the page makes — the document itself and each subresource —
@@ -139,6 +142,18 @@ function profilePath() {
   return path.resolve(configured || DEFAULT_PROFILE);
 }
 
+const ROUTE_BODY_LIMIT = Number(
+  process.env.WEB_FORAGER_BROWSER_MAX_BYTES || 32 * 1024 * 1024,
+);
+
+function routeBodyAllowed(length) {
+  return (
+    Number.isFinite(length) &&
+    length >= 0 &&
+    (!Number.isFinite(ROUTE_BODY_LIMIT) || ROUTE_BODY_LIMIT <= 0 || length <= ROUTE_BODY_LIMIT)
+  );
+}
+
 async function installNetGuard(active) {
   await active.route("**/*", async (route) => {
     const url = route.request().url();
@@ -149,7 +164,19 @@ async function installNetGuard(active) {
       // response with redirects disabled and hand the 3xx back.  The browser's
       // follow-up is a new request, so this handler checks the next hop too.
       const response = await route.fetch({ maxRedirects: 0 });
-      await route.fulfill({ response });
+      const status = response.status();
+      const headers = response.headers();
+      const declared = Number(headers["content-length"] || 0);
+      if (declared && !routeBodyAllowed(declared)) {
+        await route.abort("blockedbyclient");
+        return;
+      }
+      const body = await response.body();
+      if (!routeBodyAllowed(body.length)) {
+        await route.abort("blockedbyclient");
+        return;
+      }
+      await route.fulfill({ status, headers, body });
     } catch (error) {
       await route.abort("blockedbyclient");
     }
@@ -586,7 +613,11 @@ async function run() {
   }
 }
 
-run().catch((error) => {
-  process.stderr.write(`playwright-bridge: ${error.stack || error.message}\n`);
-  process.exit(1);
-});
+if (require.main === module) {
+  run().catch((error) => {
+    process.stderr.write(`playwright-bridge: ${error.stack || error.message}\n`);
+    process.exit(1);
+  });
+}
+
+module.exports = { routeBodyAllowed, ROUTE_BODY_LIMIT };

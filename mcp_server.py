@@ -511,6 +511,115 @@ def _apply_tool_state(state: Optional[dict[str, Any]]) -> None:
             globals()[key] = value
 
 
+class _WindowsJob:
+    """A Job Object with KILL_ON_JOB_CLOSE when Windows allows one.
+
+    ``taskkill /T`` is the fallback; a Job Object also covers a descendant
+    that has been re-parented or whose taskkill call failed.
+    """
+
+    def __init__(self) -> None:
+        self.handle: Any = None
+        self.kernel32: Any = None
+        if os.name != "nt":
+            return
+        try:
+            import ctypes
+            from ctypes import wintypes as wt
+
+            class _Basic(ctypes.Structure):
+                _fields_ = [
+                    ("PerProcessUserTimeLimit", ctypes.c_int64),
+                    ("PerJobUserTimeLimit", ctypes.c_int64),
+                    ("LimitFlags", wt.DWORD),
+                    ("MinimumWorkingSetSize", ctypes.c_size_t),
+                    ("MaximumWorkingSetSize", ctypes.c_size_t),
+                    ("ActiveProcessLimit", wt.DWORD),
+                    ("Affinity", ctypes.c_size_t),
+                    ("PriorityClass", wt.DWORD),
+                    ("SchedulingClass", wt.DWORD),
+                ]
+
+            class _Io(ctypes.Structure):
+                _fields_ = [
+                    ("ReadOperationCount", ctypes.c_uint64),
+                    ("WriteOperationCount", ctypes.c_uint64),
+                    ("OtherOperationCount", ctypes.c_uint64),
+                    ("ReadTransferCount", ctypes.c_uint64),
+                    ("WriteTransferCount", ctypes.c_uint64),
+                    ("OtherTransferCount", ctypes.c_uint64),
+                ]
+
+            class _Extended(ctypes.Structure):
+                _fields_ = [
+                    ("BasicLimitInformation", _Basic),
+                    ("IoInfo", _Io),
+                    ("ProcessMemoryLimit", ctypes.c_size_t),
+                    ("JobMemoryLimit", ctypes.c_size_t),
+                    ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                    ("PeakJobMemoryUsed", ctypes.c_size_t),
+                ]
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.CreateJobObjectW.restype = wt.HANDLE
+            handle = kernel32.CreateJobObjectW(None, None)
+            if not handle:
+                return
+            info = _Extended()
+            info.BasicLimitInformation.LimitFlags = 0x2000  # KILL_ON_JOB_CLOSE
+            if not kernel32.SetInformationJobObject(
+                handle, 9, ctypes.byref(info), ctypes.sizeof(info)
+            ):
+                kernel32.CloseHandle(handle)
+                return
+            self.handle = handle
+            self.kernel32 = kernel32
+        except Exception:
+            self.handle = None
+            self.kernel32 = None
+
+    def assign(self, process: Any) -> bool:
+        if not self.handle:
+            return False
+        opened = None
+        try:
+            raw = getattr(getattr(process, "_popen", None), "process", None)
+            if raw:
+                handle = int(raw)
+            else:
+                # Some multiprocessing builds do not expose the process handle.
+                opened = self.kernel32.OpenProcess(
+                    0x0100 | 0x0001, False, int(process.pid)  # SET_QUOTA|TERMINATE
+                )
+                if not opened:
+                    return False
+                handle = opened
+            return bool(self.kernel32.AssignProcessToJobObject(self.handle, handle))
+        except Exception:
+            return False
+        finally:
+            if opened:
+                try:
+                    self.kernel32.CloseHandle(opened)
+                except Exception:
+                    pass
+
+    def terminate(self) -> None:
+        if self.handle:
+            try:
+                self.kernel32.TerminateJobObject(self.handle, 1)
+            except Exception:
+                pass
+
+    def close(self) -> None:
+        if self.handle:
+            try:
+                self.kernel32.CloseHandle(self.handle)
+            except Exception:
+                pass
+            self.handle = None
+
+
 _TOOL_WORKER: Any = None
 _TOOL_WORKER_LOCK = threading.Lock()
 
@@ -578,11 +687,13 @@ def _stop_tool_worker() -> None:
     _TOOL_WORKER = None
     if not workspace:
         return
-    process, connection = workspace
+    process, connection, job = workspace
     try:
         connection.close()
     except OSError:
         pass
+    if job is not None:
+        job.terminate()
     _terminate_worker_tree(process)
     try:
         process.join(5.0)
@@ -602,6 +713,8 @@ def _stop_tool_worker() -> None:
         process.close()
     except Exception:
         pass
+    if job is not None:
+        job.close()
 
 
 def _run_tool_child(connection: Any) -> None:
@@ -658,11 +771,13 @@ def _ensure_tool_worker(context: Any) -> Any:
         args=(child_connection,),
         daemon=True,
     )
+    job = _WindowsJob()
     try:
         process.start()
     except BaseException:
         child_connection.close()
         parent_connection.close()
+        job.close()
         raise
     child_connection.close()
     if os.name != "nt":
@@ -672,7 +787,10 @@ def _ensure_tool_worker(context: Any) -> Any:
             os.setpgid(process.pid, process.pid)
         except OSError:
             pass
-    _TOOL_WORKER = (process, parent_connection)
+    elif job.handle and not job.assign(process):
+        job.close()
+        job = None
+    _TOOL_WORKER = (process, parent_connection, job)
     return _TOOL_WORKER
 
 
@@ -692,7 +810,7 @@ def _handle_in_process(
     context = multiprocessing.get_context("fork" if os.name != "nt" else "spawn")
     with _TOOL_WORKER_LOCK:
         try:
-            process, connection = _ensure_tool_worker(context)
+            process, connection, _job = _ensure_tool_worker(context)
             connection.send((request, _capture_tool_state()))
         except Exception as exc:
             _stop_tool_worker()

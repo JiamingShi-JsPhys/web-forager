@@ -1,7 +1,7 @@
-# Security audit — 1.3.4-beta.15
+# Security audit — 1.3.4
 
-**Date:** 2026-12-14  
-**Baseline:** the `1.3.4-beta.15` tree, carrying the `1.3.3` stable-release
+**Date:** 2026-12-15  
+**Baseline:** the `1.3.4` tree, carrying the `1.3.3` stable-release
 review (delivery completeness, CSS/PDF coverage, DNS guard, error and
 session paths) on top of the `1.3.3-beta` through `1.3.3-beta.4` work  
 **Scope:** every delivery path in the repository — HTTP fetch, the Python and
@@ -66,7 +66,7 @@ support it.
 | An HTTP response could trickle forever | `requestMaxMs` (default 120 s) bounds headers plus the whole body in addition to the handshake and socket-idle timeouts | `browser/tests/pinning-proxy.test.js::a trickling HTTP response is bounded by an absolute deadline` |
 | A timed-out DNS worker could accumulate threads | A bounded semaphore of 8 slots; a blocked worker holds its slot until the resolver returns, and a full pool refuses new lookups | `tests/test_dns_pinning.py::test_dns_workers_are_bounded_and_fail_closed` |
 | Abandoned MCP tool workers could accumulate | A bounded semaphore of 4 slots; the next call gets `tool_busy` instead of another thread | `tests/test_budget.py::test_abandoned_tool_workers_are_bounded` |
-| A reused Windows profile could keep another identity's explicit ACE | A profile that already existed is audited by default for credential-file and directory ACEs (an inheritable ACE on `Network/` is caught before `Cookies` exists); strict isolation audits every file; AppContainer SIDs and `Everyone:ExecuteFile` are allowed; `WEB_FORAGER_BROWSER_ALLOW_UNSAFE_PROFILE=1` is the opt-out | `browser/tests/permissions.test.js::Windows detects a foreign ACE inside a profile tree`, `::Windows detects an inheritable ACE on a profile directory` |
+| A reused Windows profile could keep another identity's explicit ACE | A profile that already existed is audited by default for credential-file and directory ACEs (an inheritable ACE on `Network/` is caught before `Cookies` exists); strict isolation audits every file; only `S-1-15-2-1`, `S-1-15-2-2` and `S-1-15-3-*` are allowed; the walk skips reparse points; `WEB_FORAGER_BROWSER_ALLOW_UNSAFE_PROFILE=1` is the opt-out | `browser/tests/permissions.test.js::Windows detects a foreign ACE inside a profile tree`, `::Windows detects an inheritable ACE on a profile directory` |
 | Browser robots.txt was checked then resolved a second time | `fetchText()` connects to the `resolvePublicAddress()` answer with the original Host/SNI and re-pins every redirect | `browser/tests/robots.test.js::robots.txt connects to the checked address, not a second DNS answer` |
 | IPv6 site-local, ORCHIDv2 and uncompressed forms were treated as public | `fec0::/10` is blocked and IPv6 input is canonicalized before the prefix checks in both languages | `browser/tests/netguard.test.js`, `tests/test_netguard.py` |
 | `browser_run` could spawn unbounded browser chains | Two concurrent runs; the next gets `tool_busy` | `browser/tests/mcp-boundaries.test.js::browser_run concurrency is bounded` |
@@ -77,6 +77,7 @@ support it.
 | The bridge could be asked to read `file://` or another scheme | `goto()` accepts only http(s) before the browser starts | `browser/tests/real-chromium.test.js::the real bridge refuses a file:// navigation` |
 | A screenshot was written before its DACL | An empty `0600` file is created and restricted first; Playwright overwrites it and the DACL is verified again | browser suite (bridge smoke) |
 | Browser tests never started the real bridge | Two real-Chromium tests spawn `playwright-bridge.js` and exercise scheme refusal and private-target blocking | `browser/tests/real-chromium.test.js` |
+| The route guard could buffer an arbitrarily large response | Bodies above `WEB_FORAGER_BROWSER_MAX_BYTES` (default 32 MiB) are refused and fulfilled explicitly by status/headers/body | `browser/tests/route-limit.test.js` |
 | `npm pack --ignore-scripts` could ship `__pycache__`/`.pyc` | `files` carries negative patterns in addition to the `prepack` clean hook; a test runs the real dry-run pack | `browser/tests/manifest.test.js::npm pack excludes caches even when lifecycle scripts are disabled` |
 | The browser CLI/bridge received the whole parent environment | `childEnv()` forwards only platform paths, Playwright paths and `WEB_FORAGER_*` switches; a planted non-`WEB_FORAGER` secret is asserted absent | `browser/tests/mcp-boundaries.test.js::the browser child does not inherit unrelated secrets` |
 | `browser_run` honoured the schema `enum` only as advice | The server checks the eight MCP playbooks and rejects `page-read`/unknown names | `browser/tests/mcp-boundaries.test.js::browser_run rejects a playbook outside the MCP list` |
@@ -205,9 +206,7 @@ These are known and documented; they are not silent.
   Form XObject boundaries. A PDF containing a form reports
   `form_xobjects > 0` and `checked: false`; the record is `inconclusive` and
   `paranoid` withholds it. The state itself is still not isolated.
-- **The browser route guard buffers a fetched response before fulfilling it.** There is no explicit byte cap on `route.fetch`; a very large public body can pressure bridge memory.
-- **The profile ACL walk follows directory junctions.** `Get-ChildItem -Recurse` can leave the profile through a reparse point; writing one requires write access to the profile.
-- **`S-1-15-*` is allowed broadly** as the Chromium sandbox/AppContainer identity; an owner/admin could grant such a package access to a credential file.
+- **Playwright's `route.fetch` buffers a response before the byte limit is applied.** The bridge refuses an over-limit body, but the initial allocation is Playwright's.
 - **Cross-origin stylesheets are not fetched.** Same-origin `<link
   rel="stylesheet">` files and one `@import` level are read under
   `strict`/`paranoid`, so a `display:none` class from a linked sheet is applied
@@ -256,8 +255,8 @@ has no row, so the table cannot drift from the code.
 ## Verification
 
 ```bash
-python -m pytest                      # 697 collected: 694 passed, 3 skipped
-node --test "browser/tests/*.test.js" # 158 tests: 153 passed, 5 skipped without Playwright
+python -m pytest                      # 698 collected: 695 passed, 3 skipped
+node --test "browser/tests/*.test.js" # 160 tests: 155 passed, 5 skipped without Playwright
 python run.py --action eval-injection --gates off,mark,strict,paranoid
 ```
 

@@ -1,5 +1,49 @@
 # Changelog
 
+## 1.3.4 — 2026-12-15
+
+Stable release of the 1.3.4 line. The beta notes below record every step; this is the summary of what 1.3.4 delivers.
+
+### Network isolation
+- **Python direct HTTP pins the checked IP.** Each redirect hop resolves once, checks every answer, and connects through a `HTTPConnection._new_conn` hook on urllib3 1.26 through 2.6; `Host`, SNI and certificate verification keep the original name. Pin keys match urllib3's per-label IDNA, a pin miss or an unexpected connection host fails closed, and nested robots/redirect scopes are restored correctly. Raw backslashes in URLs are refused so the guard and the client parse the same authority.
+- **Launched Chromium uses an authenticated local pinning proxy.** The proxy resolves once, rejects private answers, connects to the checked IP, limits target ports to 80/443 by default, bounds concurrency, and has DNS/handshake/body/tunnel deadlines plus a 16-lookup DNS in-flight cap. Python Playwright rendering uses the same proxy (with WebTransport/WebRTC/QUIC limits, blocked service workers, closed WebSockets, robots re-checks and the 80/443 port default).
+- **A request through an external proxy is checked but not target-pinned**, and the record warns; `WEB_FORAGER_NO_ENV_PROXY=1` opts out. CDP attach is refused by default and is explicitly unsafe; WebRTC UDP still needs OS/container egress control.
+
+### Credentials and resources
+- **Windows credential files** get exact owner-only DACLs before content (storage state, screenshots), reused profiles are audited for foreign ACEs on credential files and directories with a precise AppContainer allowlist and a junction-safe walk, and session temp files use a random `wx`/0600 name with fsync.
+- **MCP tool calls run in a cancellable child process.** A timeout kills the worker's process tree (POSIX process group / Windows Job Object + `taskkill /T`); guidance state survives a worker restart. `route.fetch` responses are capped at 32 MiB by default.
+- **Input screening** is unchanged: the 268-entry corpus scores 268/268, `paranoid` delivers no malicious body (0/220), and the documented coverage boundaries remain (CSS variables, cross-origin CSS, images without OCR, PDF Form XObjects, screenshots, novel rewrites).
+
+### Measured
+- 698 collected Python tests (695 passed, 3 skipped), 160 browser tests (155 passed; 5 real-Chromium tests skip without Playwright), real Chromium 5/5, and the frozen 268-entry corpus with the matrix `mark` 220/220, `strict` 98/220, `paranoid` 0/220.
+
+## 1.3.4-beta.16 — 2026-12-15
+
+### Hardened (browser route)
+
+- **Browser responses have a byte limit.** The route guard reads the response, refuses a declared `Content-Length` or actual body above `WEB_FORAGER_BROWSER_MAX_BYTES` (default 32 MiB), and fulfills with explicit `status`/`headers`/`body`. A hostile public page can no longer make the bridge hold and hand over an arbitrarily large body. Playwright's `route.fetch` still buffers before the check, so the limit bounds what is accepted, not the initial allocation.
+
+### Hardened (MCP process tree)
+
+- **Windows workers also get a Job Object with KILL_ON_JOB_CLOSE.** The worker is assigned to the job after start (opening a process handle when multiprocessing does not expose one); a timeout calls `TerminateJobObject` as well as `taskkill /T /F`, so a failed or re-parented descendant is still covered. A test asserts the job exists on Windows; the grandchild test still proves the tree dies.
+
+### Hardened (Windows profile)
+
+- **AppContainer SIDs are allowlisted precisely.** Only `S-1-15-2-1`, `S-1-15-2-2` and the per-app `S-1-15-3-*` range are accepted; other `S-1-15-*` identities are reported.
+- **The ACL walk skips reparse points.** A junction inside the profile is not descended, so the audit cannot be sent outside the profile or loop. A Windows test creates a junction to an external directory with a foreign ACE and asserts it is ignored.
+
+### Measured
+
+- 698 collected Python tests (695 passed, 3 skipped), 160 browser tests (155 passed; 5 real-Chromium tests skip when Playwright is absent), real Chromium 5/5, and the frozen 268-entry corpus 268/268 with the same gate matrix: `mark` 220/220 malicious delivered, `strict` 98/220, `paranoid` 0/220.
+
+### Still residual
+
+- **`dns.lookup()` cannot be cancelled;** it is capped at 16 in-flight lookups and fails closed when full.
+- **`route.fetch` buffers the response before the byte limit is applied.**
+- **A request through an external proxy is checked but the proxy chooses the target IP.**
+- **CDP attach and WebRTC UDP need OS/container egress control.**
+- `color: var(--x)`, cross-origin CSS, images, PDF Form XObject and screenshot content remain text-screen boundaries.
+
 ## 1.3.4-beta.15 — 2026-12-14
 
 ### Hardened (render egress)

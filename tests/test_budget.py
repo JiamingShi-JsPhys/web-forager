@@ -215,3 +215,17 @@ def test_tool_state_carries_the_last_call_time(monkeypatch):
     assert state["_LAST_CALL_AT"] == 123.0
     mcp_server._apply_tool_state({**state, "_LAST_CALL_AT": 0.0})
     assert mcp_server._LAST_CALL_AT == 0.0
+
+
+def test_windows_worker_uses_a_job_object():
+    if os.name != "nt":
+        pytest.skip("Windows only")
+    import multiprocessing
+
+    context = multiprocessing.get_context("spawn")
+    process, connection, job = mcp_server._ensure_tool_worker(context)
+    try:
+        assert job is not None
+        assert job.handle
+    finally:
+        mcp_server._stop_tool_worker()

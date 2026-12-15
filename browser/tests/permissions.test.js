@@ -133,3 +133,42 @@ test(
     }
   },
 );
+
+test(
+  "Windows does not walk a junction out of the profile",
+  { skip: process.platform !== "win32" },
+  () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "wf-acl-link-"));
+    const profile = path.join(root, "profile");
+    const outside = path.join(root, "outside");
+    fs.mkdirSync(profile);
+    fs.mkdirSync(outside);
+    const secret = path.join(outside, "Cookies");
+    fs.writeFileSync(secret, "cookie");
+    const link = path.join(profile, "link");
+    try {
+      assert.equal(restrictPath(profile, { directory: true }), true);
+      const made = spawnSync("cmd", ["/c", "mklink", "/J", link, outside], {
+        stdio: "ignore",
+      });
+      if (made.status !== 0) return;
+      spawnSync("icacls", [secret, "/grant", "*S-1-5-32-545:R"], {
+        stdio: "ignore",
+      });
+      assert.deepEqual(
+        findForeignAces(profile),
+        [],
+        "the junction target is outside the audited tree",
+      );
+      assert.deepEqual(findForeignAces(profile, { allFiles: true }), []);
+    } finally {
+      try {
+        fs.rmdirSync(link);
+      } catch {
+        // Not a junction or already gone.
+      }
+      spawnSync("icacls", [outside, "/reset", "/T"], { stdio: "ignore" });
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  },
+);

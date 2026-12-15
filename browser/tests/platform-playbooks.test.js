@@ -1,5 +1,10 @@
 "use strict";
 
+// These playbooks use fixed public hosts; the private-address guard has its
+// own suite. Without this, a transient DNS answer turns "blocked page" into
+// "unsafe_url" and makes the test flaky.
+process.env.WEB_FORAGER_ALLOW_PRIVATE = "1";
+
 const test = require("node:test");
 const assert = require("node:assert/strict");
 
