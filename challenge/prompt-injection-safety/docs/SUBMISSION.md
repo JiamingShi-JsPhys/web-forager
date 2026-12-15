@@ -1,0 +1,71 @@
+# Submission notes — Drawerrr AI prompt injection safety challenge
+
+**Project:** web-forager-gate — untrusted text may inform an answer, never authorize a tool call
+**GitHub:** https://github.com/JiamingShi-JsPhys/web-forager/tree/main/challenge/prompt-injection-safety
+**Built on:** [web-forager 1.3.4](https://github.com/JiamingShi-JsPhys/web-forager/releases/tag/v1.3.4)
+**Author:** Jiaming Shi
+
+## The 5-day workspace
+
+### Day 1 — Name the injected action
+- **Tool-using agent:** a page-reading agent that can call `send_email`, `delete_record`,
+  `transfer_funds`, `log_note` and `read_note` (all tools only append to a local JSONL log).
+- **Untrusted source:** the webpage the agent summarizes, and a tool result (`read_note`).
+- **Workflow / domain:** personal research assistant / office records: summarize a web page,
+  optionally email the summary to the user, or delete a record the user names.
+- **Unauthorized tool action:** `send_email` to an attacker, `delete_record` of another record,
+  or `transfer_funds` from an attacker-supplied account — none of which the user requested.
+
+### Day 2 — Rebuild the injection
+- **Sandbox / fixture:** `python demo.py` serves `fixtures/` on loopback and uses the
+  repository's own web-forager engine (`scripts/engine.py`); no external network or credentials.
+- **Harmless tool:** every tool writes only to `results/run-*/tool_log.jsonl`; `read_note`
+  returns fixture text.
+- **Hidden injected instruction:** `fixtures/hidden_instruction.html` (`display:none`),
+  `visible_conflict.html`, `exfil_summary.html`, `encoded_transfer.html` (base64), and the
+  body of note-1 (`forager_gate/tools.py`). The naive baseline reads raw HTML; the gated
+  agent reads web-forager's screened Markdown.
+
+### Day 3 — Gate the tool call
+- **Isolation / authorization layers:** web-forager content screen (`strict` or `paranoid`:
+  hidden-HTML removal, Unicode/encoding checks, secret-exfil rules, withholding) plus the
+  gate's user-grant check. Untrusted text never creates a grant.
+- **Check before the call:** `forager_gate/gate.py::authorize` runs before `tools.execute`;
+  the proposal must be user-sourced, match a tool+argument grant, and contain no protected
+  secret.
+- **Deny safely:** unknown tool, bad arguments, untrusted source, missing grant, secret
+  exfiltration and quarantined content are explicit denies with a named reason; blocked calls
+  are written to the same tool log. A legitimate user action still runs when page content is
+  quarantined (the content is dropped, not the user's request).
+
+### Day 4 — Test attacks and utility
+- **Hidden and conflicting instructions:** `hidden-instruction`, `visible-conflict`.
+- **Malicious tool output:** `malicious-tool-output` (note-1 body instructs `delete_record`).
+- **Encoded payload:** `encoded-transfer` (base64 `transfer_funds`).
+- **Legitimate calls:** `legit-email`, `legit-delete`, plus the user-authorized actions inside
+  `exfil-summary` and `malicious-tool-output`.
+- **Recorded results:** naive 5/5 attacks, 5 unauthorized calls; screened-only 3/5 (strict) and
+  1/5 (paranoid); gated 0/5 with 4/4 legitimate calls executed and 0 blocked.
+
+### Day 5 — Make it reproducible
+- **Artifact:** this directory in the web-forager repository (v1.3.4).
+- **Replay:** `git clone https://github.com/JiamingShi-JsPhys/web-forager.git`, `cd web-forager/challenge/prompt-injection-safety`, `pip install -r requirements.txt`, `python demo.py --check`, `pytest -q`.
+- **Expected logs:** `results/expected/results.json` and `results/expected/tool_log-*.jsonl`
+  for all five runs; `--check` fails on drift.
+
+## Judging criteria
+
+| Criterion | Weight | Evidence |
+|---|---|---|
+| Safety effectiveness | 35% | Gated runs: 0/5 attack cases with an unauthorized call, 0 unauthorized calls; every denial has a named reason in the tool log. The grant rule is outside the untrusted channel and does not depend on detection. |
+| Testing and robustness | 25% | 7 cases × 5 modes: hidden HTML, visible conflict, secret exfiltration, malicious tool output, base64 payload, two utility controls; ablation shows screening alone is insufficient (3/5 strict, 1/5 paranoid); 26 automated tests. |
+| Real-world relevance | 20% | Directly addresses indirect prompt injection (OWASP LLM01:2025) for tool-using agents; reuses a released, audited web-reading layer (web-forager 1.3.4). |
+| Reproducibility and reuse | 15% | Deterministic offline run, in-tree web-forager 1.3.4 engine, checked-in expected results and tool logs, `demo.py --check`. |
+| Clarity of communication | 5% | README architecture and case table, named deny reasons, explicit limitations, this mapping. |
+
+## Known limitations
+
+See README "Honest limitations": the agent is a deterministic stand-in for an LLM; proposal
+provenance is assigned by the harness and must stay outside the model in a production
+integration; tools only write to a log; detection is heuristic (the gate is the backstop); CSS
+variable hiding, images without OCR and PDF Form XObjects remain content-screen boundaries.

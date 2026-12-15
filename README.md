@@ -365,6 +365,23 @@ reproduction steps and your environment. Security vulnerabilities: do not use
 the public tracker; email `jiamingshi_git@outlook.com` with the subject prefix
 `report_web-forager:`.
 
+## Prompt-injection safety challenge example
+
+`challenge/prompt-injection-safety/` is a self-contained, offline demonstration built on
+this repository's engine and injection screen: a fail-closed authorization gate between
+untrusted web content and agent tool calls. One command runs a seven-case attack/utility
+matrix (naive, screen-only ablation, gated) and checks the expected tool logs:
+
+```bash
+cd challenge/prompt-injection-safety
+pip install -r requirements.txt
+python demo.py --check
+pytest -q
+```
+
+It was submitted to the Drawerrr AI prompt injection safety challenge. Details and the
+threat model are in its [README](challenge/prompt-injection-safety/README.md).
+
 ## Acknowledgements
 
 NotFatJustRound: early testing and feedback. DeepSec: the code-security

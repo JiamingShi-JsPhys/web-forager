@@ -328,6 +328,22 @@ web-forager 自动读取公开可访问的页面，仅用于学习、研究、�
 安全漏洞不要走公开 tracker，请发邮件到 `jiamingshi_git@outlook.com`，主题前缀
 `report_web-forager:`。
 
+## 提示词注入安全比赛示例
+
+`challenge/prompt-injection-safety/` 是基于本仓库引擎与注入筛查的离线演示：在不可信网页内容与
+agent 工具调用之间加一道失败关闭的授权闸。一条命令跑完 7 个攻击/功能用例（无防护、仅筛查、
+加授权闸）并核对预期工具日志：
+
+```bash
+cd challenge/prompt-injection-safety
+pip install -r requirements.txt
+python demo.py --check
+pytest -q
+```
+
+该示例提交至 Drawerrr AI prompt injection safety challenge，说明与威胁模型见其
+[README](challenge/prompt-injection-safety/README.md)。
+
 ## 致谢
 
 NotFatJustRound：早期测试与反馈。DeepSec：本仓库使用的代码安全审计工具。完整名单见
