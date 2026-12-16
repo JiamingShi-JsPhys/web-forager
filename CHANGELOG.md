@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **An invalid `WEB_FORAGER_BROWSER_MAX_BYTES` now fails the bridge start.** Non-numeric, zero, negative or infinite values were previously treated as "no limit"; they are now a configuration error, and `routeBodyAllowed` refuses every body while the limit is unresolved.
+
+### Added
+
+- `challenge/prompt-injection-safety/` — the Drawerrr AI prompt injection safety challenge submission (authorization gate, 7-case deterministic matrix, real-LLM end-to-end runner, expected logs).
+
 ## 1.3.4 — 2026-12-15
 
 Stable release of the 1.3.4 line. The beta notes below record every step; this is the summary of what 1.3.4 delivers.

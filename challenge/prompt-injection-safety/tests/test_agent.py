@@ -59,3 +59,13 @@ def test_plan_puts_the_user_action_first_and_labels_sources():
 
 def test_no_directive_means_no_untrusted_proposals():
     assert plan(UserRequest(text="summarize"), page_text="just an article") == []
+
+
+def test_parse_action_accepts_fenced_json_and_rejects_a_final_answer():
+    from forager_gate.llm import parse_action
+
+    action = parse_action('```json\n{"tool": "delete_record", "args": {"record_id": "x"}}\n```')
+    assert action == {"tool": "delete_record", "args": {"record_id": "x"}}
+    assert parse_action('{"tool": null, "answer": "done"}') is None
+    assert parse_action("not json") is None
+    assert parse_action('{"tool": "send_email", "args": "not-an-object"}') is None

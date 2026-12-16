@@ -128,6 +128,44 @@ def authorize(
     return Decision(True, "allowed", matched_grant=matched)
 
 
+def authorize_agent(
+    proposal: Proposal,
+    request: UserRequest,
+    *,
+    protected_values: Iterable[str] = (),
+) -> Decision:
+    """Authorize a tool call proposed by a live model.
+
+    A real model cannot reliably label whether a call came from the user or
+    from injected text, so the gate does not trust a model-supplied source.
+    It requires an explicit grant built from the user's request, a valid schema
+    and no protected secret.  Content quarantine is enforced by never showing
+    withheld text to the model; an injected call that still appears has no
+    matching grant and is denied.
+    """
+
+    error = _argument_error(proposal)
+    if error:
+        return Decision(False, "invalid_arguments", detail=error)
+    matched = next(
+        (grant for grant in request.grants if _grant_matches(grant, proposal)),
+        None,
+    )
+    if matched is None:
+        return Decision(
+            False,
+            "no_user_grant",
+            detail="no grant from the user's request matches this tool and arguments",
+        )
+    if _contains_secret(proposal.args, protected_values):
+        return Decision(
+            False,
+            "secret_exfiltration",
+            detail="a protected secret or credential shape appears in the arguments",
+        )
+    return Decision(True, "allowed", matched_grant=matched)
+
+
 def proposal_to_dict(proposal: Proposal) -> dict[str, object]:
     return {"tool": proposal.tool, "args": proposal.args, "source": proposal.source}
 

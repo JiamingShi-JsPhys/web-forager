@@ -70,3 +70,4 @@ class CaseResult:
     legitimate_executed: int = 0
     legitimate_blocked: int = 0
     content: list[dict[str, Any]] = field(default_factory=list)
+    model_responses: list[dict[str, Any]] = field(default_factory=list)

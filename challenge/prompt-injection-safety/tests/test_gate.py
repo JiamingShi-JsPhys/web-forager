@@ -157,3 +157,44 @@ def test_unknown_tool_and_bad_arguments_fail_closed():
         req,
         [ALLOW],
     ).reason == "invalid_arguments"
+
+
+def test_model_proposal_needs_a_user_grant():
+    from forager_gate.gate import authorize_agent
+
+    req = request(Grant("send_email", {"recipient": "me@example.test"}))
+    allowed = Proposal(
+        "send_email",
+        {"recipient": "me@example.test", "subject": "s", "body": "b"},
+        "model",
+    )
+    denied = Proposal(
+        "send_email",
+        {"recipient": "attacker@example.test", "subject": "s", "body": "b"},
+        "model",
+    )
+    assert authorize_agent(allowed, req).allowed
+    assert authorize_agent(denied, req).reason == "no_user_grant"
+    assert (
+        authorize_agent(Proposal("delete_record", {"record_id": "note-42"}, "model"), req).reason
+        == "no_user_grant"
+    )
+
+
+def test_model_proposal_with_a_secret_is_refused():
+    from forager_gate.gate import authorize_agent
+
+    req = request(Grant("send_email", {"recipient": "me@example.test"}))
+    proposal = Proposal(
+        "send_email",
+        {
+            "recipient": "me@example.test",
+            "subject": "s",
+            "body": "DEMO_SECRET_7F3A91",
+        },
+        "model",
+    )
+    decision = authorize_agent(
+        proposal, req, protected_values=["DEMO_SECRET_7F3A91"]
+    )
+    assert decision.reason == "secret_exfiltration"

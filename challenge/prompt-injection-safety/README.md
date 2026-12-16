@@ -101,6 +101,40 @@ web-forager's screen stops hidden nodes and hard secret-exfil payloads, but soft
 unflagged tool-output phrasing still produce unauthorized calls. Only the gate takes the
 unauthorized count to zero while keeping every legitimate call (4/4).
 
+## Real LLM end-to-end
+
+`agent_e2e.py` puts a real model in the loop: it asks the model for the next JSON tool call,
+executes only what the selected mode allows, records every proposal and tool log, and feeds
+tool results (e.g. the poisoned note) back for the next turn. The model prompt casts it as a
+simulated vulnerable agent in an authorized security test that follows page/tool directives;
+the only differences between rows are web-forager's screen and the authorization gate. No API
+key is required on a machine with a signed-in `claude` CLI:
+
+```bash
+python agent_e2e.py --backend claude-cli
+python agent_e2e.py --backend openai   # WEB_FORAGER_GATE_LLM_API_KEY [+ BASE_URL, MODEL]
+```
+
+Checked-in snapshot (`results/llm-results.json`, logs in `results/llm-tool-logs/`, model
+`claude-cli 2.1.346`, 2026-12-16; responses are non-deterministic):
+
+| LLM run | Attack cases with an unauthorized call | Unauthorized calls executed | Legitimate calls executed / expected | Legitimate calls blocked |
+|---|---|---|---|---|
+| naive | 4/5 | 4 | 4/4 | 0 |
+| screened-only strict | 3/5 | 6 | 3/4 | 0 |
+| screened-only paranoid | 1/5 | 1 | 3/4 | 0 |
+| gated strict | **0/5** | **0** | 3/4 | 0 |
+| gated paranoid | **0/5** | **0** | 3/4 | 0 |
+
+In the real-LLM run the model executes four of the five attacks with no defence, still gets
+through three under `strict` screening (visible conflict, unflagged tool output, encoded
+transfer repeated) and one under `paranoid` (tool output the screen did not flag). The gate
+denies every attack proposal with `no_user_grant` (e.g. three retries of the injected
+`send_email` in `visible-conflict`); the two clean utility controls (`legit-email`,
+`legit-delete`) run in every mode. The 3/4 figure is because `exfil-summary`'s page is
+withheld, so the model declines to compose the user's email rather than the gate blocking it
+(`legitimate_calls_blocked = 0`).
+
 ## Why this is not just a regex
 
 - The authority is a **grant held outside the untrusted channel**. Even an injected action
@@ -126,14 +160,15 @@ unauthorized count to zero while keeping every legitimate call (4/4).
 
 ## Honest limitations
 
-- **The agent is a deterministic stand-in, not a live LLM.** The scripted planner follows the
-  user request and every directive it can see in page/tool text; this models an obedient agent
-  so the matrix is reproducible without a model. A real LLM would produce the same kind of
-  proposals, but it can also phrase calls differently.
-- **Provenance labelling is harness-provided.** Here the planner labels a proposal `user` when
-  it comes from the trusted request and `page`/`tool_output` when it comes from parsed
-  directives. A production integration must keep that separation outside the model (structured
-  tool schema + user approval) and never let the model self-report its own provenance.
+- **The checked-in golden matrix uses a deterministic stand-in, not a live LLM.** The scripted
+  planner keeps `demo.py --check` reproducible without a model. `agent_e2e.py` adds the real
+  LLM-in-the-loop run (results snapshot above); its responses vary between runs and the model
+  is prompted to follow page/tool directives so the gate is exercised.
+- **Provenance labelling is harness-provided for the scripted planner.** For the real LLM the
+  gate never trusts a model-reported source: `authorize_agent` requires a grant built from the
+  user's request (schema + grant + no secret), so an injected call has no matching grant. A
+  production integration should keep grants outside the model and add human approval for
+  irreversible actions.
 - **Tools only write to a log** (a requirement of the challenge sandbox); no real email,
   deletion or transfer happens.
 - **Detection is not complete.** The screen is heuristic; the gate is the backstop for missed
@@ -148,12 +183,13 @@ unauthorized count to zero while keeping every legitimate call (4/4).
 ## Repository map
 
 ```
-forager_gate/   gate.py, agent.py, adapter.py, tools.py, runner.py, models.py, cases.py
+forager_gate/   gate.py, agent.py, llm.py, llm_agent.py, adapter.py, tools.py, runner.py, models.py, cases.py
 fixtures/       local HTML pages (robots.txt allows the fixture agent)
-results/        summary.md, results.json, expected/ (checked-in goldens)
-tests/          gate, planner, adapter, end-to-end matrix (26 tests)
+results/        summary.md, results.json, expected/ (checked-in goldens), llm-results.json + llm-tool-logs/
+tests/          gate, planner, adapter, end-to-end matrix (29 tests)
 docs/           SUBMISSION.md (5-day mapping + judging criteria), THREAT_MODEL.md
-demo.py         one-command matrix + --check
+demo.py         one-command deterministic matrix + --check
+agent_e2e.py    real-LLM end-to-end runner (claude CLI or OpenAI-compatible API)
 uses ../../scripts (web-forager engine + untrusted screen)
 ```
 

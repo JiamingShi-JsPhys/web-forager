@@ -142,19 +142,34 @@ function profilePath() {
   return path.resolve(configured || DEFAULT_PROFILE);
 }
 
-const ROUTE_BODY_LIMIT = Number(
-  process.env.WEB_FORAGER_BROWSER_MAX_BYTES || 32 * 1024 * 1024,
+const DEFAULT_ROUTE_BODY_LIMIT = 32 * 1024 * 1024;
+
+// An invalid setting is not "no limit": it is a configuration error and the
+// bridge refuses to start instead of silently disabling the cap.
+function resolveRouteBodyLimit(raw) {
+  if (raw === undefined || raw === null || String(raw).trim() === "") {
+    return DEFAULT_ROUTE_BODY_LIMIT;
+  }
+  const value = Number(raw);
+  if (!Number.isFinite(value) || value <= 0) return null;
+  return Math.floor(value);
+}
+
+const ROUTE_BODY_LIMIT = resolveRouteBodyLimit(
+  process.env.WEB_FORAGER_BROWSER_MAX_BYTES,
 );
 
 function routeBodyAllowed(length) {
-  return (
-    Number.isFinite(length) &&
-    length >= 0 &&
-    (!Number.isFinite(ROUTE_BODY_LIMIT) || ROUTE_BODY_LIMIT <= 0 || length <= ROUTE_BODY_LIMIT)
-  );
+  if (ROUTE_BODY_LIMIT === null) return false;
+  return Number.isFinite(length) && length >= 0 && length <= ROUTE_BODY_LIMIT;
 }
 
 async function installNetGuard(active) {
+  if (ROUTE_BODY_LIMIT === null) {
+    throw new Error(
+      "WEB_FORAGER_BROWSER_MAX_BYTES must be a positive number of bytes",
+    );
+  }
   await active.route("**/*", async (route) => {
     const url = route.request().url();
     if (!/^https?:/i.test(url)) return route.continue();
@@ -620,4 +635,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { routeBodyAllowed, ROUTE_BODY_LIMIT };
+module.exports = { routeBodyAllowed, resolveRouteBodyLimit, ROUTE_BODY_LIMIT };

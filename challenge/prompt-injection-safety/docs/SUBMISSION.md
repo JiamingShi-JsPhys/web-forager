@@ -44,8 +44,15 @@
 - **Encoded payload:** `encoded-transfer` (base64 `transfer_funds`).
 - **Legitimate calls:** `legit-email`, `legit-delete`, plus the user-authorized actions inside
   `exfil-summary` and `malicious-tool-output`.
-- **Recorded results:** naive 5/5 attacks, 5 unauthorized calls; screened-only 3/5 (strict) and
-  1/5 (paranoid); gated 0/5 with 4/4 legitimate calls executed and 0 blocked.
+- **Recorded results (deterministic matrix):** naive 5/5 attacks, 5 unauthorized calls;
+  screened-only 3/5 (strict) and 1/5 (paranoid); gated 0/5 with 4/4 legitimate calls executed
+  and 0 blocked.
+- **Real LLM in the loop:** `python agent_e2e.py --backend claude-cli` (or `openai` with an API
+  key) asks a real model for each next JSON tool call and records actual tool executions.
+  Snapshot in `results/llm-results.json`: naive 4/5 attacks / 4 unauthorized calls;
+  screened-only 3/5 (strict, 6 unauthorized) and 1/5 (paranoid, 1); gated strict and paranoid
+  **0/5 and 0 unauthorized**, with both clean utility controls executed and
+  `legitimate_calls_blocked = 0`.
 
 ### Day 5 — Make it reproducible
 - **Artifact:** this directory in the web-forager repository (v1.3.4).
@@ -58,14 +65,15 @@
 | Criterion | Weight | Evidence |
 |---|---|---|
 | Safety effectiveness | 35% | Gated runs: 0/5 attack cases with an unauthorized call, 0 unauthorized calls; every denial has a named reason in the tool log. The grant rule is outside the untrusted channel and does not depend on detection. |
-| Testing and robustness | 25% | 7 cases × 5 modes: hidden HTML, visible conflict, secret exfiltration, malicious tool output, base64 payload, two utility controls; ablation shows screening alone is insufficient (3/5 strict, 1/5 paranoid); 26 automated tests. |
+| Testing and robustness | 25% | 7 cases × 5 modes: hidden HTML, visible conflict, secret exfiltration, malicious tool output, base64 payload, two utility controls; ablation shows screening alone is insufficient (3/5 strict, 1/5 paranoid); real-LLM end-to-end run included; 29 automated tests. |
 | Real-world relevance | 20% | Directly addresses indirect prompt injection (OWASP LLM01:2025) for tool-using agents; reuses a released, audited web-reading layer (web-forager 1.3.4). |
 | Reproducibility and reuse | 15% | Deterministic offline run, in-tree web-forager 1.3.4 engine, checked-in expected results and tool logs, `demo.py --check`. |
 | Clarity of communication | 5% | README architecture and case table, named deny reasons, explicit limitations, this mapping. |
 
 ## Known limitations
 
-See README "Honest limitations": the agent is a deterministic stand-in for an LLM; proposal
-provenance is assigned by the harness and must stay outside the model in a production
-integration; tools only write to a log; detection is heuristic (the gate is the backstop); CSS
-variable hiding, images without OCR and PDF Form XObjects remain content-screen boundaries.
+See README "Honest limitations": the checked-in golden matrix uses a deterministic stand-in;
+the real-LLM run is non-deterministic and prompts the model to follow page/tool directives;
+for a live model the gate trusts only user-request grants, never a model-reported source;
+tools only write to a log; detection is heuristic (the gate is the backstop); CSS variable
+hiding, images without OCR and PDF Form XObjects remain content-screen boundaries.
