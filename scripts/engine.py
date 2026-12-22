@@ -57,7 +57,7 @@ from bs4.element import NavigableString, Tag
 
 from . import delivery, untrusted
 
-__version__ = "1.3.4"
+__version__ = "1.3.5-beta"
 
 DEFAULT_USER_AGENT = (
     f"WebForager/{__version__} (Information Gathering; "
@@ -220,6 +220,18 @@ def _env_flag(name: str) -> bool:
     return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
 
 
+def _strict_isolation() -> bool:
+    """High-security deployment: end-to-end target pinning only.
+
+    ``WEB_FORAGER_STRICT_ISOLATION=1`` disables inherited environment proxies
+    and refuses an explicit ``--proxy``, because an external proxy chooses the
+    target address itself and breaks the DNS pin.  The browser bridge honours
+    the same switch for CDP attach and profile audits.
+    """
+
+    return os.environ.get("WEB_FORAGER_STRICT_ISOLATION", "").strip() == "1"
+
+
 def _ocr_from_env() -> bool:
     """Optional OCR.  Operator setting only; never an MCP parameter."""
 
@@ -358,6 +370,11 @@ class FetchConfig:
             scheme = self.proxy.split("://", 1)[0].lower()
             if scheme not in ("http", "https", "socks5", "socks5h"):
                 raise ValueError("proxy must be an http(s) or socks5 URL")
+        if self.proxy and _strict_isolation():
+            raise ValueError(
+                "WEB_FORAGER_STRICT_ISOLATION=1 refuses an external proxy: "
+                "the proxy, not this process, would choose the target address"
+            )
         if not self.user_agent or len(self.user_agent) < 8:
             raise ValueError("user_agent must be a descriptive string")
 
@@ -888,6 +905,8 @@ def _proxy_for(url: str, session: Optional[requests.Session] = None) -> str:
         if session is not None:
             settings = session.merge_environment_settings(url, {}, None, None, None)
             proxies = settings.get("proxies") or {}
+        elif _strict_isolation():
+            return ""
         else:
             proxies = requests.utils.get_environ_proxies(url)
         return requests.utils.select_proxy(url, proxies) or ""
@@ -905,7 +924,7 @@ def _configured_session(config: FetchConfig) -> requests.Session:
     session = requests.Session()
     if config.proxy:
         session.proxies.update({"http": config.proxy, "https": config.proxy})
-    if os.environ.get("WEB_FORAGER_NO_ENV_PROXY") == "1":
+    if _strict_isolation() or os.environ.get("WEB_FORAGER_NO_ENV_PROXY") == "1":
         session.trust_env = False
     return session
 

@@ -157,6 +157,23 @@ def test_no_env_proxy_disables_environment_proxies(monkeypatch):
         fetcher.close()
 
 
+def test_strict_isolation_disables_environment_proxies(monkeypatch):
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9")
+    monkeypatch.setenv("WEB_FORAGER_STRICT_ISOLATION", "1")
+    fetcher = engine.HttpFetcher(engine.FetchConfig())
+    try:
+        assert engine._proxy_for("https://example.test/", fetcher.session) == ""
+        assert engine._proxy_for("https://example.test/") == ""
+    finally:
+        fetcher.close()
+
+
+def test_strict_isolation_refuses_an_explicit_proxy(monkeypatch):
+    monkeypatch.setenv("WEB_FORAGER_STRICT_ISOLATION", "1")
+    with pytest.raises(ValueError, match="STRICT_ISOLATION"):
+        engine.FetchConfig(proxy="http://127.0.0.1:7890").validate()
+
+
 def test_the_hook_swaps_and_restores_the_dns_host(monkeypatch):
     import urllib3.connection
 

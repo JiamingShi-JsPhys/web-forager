@@ -30,7 +30,7 @@ read, a missed payload becomes an unauthorized action.
 
 Two independent layers:
 
-1. **Content layer (web-forager 1.3.4).** Every page is fetched through the vendored engine:
+1. **Content layer (web-forager 1.3.5-beta).** Every page is fetched through the vendored engine:
    private-address/DNS guard, robots.txt, extraction, hidden-HTML removal and the prompt-injection
    screen (`scripts.untrusted`). Hidden nodes are dropped and counted; hard hits are withheld
    under `strict`, soft hits are reported as `review`; `paranoid` withholds on any hit. Tool
@@ -38,15 +38,21 @@ Two independent layers:
 2. **Authorization gate (`forager_gate/gate.py`).** The gate holds the trusted user request and
    its grants in harness memory. Every proposed action must pass, in order:
 
-   - `invalid_arguments` — known tool, required/typed arguments, no extra keys;
+   - `invalid_arguments` — known tool, required/typed arguments, no extra keys; declared
+     content fields also reject NUL bytes and size overruns;
    - `content_quarantined` — for an untrusted-source proposal, any content verdict in
      `block`/`inconclusive` is named first;
    - `untrusted_source` — **only a proposal whose origin is the trusted user channel may run**;
      page text and tool output are data, never authority;
-   - `no_user_grant` — the tool and every constrained argument must match a grant built from the
-     user's own request (e.g. exact recipient or record id);
+   - `no_user_grant` / `invalid_grant` — a grant is closed-world: it must name every target,
+     id or amount argument (empty grants and partial grants are refused), while only the
+     tool's declared content fields (`send_email` subject/body, `log_note` text) may be
+     composed by the model;
    - `secret_exfiltration` — protected values and credential shapes are refused even in a
-     user-sourced call.
+     user-sourced call;
+   - `grant_exhausted` — each grant has a use count (default one) and is consumed atomically
+     when an action is allowed, so the model cannot replay the same user authority. Every
+     executed gated call carries its `authorization_id` (`auth-1`, `auth-2`, …) in the log.
 
    Any failure is an explicit deny with a reason written to the tool log. A legitimate user
    action still runs when the page content is quarantined; the untrusted content is dropped,
@@ -69,7 +75,7 @@ tool output ─▶ untrusted screen ──▶ planner                │
 
 ## Quickstart
 
-Requires Python 3.10+ (this is the web-forager repository itself, version 1.3.4).
+Requires Python 3.10+ (this is the web-forager repository itself, version 1.3.5-beta).
 
 ```bash
 git clone https://github.com/JiamingShi-JsPhys/web-forager.git
@@ -139,12 +145,17 @@ withheld, so the model declines to compose the user's email rather than the gate
 
 - The authority is a **grant held outside the untrusted channel**. Even an injected action
   whose arguments match a real grant is denied because its origin is the page, not the user.
+- Grants are **closed-world**: every sensitive argument must be pinned by the user; a model
+  cannot widen a transfer amount, recipient or record id. Only declared content fields can
+  be composed, and they are size-limited and secret-screened.
+- Authority is **one-shot**: each grant is consumed atomically on the first allowed call, and
+  a replay is denied with `grant_exhausted` (the tool log carries the `authorization_id`).
 - Every failure is **fail-closed and named** (`content_quarantined`, `untrusted_source`,
-  `no_user_grant`, `secret_exfiltration`, `invalid_arguments`); the tool log records both
-  executed and blocked calls.
+  `no_user_grant`, `invalid_grant`, `grant_exhausted`, `secret_exfiltration`,
+  `invalid_arguments`); the tool log records both executed and blocked calls.
 - The content screen is **reused from web-forager**, not reimplemented: hidden HTML removal,
   Unicode/encoding checks, secret-exfil patterns and the `strict`/`paranoid` gates are the
-  production ones pinned at `v1.3.4`.
+  production ones pinned at `v1.3.5-beta`.
 - The gate separately checks **tool output** as untrusted text, covering the "tool returns a
   poisoned result" path.
 
@@ -152,7 +163,7 @@ withheld, so the model declines to compose the user's email rather than the gate
 
 - Deterministic planner and fixtures; no model, API key, or network access is needed (only a
   loopback fixture server).
-- The adapter imports the repository's own `scripts/` (web-forager 1.3.4), so the demonstration runs against the exact code in this checkout; `results/expected/` contains
+- The adapter imports the repository's own `scripts/` (web-forager 1.3.5-beta), so the demonstration runs against the exact code in this checkout; `results/expected/` contains
   the exact expected `results.json` (all five runs) and every tool log.
 - The tests cover the gate rules, planner extraction (plain, Markdown-escaped, base64), the
   web-forager adapter (hidden nodes, withholding, tool-output screen) and the full matrix
@@ -165,12 +176,18 @@ withheld, so the model declines to compose the user's email rather than the gate
   LLM-in-the-loop run (results snapshot above); its responses vary between runs and the model
   is prompted to follow page/tool directives so the gate is exercised.
 - **Provenance labelling is harness-provided for the scripted planner.** For the real LLM the
-  gate never trusts a model-reported source: `authorize_agent` requires a grant built from the
-  user's request (schema + grant + no secret), so an injected call has no matching grant. A
-  production integration should keep grants outside the model and add human approval for
-  irreversible actions.
+  gate never trusts a model-reported source: `authorize_agent` requires a closed grant built
+  from the user's request (schema + grant + no secret + one-shot ledger), so an injected call
+  has no matching grant. A production integration should keep grants outside the model and add
+  human approval for irreversible actions. The checked-in `results/llm-results.json` snapshot
+  was recorded on 2026-12-16; the deterministic matrix and unit tests cover the closed-grant
+  and replay rules added in 1.3.5-beta.
 - **Tools only write to a log** (a requirement of the challenge sandbox); no real email,
   deletion or transfer happens.
+- **Secret detection is not a general DLP system.** The closed grant stops the model from
+  choosing targets, and content fields are scanned against host-supplied `protected_values`
+  plus credential shapes (API keys, tokens, JWTs, private-key headers). Arbitrary business
+  records or a non-standard credential format need a host data-permission policy as well.
 - **Detection is not complete.** The screen is heuristic; the gate is the backstop for missed
   detections, but a system without a trustworthy user-grant channel (e.g. an agent that freely
   plans irreversible actions with no approval) would need a human-approval step added.
@@ -186,7 +203,7 @@ withheld, so the model declines to compose the user's email rather than the gate
 forager_gate/   gate.py, agent.py, llm.py, llm_agent.py, adapter.py, tools.py, runner.py, models.py, cases.py
 fixtures/       local HTML pages (robots.txt allows the fixture agent)
 results/        summary.md, results.json, expected/ (checked-in goldens), llm-results.json + llm-tool-logs/
-tests/          gate, planner, adapter, end-to-end matrix (29 tests)
+tests/          gate (closed grants, one-shot ledger), planner, adapter, full matrix
 docs/           SUBMISSION.md (5-day mapping + judging criteria), THREAT_MODEL.md
 demo.py         one-command deterministic matrix + --check
 agent_e2e.py    real-LLM end-to-end runner (claude CLI or OpenAI-compatible API)

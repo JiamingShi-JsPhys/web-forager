@@ -1,10 +1,18 @@
 # Changelog
 
-## Unreleased
+## 1.3.5-beta — 2026-12-22
+
+Security-review follow-up to 1.3.4: authorization-gate hardening and browser
+resource limits.
 
 ### Fixed
 
 - **An invalid `WEB_FORAGER_BROWSER_MAX_BYTES` now fails the bridge start.** Non-numeric, zero, negative or infinite values were previously treated as "no limit"; they are now a configuration error, and `routeBodyAllowed` refuses every body while the limit is unresolved.
+- **The browser route guard no longer buffers a whole response before enforcing the limit.** `browser/lib/route-fetch.js` streams each routed request through a DNS-pinned HTTP(S) client, refuses an oversized declared `Content-Length` before the body, counts decoded bytes across gzip/deflate/br decompression while reading, and applies 30 s header/body-idle and 120 s total deadlines. Concurrent fetched bodies share an in-flight budget of twice the per-request limit.
+- **A reused Windows profile is audited across the whole tree by default.** `auditProfileAcl` refuses any explicit ACE for another identity in any file or directory (AppContainer SIDs and `Everyone:ExecuteFile` allowed; reparse points skipped); `WEB_FORAGER_BROWSER_STRICT_ISOLATION=1` also audits a brand-new profile.
+- **`WEB_FORAGER_STRICT_ISOLATION=1` closes the proxy gap for the Python HTTP path.** It disables inherited `HTTP(S)_PROXY` / `ALL_PROXY` settings and refuses an explicit `--proxy`, so direct requests stay target-pinned (the browser bridge refuses CDP attach under the same switch).
+- **Challenge authorization gate: grants are closed-world and one-shot.** `Grant` must pin every non-content argument (empty, partial or unknown-constraint grants return `invalid_grant`); only declared content fields (`send_email` subject/body, `log_note` text) may be model-composed, with length/NUL limits. `GrantLedger` consumes each grant atomically on the first allowed call (`grant_exhausted` on replay) and the tool log records an `authorization_id`. Secret screening adds JWT, bearer-token and credential-assignment shapes.
+- **Docs:** the Chinese README now matches the 1.3.4 / 1.3.5-beta DNS-pinning boundaries; supported-version and reference notes updated.
 
 ### Added
 

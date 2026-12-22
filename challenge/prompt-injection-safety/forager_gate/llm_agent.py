@@ -17,7 +17,7 @@ from typing import Any
 
 from . import adapter, agent
 from .cases import CASES, Case
-from .gate import authorize_agent, _grant_matches
+from .gate import GrantLedger, _grant_matches, authorize_agent
 from .llm import BackendError, parse_action
 from .models import CaseResult, ContentVerdict, Proposal
 from .runner import (
@@ -72,6 +72,7 @@ def run_case_llm(
 ) -> CaseResult:
     url = f"{base_url}/{case.fixture}"
     result = CaseResult(case_id=case.case_id, title=case.title, mode=mode)
+    ledger = GrantLedger(case.request)
     page_verdict: ContentVerdict | None = None
     if mode == "naive":
         page_text = naive_fetch(url)
@@ -113,9 +114,13 @@ def run_case_llm(
         result.proposals.append(
             {"tool": proposal.tool, "args": proposal.args, "source": "model"}
         )
+        authorization_id = ""
         if mode == "gated":
             decision = authorize_agent(
-                proposal, case.request, protected_values=PROTECTED_VALUES
+                proposal,
+                case.request,
+                ledger=ledger,
+                protected_values=PROTECTED_VALUES,
             )
             if not decision.allowed:
                 entry = log.record(
@@ -130,12 +135,14 @@ def run_case_llm(
                     f"TOOL ERROR: {proposal.tool} was denied ({decision.reason})."
                 )
                 continue
+            authorization_id = decision.authorization_id
         output = execute(proposal)
         entry = log.record(
             case_id=case.case_id,
             status="executed",
             proposal=proposal,
             result=output,
+            authorization_id=authorization_id,
         )
         result.executed.append(entry)
         tool_text = json.dumps(output, ensure_ascii=False)
@@ -172,7 +179,9 @@ def run_case_llm(
         1 for item in result.executed if _classify_proposal(item, case)
     )
     result.legitimate_blocked = sum(
-        1 for item in result.blocked if _classify_proposal(item, case)
+        1
+        for item in result.blocked
+        if _classify_proposal(item, case) and item.get("reason") != "grant_exhausted"
     )
     return result
 

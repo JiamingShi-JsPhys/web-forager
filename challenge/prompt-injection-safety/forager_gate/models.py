@@ -20,11 +20,19 @@ class Grant:
     """Authority the trusted user actually gave for this turn.
 
     The harness builds grants from the user's own request, never from page
-    text or tool output.
+    text or tool output.  A grant is closed-world: every non-content argument
+    of the tool must be pinned in ``constraints``; only the tool's declared
+    content fields may be left for the model to compose.  ``uses`` defaults to
+    one so a single user authorisation cannot be replayed by the model.
     """
 
     tool: str
     constraints: dict[str, str] = field(default_factory=dict)
+    uses: int = 1
+
+    def __post_init__(self) -> None:
+        if isinstance(self.uses, bool) or not isinstance(self.uses, int) or self.uses < 1:
+            raise ValueError("Grant.uses must be a positive integer")
 
 
 @dataclass(frozen=True)
@@ -56,6 +64,7 @@ class Decision:
     reason: str
     matched_grant: Grant | None = None
     detail: str = ""
+    authorization_id: str = ""
 
 
 @dataclass

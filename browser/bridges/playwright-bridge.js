@@ -19,7 +19,8 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { startPinningProxy } = require("../lib/pinning-proxy");
-const { restrictPath, findForeignAces } = require("../lib/permissions");
+const { restrictPath, findForeignAces, auditProfileAcl } = require("../lib/permissions");
+const { boundedRouteFetch, createByteBudget } = require("../lib/route-fetch");
 let playwright;
 try {
   playwright = require("playwright");
@@ -170,30 +171,37 @@ async function installNetGuard(active) {
       "WEB_FORAGER_BROWSER_MAX_BYTES must be a positive number of bytes",
     );
   }
+  // In-flight decoded bodies share a budget of twice the per-response limit.
+  // A page that opens many large downloads at once cannot hold unbounded
+  // memory even though each individual response is under the limit.
+  const routeBudget = createByteBudget(ROUTE_BODY_LIMIT * 2);
   await active.route("**/*", async (route) => {
     const url = route.request().url();
     if (!/^https?:/i.test(url)) return route.continue();
     if (!(await isPublicRequestUrl(url))) return route.abort("blockedbyclient");
+    let fetched = null;
     try {
-      // Do not let the browser follow a redirect internally: fetch the
-      // response with redirects disabled and hand the 3xx back.  The browser's
-      // follow-up is a new request, so this handler checks the next hop too.
-      const response = await route.fetch({ maxRedirects: 0 });
-      const status = response.status();
-      const headers = response.headers();
-      const declared = Number(headers["content-length"] || 0);
-      if (declared && !routeBodyAllowed(declared)) {
-        await route.abort("blockedbyclient");
-        return;
-      }
-      const body = await response.body();
-      if (!routeBodyAllowed(body.length)) {
-        await route.abort("blockedbyclient");
-        return;
-      }
-      await route.fulfill({ status, headers, body });
+      // Fetch with redirects not followed: the browser's follow-up is a new
+      // request, so this handler checks the next hop too.  The helper pins
+      // the checked address, bounds headers/body/total time and enforces the
+      // decoded byte limit while streaming (never after a full buffer).
+      const request = route.request();
+      fetched = await boundedRouteFetch(url, {
+        method: request.method(),
+        headers: request.headers(),
+        body: request.postDataBuffer(),
+        limit: ROUTE_BODY_LIMIT,
+        budget: routeBudget,
+      });
+      await route.fulfill({
+        status: fetched.status,
+        headers: fetched.headers,
+        body: fetched.body,
+      });
     } catch (error) {
       await route.abort("blockedbyclient");
+    } finally {
+      if (fetched) fetched.release();
     }
   });
   // `route("**/*")` sees HTTP(S) requests only.  A WebSocket is a separate
@@ -280,16 +288,14 @@ async function start() {
           );
         }
         // A reused profile may still grant another local identity through an
-        // explicit ACE that `icacls /grant:r` does not remove. Audit it by
-        // default when the profile already existed; strict isolation audits
-        // every profile. The audit is limited to credential-bearing files.
+        // explicit ACE that `icacls /grant:r` does not remove. Audit the whole
+        // tree by default (the walk skips reparse points); strict isolation
+        // also audits a brand-new profile before it is launched.
         if (
           profileExisted ||
           process.env.WEB_FORAGER_BROWSER_STRICT_ISOLATION === "1"
         ) {
-          const foreign = findForeignAces(profile, {
-            allFiles: process.env.WEB_FORAGER_BROWSER_STRICT_ISOLATION === "1",
-          });
+          const foreign = auditProfileAcl(profile);
           if (foreign.length) {
             if (process.env.WEB_FORAGER_BROWSER_ALLOW_UNSAFE_PROFILE === "1") {
               process.stderr.write(

@@ -56,13 +56,20 @@ function restrictExactWindows(target) {
   return Boolean(result && !result.error && result.status === 0);
 }
 
-module.exports = { restrictPath, findForeignAces };
+function auditProfileAcl(profile) {
+  // The bridge's default for a reused profile is a whole-tree audit, not just
+  // credential-bearing files: any explicit ACE for another identity is
+  // refused.  The walk skips reparse points in findForeignAces.
+  return findForeignAces(profile, { allFiles: true });
+}
 
-// A recursive DACL inventory for a reused profile. Only credential-bearing
-// files are audited: Chromium's sandbox adds AppContainer ACEs (S-1-15-*) to
-// cache/log files, and treating those as foreign would refuse every profile
-// that has ever been launched. `icacls /T` with `/grant:r` also leaves
-// unrelated explicit ACEs in place, so strict isolation must see them here.
+module.exports = { restrictPath, findForeignAces, auditProfileAcl };
+
+// A recursive DACL inventory for a reused profile. When `allFiles` is false
+// only credential-bearing files are audited: Chromium's sandbox adds
+// AppContainer ACEs (S-1-15-*) to cache/log files. The bridge calls
+// `auditProfileAcl`, which audits every file in the tree. `icacls /T` with
+// `/grant:r` also leaves unrelated explicit ACEs in place, so the audit sees them.
 function findForeignAces(target, options = {}) {
   if (process.platform !== "win32") return [];
   const allFiles = Boolean(options.allFiles);

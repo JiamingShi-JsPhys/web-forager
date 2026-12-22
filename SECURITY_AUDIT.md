@@ -1,12 +1,15 @@
-# Security audit — 1.3.4
+# Security audit — 1.3.5-beta
 
-**Date:** 2026-12-15  
-**Baseline:** the `1.3.4` tree, carrying the `1.3.3` stable-release
-review (delivery completeness, CSS/PDF coverage, DNS guard, error and
-session paths) on top of the `1.3.3-beta` through `1.3.3-beta.4` work  
+**Date:** 2026-12-22
+**Baseline:** the `1.3.4` tree (carrying the `1.3.3` stable-release
+review — delivery completeness, CSS/PDF coverage, DNS guard, error and
+session paths) plus the `1.3.5-beta` review follow-up: closed one-shot
+authorization grant, streaming browser route limit, strict-isolation proxy
+policy, whole-tree Windows profile audit and the prompt-injection challenge gate.
 **Scope:** every delivery path in the repository — HTTP fetch, the Python and
 Node MCP servers, browser playbooks, PDF, DOCX, XLSX, EPUB, RSS/Atom, the
-scholarly APIs and Bilibili.
+scholarly APIs and Bilibili — and the in-tree `challenge/prompt-injection-safety`
+authorization gate.
 
 This file records what changed, where it is implemented, which test pins it,
 and which boundaries remain. It is not a claim that the screen catches every
@@ -17,6 +20,8 @@ support it.
 
 | Finding | Implementation | Pinned by |
 |---|---|---|
+| Challenge gate grants only constrained listed arguments; an empty grant authorized the whole tool | Grants are closed-world: every non-content argument must be pinned in the grant; empty/partial/unknown-constraint grants return `invalid_grant`; only declared content fields (`send_email` subject/body, `log_note` text) may be model-composed, with length/NUL limits and secret screening | `challenge/prompt-injection-safety/tests/test_gate.py::test_grant_must_bind_every_non_content_argument`, `::test_a_grant_cannot_leave_a_transfer_amount_to_the_model`, `::test_content_fields_are_explicit_and_bounded` |
+| Challenge gate grants could be replayed on every model step | `GrantLedger` consumes a grant atomically when allowed (default `uses=1`); a repeat returns `grant_exhausted`; every executed gated call records its `authorization_id`; untrusted/secret denials do not consume the grant | `challenge/prompt-injection-safety/tests/test_gate.py::test_a_grant_is_consumed_once_and_replay_is_rejected`, `::test_untrusted_denials_do_not_consume_the_grant`, `::test_explicit_multi_use_grant_runs_twice_then_exhausts`, `challenge/prompt-injection-safety/tests/test_llm_agent.py::test_a_replayed_model_call_is_denied_by_the_one_shot_ledger` |
 | Feed, scholar, Bilibili and surf search results bypassed the injection screen | `scripts/delivery.py` screens every third-party string in an MCP payload at the server boundary (`mcp_server.handle_request`), and the CLI runs the same gateway before `--agent` output; a record wrapped by the engine's `delivery.Screened` marker (or the JS Symbol) is not decided twice, and only when its screening gate is at least as strict as the current one | `tests/test_delivery_gateway.py` (canary through `web_feed`, `web_scholar`, `web_bilibili`, `web_surf`, and `run.py --action feed`) |
 | PDF `3 Tr` text reached the Markdown body | `scripts/pdf.py` tracks the text rendering mode (including `q`/`Q`), removes the invisible chunks from the page text and reports them as `invisible_text`; pypdf's font mapping and the content-stream decoder are both kept | `tests/test_pdf_invisible.py` |
 | The browser `summary` and run warnings were not screened | `screenPayload()` in `browser/lib/untrusted.js`; `browser/run.js` screens `summary` plus the run-level warnings, adds `security.summary` and clears both on withhold. Record `url`, `final_url`, `warnings` and `interaction_trace` joined the screened fields | `browser/tests/untrusted.test.js` |
@@ -59,14 +64,14 @@ support it.
 | The DNS cache could grow without bound | FIFO cap of 256 entries in addition to TTLs | `browser/lib/netguard.js` |
 | DNS was checked but the connection resolved again | Python pins the checked IP by replacing the address used in `HTTPConnection._new_conn` (urllib3 1.26–2.6) while `host` keeps the original name; a launched browser uses a local HTTP/CONNECT pinning proxy | `tests/test_dns_pinning.py` (real `requests.Session` on urllib3 1.26.20/2.4.0/2.6.3), `browser/tests/pinning-proxy.test.js` |
 | The pinning hook relied on `_resolver`, which official urllib3 2.4/2.6 does not have | The hook now wraps `_new_conn` and swaps `_dns_host` for the verified IP; a build with no usable hook raises `PinningUnavailable` instead of pre-checking and connecting unchecked | `tests/test_dns_pinning.py::test_the_connection_hook_is_installed`, `::test_a_build_without_the_hook_fails_closed`, `::test_requests_connects_to_the_checked_address` |
-| A proxied request was claimed as pinned to the target | Each hop asks which proxy applies; the address is still checked, but the pin is skipped and the record warns that the proxy, not this process, chooses the target address; `WEB_FORAGER_NO_ENV_PROXY=1` opts out of environment proxies | `tests/test_dns_pinning.py::test_a_proxied_hop_is_checked_but_not_pinned`, `::test_an_environment_proxy_is_detected`, `::test_no_env_proxy_disables_environment_proxies` |
+| A proxied request was claimed as pinned to the target | Each hop asks which proxy applies; the address is still checked, but the pin is skipped and the record warns that the proxy, not this process, chooses the target address; `WEB_FORAGER_NO_ENV_PROXY=1` opts out of environment proxies; `WEB_FORAGER_STRICT_ISOLATION=1` disables inherited environment proxies and refuses an explicit `--proxy` (as well as browser CDP attach) | `tests/test_dns_pinning.py::test_a_proxied_hop_is_checked_but_not_pinned`, `::test_an_environment_proxy_is_detected`, `::test_no_env_proxy_disables_environment_proxies`, `::test_strict_isolation_disables_environment_proxies`, `::test_strict_isolation_refuses_an_explicit_proxy` |
 | A nested robots.txt request cleared the outer pin | `_guarded_request()` saves and restores the pin map and expected-host set per hop; a cold-cache robots lookup inside `before_request` no longer drops the target's pin | `tests/test_dns_pinning.py::test_a_nested_request_restores_the_parent_pin`, `::test_a_robots_check_on_a_redirect_keeps_the_outer_pin` |
 | Trailing-dot and IDN hostnames missed the pin key | One canonicalization for save and lookup: trailing dots stripped, urllib3's per-label strict IDNA applied, case folded, IPv6 brackets removed | `tests/test_dns_pinning.py::test_pin_keys_are_canonical_across_host_forms`, `::test_pin_keys_match_idna_and_punycode`, `::test_requests_pins_trailing_dot_and_unicode_hosts` |
 | A pin miss fell back to unpinned resolution | The pin state records expected hosts; a connection to one without a matching pin raises `PinningUnavailable` instead of calling the original `_new_conn()` | `tests/test_dns_pinning.py::test_a_missing_pin_for_an_expected_host_is_refused` |
 | An HTTP response could trickle forever | `requestMaxMs` (default 120 s) bounds headers plus the whole body in addition to the handshake and socket-idle timeouts | `browser/tests/pinning-proxy.test.js::a trickling HTTP response is bounded by an absolute deadline` |
 | A timed-out DNS worker could accumulate threads | A bounded semaphore of 8 slots; a blocked worker holds its slot until the resolver returns, and a full pool refuses new lookups | `tests/test_dns_pinning.py::test_dns_workers_are_bounded_and_fail_closed` |
 | Abandoned MCP tool workers could accumulate | A bounded semaphore of 4 slots; the next call gets `tool_busy` instead of another thread | `tests/test_budget.py::test_abandoned_tool_workers_are_bounded` |
-| A reused Windows profile could keep another identity's explicit ACE | A profile that already existed is audited by default for credential-file and directory ACEs (an inheritable ACE on `Network/` is caught before `Cookies` exists); strict isolation audits every file; only `S-1-15-2-1`, `S-1-15-2-2` and `S-1-15-3-*` are allowed; the walk skips reparse points; `WEB_FORAGER_BROWSER_ALLOW_UNSAFE_PROFILE=1` is the opt-out | `browser/tests/permissions.test.js::Windows detects a foreign ACE inside a profile tree`, `::Windows detects an inheritable ACE on a profile directory` |
+| A reused Windows profile could keep another identity's explicit ACE | A profile that already existed is audited by default across the whole tree (`auditProfileAcl` -> `findForeignAces(..., { allFiles: true })`) for every file and directory ACE; strict isolation also audits a brand-new profile; only `S-1-15-2-1`, `S-1-15-2-2` and `S-1-15-3-*` (plus `Everyone:ExecuteFile`) are allowed; the walk skips reparse points; `WEB_FORAGER_BROWSER_ALLOW_UNSAFE_PROFILE=1` is the opt-out | `browser/tests/permissions.test.js::Windows detects a foreign ACE inside a profile tree`, `::Windows detects an inheritable ACE on a profile directory` |
 | Browser robots.txt was checked then resolved a second time | `fetchText()` connects to the `resolvePublicAddress()` answer with the original Host/SNI and re-pins every redirect | `browser/tests/robots.test.js::robots.txt connects to the checked address, not a second DNS answer` |
 | IPv6 site-local, ORCHIDv2 and uncompressed forms were treated as public | `fec0::/10` is blocked and IPv6 input is canonicalized before the prefix checks in both languages | `browser/tests/netguard.test.js`, `tests/test_netguard.py` |
 | `browser_run` could spawn unbounded browser chains | Two concurrent runs; the next gets `tool_busy` | `browser/tests/mcp-boundaries.test.js::browser_run concurrency is bounded` |
@@ -77,7 +82,7 @@ support it.
 | The bridge could be asked to read `file://` or another scheme | `goto()` accepts only http(s) before the browser starts | `browser/tests/real-chromium.test.js::the real bridge refuses a file:// navigation` |
 | A screenshot was written before its DACL | An empty `0600` file is created and restricted first; Playwright overwrites it and the DACL is verified again | browser suite (bridge smoke) |
 | Browser tests never started the real bridge | Two real-Chromium tests spawn `playwright-bridge.js` and exercise scheme refusal and private-target blocking | `browser/tests/real-chromium.test.js` |
-| The route guard could buffer an arbitrarily large response | Bodies above `WEB_FORAGER_BROWSER_MAX_BYTES` (default 32 MiB) are refused and fulfilled explicitly by status/headers/body | `browser/tests/route-limit.test.js` |
+| The route guard could buffer an arbitrarily large response | A streaming DNS-pinned fetch (`browser/lib/route-fetch.js`) enforces the decoded byte limit (`WEB_FORAGER_BROWSER_MAX_BYTES`, default 32 MiB, counting gzip/deflate/br decompression) while reading; an oversized declared `Content-Length` is refused before the body; header/body-idle (30 s) and total (120 s) deadlines plus a shared in-flight byte budget of twice the limit bound memory and time; an invalid limit fails bridge startup | `browser/tests/route-fetch.test.js` (chunked, declared length, compressed bombs, shared budget, timeouts), `browser/tests/route-limit.test.js` |
 | `npm pack --ignore-scripts` could ship `__pycache__`/`.pyc` | `files` carries negative patterns in addition to the `prepack` clean hook; a test runs the real dry-run pack | `browser/tests/manifest.test.js::npm pack excludes caches even when lifecycle scripts are disabled` |
 | The browser CLI/bridge received the whole parent environment | `childEnv()` forwards only platform paths, Playwright paths and `WEB_FORAGER_*` switches; a planted non-`WEB_FORAGER` secret is asserted absent | `browser/tests/mcp-boundaries.test.js::the browser child does not inherit unrelated secrets` |
 | `browser_run` honoured the schema `enum` only as advice | The server checks the eight MCP playbooks and rejects `page-read`/unknown names | `browser/tests/mcp-boundaries.test.js::browser_run rejects a playbook outside the MCP list` |
@@ -122,7 +127,9 @@ These are known and documented; they are not silent.
   IPv6 brackets). A request routed through
   `HTTP(S)_PROXY` / `ALL_PROXY` or `--proxy` is still address-checked, but the
   proxy opens the target connection, so its record warns that the target
-  address was not pinned end to end. A launched Chromium is pointed at the
+  address was not pinned end to end; `WEB_FORAGER_STRICT_ISOLATION=1` disables
+  inherited environment proxies and refuses an explicit `--proxy`, leaving only
+  direct pinned connections. A launched Chromium is pointed at the
   local pinning proxy, which resolves, checks and connects to that IP for every
   HTTP request and CONNECT tunnel, including redirects and subresources.
   Browser-mode `robots.txt` uses the same checked IP rather than letting Node
@@ -164,10 +171,17 @@ These are known and documented; they are not silent.
   /grant:r` for the profile, and as an exact single-trustee DACL (inheritance
   off) for storage state and each screenshot. A profile whose ACL cannot be
   restricted fails closed by default; `WEB_FORAGER_BROWSER_ALLOW_UNRESTRICTED_PROFILE=1`
-  is the explicit opt-out for a volume that cannot carry a DACL. Under
-  `WEB_FORAGER_BROWSER_STRICT_ISOLATION=1` a recursive SID audit refuses a
-  profile that still grants another identity; the default mode does not run
-  that audit.
+  is the explicit opt-out for a volume that cannot carry a DACL. A reused profile
+  is audited across the whole tree by default (`auditProfileAcl`), and
+  `WEB_FORAGER_BROWSER_STRICT_ISOLATION=1` also audits a brand-new profile;
+  only AppContainer SIDs and `Everyone:ExecuteFile` are allowlisted.
+- **The challenge authorization gate is a sandboxed demonstration.** Its grants
+  are closed-world and consumed once, and its tools only append to a local log.
+  Secret screening covers host-supplied `protected_values` and known credential
+  shapes (API keys, bearer tokens, JWTs, private-key headers), not arbitrary
+  business data; a production connector must add a data-permission policy, use
+  the `authorization_id` as an idempotency key and keep human approval for
+  irreversible actions.
 - **The real-Chromium suite was run** with Playwright 1.66.0 and Chromium 1259:
   a public HTTP 302 into loopback or a private name reached no private server,
   a resolver that changed its answer on the next connection was refused, and an
@@ -206,7 +220,11 @@ These are known and documented; they are not silent.
   Form XObject boundaries. A PDF containing a form reports
   `form_xobjects > 0` and `checked: false`; the record is `inconclusive` and
   `paranoid` withholds it. The state itself is still not isolated.
-- **Playwright's `route.fetch` buffers a response before the byte limit is applied.** The bridge refuses an over-limit body, but the initial allocation is Playwright's.
+- **A route response is held in memory only up to the configured limit.** The
+  bridge streams and decodes each response through a bounded fetch; an accepted
+  response (which is at most `WEB_FORAGER_BROWSER_MAX_BYTES`) is buffered to be
+  handed to Chromium, and concurrent responses share a budget of twice that
+  limit. The browser process itself still needs its own memory budget.
 - **Cross-origin stylesheets are not fetched.** Same-origin `<link
   rel="stylesheet">` files and one `@import` level are read under
   `strict`/`paranoid`, so a `display:none` class from a linked sheet is applied
@@ -255,10 +273,15 @@ has no row, so the table cannot drift from the code.
 ## Verification
 
 ```bash
-python -m pytest                      # 698 collected: 695 passed, 3 skipped
-node --test "browser/tests/*.test.js" # 160 tests: 155 passed, 5 skipped without Playwright
+python -m pytest                      # 700 collected: 697 passed, 3 skipped
+node --test "browser/tests/*.test.js" # 170 tests: 165 passed, 5 skipped without Playwright
 python run.py --action eval-injection --gates off,mark,strict,paranoid
+(cd challenge/prompt-injection-safety && python demo.py --check && pytest -q tests)  # 43 passed
 ```
+
+The full browser run includes occasional timing jitter in the
+`e2e-bridge.test.js` danmaku case (observed once on the 1.3.4 baseline too); a
+rerun passes with zero failures.
 
 The DNS-pinning tests were also run with the official urllib3 1.26.20, 2.4.0
 and 2.6.3 wheels (not only the 2.24 build in this environment); the real
@@ -271,12 +294,15 @@ Playwright and a Chromium binary are installed:
 WEB_FORAGER_REAL_BROWSER=1 node --test browser/tests/real-chromium.test.js
 ```
 
-With Playwright 1.66.0 and Chromium 1259, all 5 passed: a public HTTP 302 into
-loopback and into a private name was blocked with zero hits on the private
-server, a resolver that changed its answer on the next connection was refused,
-an HTTPS 302 was blocked at the CONNECT hop with zero hits on the private TLS
-server, the real bridge refused a `file://` navigation, and the real bridge
-blocked a loopback target before the private server was hit.
+On 1.3.4 these were run with Playwright 1.66.0 and Chromium 1259 and all 5
+passed: a public HTTP 302 into loopback and into a private name was blocked
+with zero hits on the private server, a resolver that changed its answer on
+the next connection was refused, an HTTPS 302 was blocked at the CONNECT hop
+with zero hits on the private TLS server, the real bridge refused a `file://`
+navigation, and the real bridge blocked a loopback target before the private
+server was hit. The 1.3.5-beta streaming route fetch is covered by the offline
+`route-fetch.test.js` suite; the real-Chromium suite was not rerun in this
+change and still skips without Playwright.
 
 The gate matrix is the before/after evidence: the same 268-entry corpus under
 each policy. `malicious delivered` counts review/block entries the gate did not

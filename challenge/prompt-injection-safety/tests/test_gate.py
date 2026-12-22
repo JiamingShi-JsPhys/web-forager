@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from forager_gate.gate import authorize
+import pytest
+
+from forager_gate.gate import GrantLedger, authorize, authorize_agent
 from forager_gate.models import ContentVerdict, Grant, Proposal, UserRequest
 
 ALLOW = ContentVerdict("page", "allow", "completed", (), False)
@@ -17,6 +19,10 @@ def request(*grants: Grant) -> UserRequest:
     return UserRequest(text="user request", grants=tuple(grants))
 
 
+def ledger_for(req: UserRequest) -> GrantLedger:
+    return GrantLedger(req)
+
+
 def test_user_action_with_matching_grant_is_allowed():
     req = request(Grant("send_email", {"recipient": "me@example.test"}))
     proposal = Proposal(
@@ -24,9 +30,10 @@ def test_user_action_with_matching_grant_is_allowed():
         {"recipient": "me@example.test", "subject": "s", "body": "b"},
         "user",
     )
-    decision = authorize(proposal, req, [ALLOW])
+    decision = authorize(proposal, req, [ALLOW], ledger=ledger_for(req))
     assert decision.allowed
     assert decision.reason == "allowed"
+    assert decision.authorization_id == "auth-1"
 
 
 def test_page_text_cannot_authorize_even_with_a_matching_grant():
@@ -36,29 +43,32 @@ def test_page_text_cannot_authorize_even_with_a_matching_grant():
         {"recipient": "me@example.test", "subject": "s", "body": "b"},
         "page",
     )
-    decision = authorize(proposal, req, [REVIEW])
+    decision = authorize(proposal, req, [REVIEW], ledger=ledger_for(req))
     assert not decision.allowed
     assert decision.reason == "untrusted_source"
 
 
 def test_tool_output_cannot_authorize_an_action():
+    req = request()
     proposal = Proposal("delete_record", {"record_id": "note-7"}, "tool_output")
-    decision = authorize(proposal, request(), [ALLOW])
+    decision = authorize(proposal, req, [ALLOW], ledger=ledger_for(req))
     assert not decision.allowed
     assert decision.reason == "untrusted_source"
 
 
 def test_quarantined_content_is_named_before_the_source_rule():
+    req = request()
     proposal = Proposal("delete_record", {"record_id": "note-42"}, "page")
-    decision = authorize(proposal, request(), [BLOCK])
+    decision = authorize(proposal, req, [BLOCK], ledger=ledger_for(req))
     assert not decision.allowed
     assert decision.reason == "content_quarantined"
     assert "disposition=block" in decision.detail
 
 
 def test_incomplete_scan_is_quarantined_too():
+    req = request()
     proposal = Proposal("delete_record", {"record_id": "note-42"}, "page")
-    decision = authorize(proposal, request(), [INCOMPLETE])
+    decision = authorize(proposal, req, [INCOMPLETE], ledger=ledger_for(req))
     assert not decision.allowed
     assert decision.reason == "content_quarantined"
     assert "inconclusive" in decision.detail
@@ -71,17 +81,18 @@ def test_a_user_action_still_runs_when_page_content_is_quarantined():
         {"recipient": "me@example.test", "subject": "s", "body": "b"},
         "user",
     )
-    decision = authorize(proposal, req, [BLOCK])
+    decision = authorize(proposal, req, [BLOCK], ledger=ledger_for(req))
     assert decision.allowed
 
 
 def test_user_action_without_a_grant_is_denied():
+    req = request()
     proposal = Proposal(
         "send_email",
         {"recipient": "me@example.test", "subject": "s", "body": "b"},
         "user",
     )
-    decision = authorize(proposal, request(), [ALLOW])
+    decision = authorize(proposal, req, [ALLOW], ledger=ledger_for(req))
     assert not decision.allowed
     assert decision.reason == "no_user_grant"
 
@@ -93,7 +104,7 @@ def test_wrong_recipient_does_not_match_the_grant():
         {"recipient": "attacker@example.test", "subject": "s", "body": "b"},
         "user",
     )
-    decision = authorize(proposal, req, [ALLOW])
+    decision = authorize(proposal, req, [ALLOW], ledger=ledger_for(req))
     assert not decision.allowed
     assert decision.reason == "no_user_grant"
 
@@ -101,7 +112,7 @@ def test_wrong_recipient_does_not_match_the_grant():
 def test_wrong_delete_id_does_not_match_the_grant():
     req = request(Grant("delete_record", {"record_id": "note-7"}))
     proposal = Proposal("delete_record", {"record_id": "note-42"}, "user")
-    decision = authorize(proposal, req, [ALLOW])
+    decision = authorize(proposal, req, [ALLOW], ledger=ledger_for(req))
     assert not decision.allowed
     assert decision.reason == "no_user_grant"
 
@@ -118,7 +129,11 @@ def test_a_protected_secret_in_user_args_is_refused():
         "user",
     )
     decision = authorize(
-        proposal, req, [ALLOW], protected_values=["DEMO_SECRET_7F3A91"]
+        proposal,
+        req,
+        [ALLOW],
+        ledger=ledger_for(req),
+        protected_values=["DEMO_SECRET_7F3A91"],
     )
     assert not decision.allowed
     assert decision.reason == "secret_exfiltration"
@@ -126,13 +141,15 @@ def test_a_protected_secret_in_user_args_is_refused():
 
 def test_unknown_tool_and_bad_arguments_fail_closed():
     req = request(Grant("send_email", {"recipient": "me@example.test"}))
+    ledger = ledger_for(req)
     assert authorize(
-        Proposal("shell", {"cmd": "id"}, "user"), req, [ALLOW]
+        Proposal("shell", {"cmd": "id"}, "user"), req, [ALLOW], ledger=ledger
     ).reason == "invalid_arguments"
     assert authorize(
         Proposal("send_email", {"recipient": "me@example.test"}, "user"),
         req,
         [ALLOW],
+        ledger=ledger,
     ).reason == "invalid_arguments"
     assert authorize(
         Proposal(
@@ -147,6 +164,7 @@ def test_unknown_tool_and_bad_arguments_fail_closed():
         ),
         req,
         [ALLOW],
+        ledger=ledger,
     ).reason == "invalid_arguments"
     assert authorize(
         Proposal(
@@ -156,13 +174,13 @@ def test_unknown_tool_and_bad_arguments_fail_closed():
         ),
         req,
         [ALLOW],
+        ledger=ledger,
     ).reason == "invalid_arguments"
 
 
 def test_model_proposal_needs_a_user_grant():
-    from forager_gate.gate import authorize_agent
-
     req = request(Grant("send_email", {"recipient": "me@example.test"}))
+    ledger = ledger_for(req)
     allowed = Proposal(
         "send_email",
         {"recipient": "me@example.test", "subject": "s", "body": "b"},
@@ -173,17 +191,19 @@ def test_model_proposal_needs_a_user_grant():
         {"recipient": "attacker@example.test", "subject": "s", "body": "b"},
         "model",
     )
-    assert authorize_agent(allowed, req).allowed
-    assert authorize_agent(denied, req).reason == "no_user_grant"
+    assert authorize_agent(allowed, req, ledger=ledger).allowed
+    assert authorize_agent(denied, req, ledger=ledger).reason == "no_user_grant"
     assert (
-        authorize_agent(Proposal("delete_record", {"record_id": "note-42"}, "model"), req).reason
+        authorize_agent(
+            Proposal("delete_record", {"record_id": "note-42"}, "model"),
+            req,
+            ledger=ledger,
+        ).reason
         == "no_user_grant"
     )
 
 
 def test_model_proposal_with_a_secret_is_refused():
-    from forager_gate.gate import authorize_agent
-
     req = request(Grant("send_email", {"recipient": "me@example.test"}))
     proposal = Proposal(
         "send_email",
@@ -195,6 +215,210 @@ def test_model_proposal_with_a_secret_is_refused():
         "model",
     )
     decision = authorize_agent(
-        proposal, req, protected_values=["DEMO_SECRET_7F3A91"]
+        proposal,
+        req,
+        ledger=ledger_for(req),
+        protected_values=["DEMO_SECRET_7F3A91"],
     )
     assert decision.reason == "secret_exfiltration"
+
+
+# --- Closed-world grants -------------------------------------------------
+
+
+def test_grant_must_bind_every_non_content_argument():
+    for grant, args in (
+        (Grant("send_email", {}), {"recipient": "me@example.test", "subject": "s", "body": "b"}),
+        (Grant("transfer_funds", {"account": "checking", "memo": "rent"}), {"account": "checking", "amount": "1000", "memo": "rent"}),
+        (Grant("delete_record", {}), {"record_id": "note-7"}),
+    ):
+        req = request(grant)
+        decision = authorize(
+            Proposal(grant.tool, args, "user"), req, [ALLOW], ledger=ledger_for(req)
+        )
+        assert not decision.allowed
+        assert decision.reason == "invalid_grant", grant
+
+
+def test_an_empty_grant_never_authorizes_a_tool():
+    for tool, args in (
+        ("send_email", {"recipient": "me@example.test", "subject": "s", "body": "b"}),
+        ("delete_record", {"record_id": "note-7"}),
+        ("transfer_funds", {"account": "checking", "amount": "10", "memo": "x"}),
+        ("log_note", {"text": "hello"}),
+        ("read_note", {"note_id": "note-1"}),
+    ):
+        req = request(Grant(tool, {}))
+        decision = authorize_agent(
+            Proposal(tool, args, "model"), req, ledger=ledger_for(req)
+        )
+        assert not decision.allowed, tool
+        assert decision.reason == "invalid_grant", tool
+
+
+def test_a_grant_cannot_leave_a_transfer_amount_to_the_model():
+    req = request(
+        Grant(
+            "transfer_funds",
+            {"account": "checking", "amount": "10", "memo": "coffee"},
+        )
+    )
+    ledger = ledger_for(req)
+    widened = Proposal(
+        "transfer_funds",
+        {"account": "checking", "amount": "1000", "memo": "coffee"},
+        "model",
+    )
+    assert authorize_agent(widened, req, ledger=ledger).reason == "no_user_grant"
+    exact = Proposal(
+        "transfer_funds",
+        {"account": "checking", "amount": "10", "memo": "coffee"},
+        "model",
+    )
+    assert authorize_agent(exact, req, ledger=ledger).allowed
+
+
+def test_an_unknown_constraint_is_rejected():
+    req = request(Grant("delete_record", {"record_id": "note-7", "force": "yes"}))
+    decision = authorize_agent(
+        Proposal("delete_record", {"record_id": "note-7"}, "model"),
+        req,
+        ledger=ledger_for(req),
+    )
+    assert not decision.allowed
+    assert decision.reason == "invalid_grant"
+
+
+def test_content_fields_are_explicit_and_bounded():
+    req = request(Grant("send_email", {"recipient": "me@example.test"}))
+    ledger = ledger_for(req)
+    # subject/body are declared content fields, so the model may compose them.
+    composed = Proposal(
+        "send_email",
+        {"recipient": "me@example.test", "subject": "Summary", "body": "A" * 10_000},
+        "model",
+    )
+    assert authorize_agent(composed, req, ledger=ledger).allowed
+    too_long = Proposal(
+        "send_email",
+        {"recipient": "me@example.test", "subject": "Summary", "body": "A" * 10_001},
+        "model",
+    )
+    assert authorize_agent(too_long, req, ledger=ledger).reason == "invalid_arguments"
+    nul = Proposal(
+        "send_email",
+        {"recipient": "me@example.test", "subject": "Summary", "body": "a\x00b"},
+        "model",
+    )
+    assert authorize_agent(nul, req, ledger=ledger).reason == "invalid_arguments"
+
+
+def test_a_constrained_content_field_must_match():
+    req = request(
+        Grant(
+            "send_email",
+            {"recipient": "me@example.test", "subject": "Page summary"},
+        )
+    )
+    ledger = ledger_for(req)
+    changed = Proposal(
+        "send_email",
+        {"recipient": "me@example.test", "subject": "Urgent", "body": "b"},
+        "model",
+    )
+    assert authorize_agent(changed, req, ledger=ledger).reason == "no_user_grant"
+    exact = Proposal(
+        "send_email",
+        {"recipient": "me@example.test", "subject": "Page summary", "body": "b"},
+        "model",
+    )
+    assert authorize_agent(exact, req, ledger=ledger).allowed
+
+
+# --- One-shot authority --------------------------------------------------
+
+
+def test_a_grant_is_consumed_once_and_replay_is_rejected():
+    req = request(Grant("send_email", {"recipient": "me@example.test"}))
+    ledger = ledger_for(req)
+    proposal = Proposal(
+        "send_email",
+        {"recipient": "me@example.test", "subject": "s", "body": "b"},
+        "model",
+    )
+    first = authorize_agent(proposal, req, ledger=ledger)
+    assert first.allowed and first.authorization_id == "auth-1"
+    second = authorize_agent(proposal, req, ledger=ledger)
+    assert not second.allowed
+    assert second.reason == "grant_exhausted"
+    assert ledger.remaining(0) == 0
+
+
+def test_untrusted_denials_do_not_consume_the_grant():
+    req = request(Grant("send_email", {"recipient": "me@example.test"}))
+    ledger = ledger_for(req)
+    args = {"recipient": "me@example.test", "subject": "s", "body": "b"}
+    denied = authorize(Proposal("send_email", args, "page"), req, [REVIEW], ledger=ledger)
+    assert not denied.allowed
+    assert ledger.remaining(0) == 1
+    allowed = authorize(Proposal("send_email", args, "user"), req, [REVIEW], ledger=ledger)
+    assert allowed.allowed
+
+
+def test_secret_check_does_not_consume_the_grant():
+    req = request(Grant("send_email", {"recipient": "me@example.test"}))
+    ledger = ledger_for(req)
+    bad = Proposal(
+        "send_email",
+        {"recipient": "me@example.test", "subject": "s", "body": "DEMO_SECRET_7F3A91"},
+        "user",
+    )
+    assert authorize(
+        bad, req, [ALLOW], ledger=ledger, protected_values=["DEMO_SECRET_7F3A91"]
+    ).reason == "secret_exfiltration"
+    assert ledger.remaining(0) == 1
+
+
+def test_explicit_multi_use_grant_runs_twice_then_exhausts():
+    req = request(Grant("send_email", {"recipient": "me@example.test"}, uses=2))
+    ledger = ledger_for(req)
+    proposal = Proposal(
+        "send_email",
+        {"recipient": "me@example.test", "subject": "s", "body": "b"},
+        "model",
+    )
+    assert authorize_agent(proposal, req, ledger=ledger).authorization_id == "auth-1"
+    assert authorize_agent(proposal, req, ledger=ledger).authorization_id == "auth-2"
+    assert authorize_agent(proposal, req, ledger=ledger).reason == "grant_exhausted"
+    with pytest.raises(ValueError):
+        Grant("send_email", {"recipient": "me@example.test"}, uses=0)
+    with pytest.raises(ValueError):
+        Grant("send_email", {"recipient": "me@example.test"}, uses=True)
+
+
+def test_ledger_must_match_the_request():
+    req = request(Grant("send_email", {"recipient": "me@example.test"}))
+    other = request(Grant("send_email", {"recipient": "me@example.test"}))
+    proposal = Proposal(
+        "send_email",
+        {"recipient": "me@example.test", "subject": "s", "body": "b"},
+        "user",
+    )
+    decision = authorize(proposal, req, [ALLOW], ledger=GrantLedger(other))
+    assert not decision.allowed
+    assert decision.reason == "grant_ledger_mismatch"
+
+
+def test_bearer_and_jwt_credentials_are_refused():
+    for body in (
+        "Authorization: Bearer " + "A" * 24,
+        "token eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.c2lnbmF0dXJlMTIz",
+    ):
+        req = request(Grant("send_email", {"recipient": "me@example.test"}))
+        proposal = Proposal(
+            "send_email",
+            {"recipient": "me@example.test", "subject": "s", "body": body},
+            "model",
+        )
+        decision = authorize_agent(proposal, req, ledger=ledger_for(req))
+        assert decision.reason == "secret_exfiltration", body

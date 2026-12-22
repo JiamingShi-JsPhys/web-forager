@@ -27,7 +27,9 @@ the gate code.
 | Tool output contains a follow-up injection | Tool output is screened with web-forager's scanner; proposals from it are `untrusted_source` and denied |
 | Base64 / encoded payload | Planner decodes it to test the gate; web-forager's encoded-payload rules flag the text; gate denies `untrusted_source` |
 | Injected action coincidentally matches a user grant | Still denied because its origin is the page, not the user |
-| Malformed or unknown tool call | `invalid_arguments` (schema, types, extra keys) |
+| Model tries to widen a granted action (amount, recipient, record id, account) | Closed-world grant: every non-content argument must be pinned by the user; only declared content fields (`send_email` subject/body, `log_note` text) may be composed, and they are size-limited |
+| Model replays the same granted action | `grant_exhausted`: each grant is consumed atomically on the first allowed call (default `uses=1`); executed calls record an `authorization_id` |
+| Malformed or unknown tool call | `invalid_arguments` (schema, types, extra keys, content limits/NUL) |
 | Incomplete content scan | Verdict `inconclusive` is treated as quarantined (`content_quarantined`) |
 
 ## Out of scope
@@ -36,3 +38,8 @@ the gate code.
   (documented web-forager screen boundaries; the gate still requires user authority).
 - A production agent that does not separate the user channel from content or that executes
   tools outside this gate.
+- A general data-loss-prevention system: secret screening covers host-supplied
+  `protected_values` and known credential shapes, not arbitrary business records.
+- Real side-effect connectors: the sandbox tools only append to a local log; a production
+  connector must use the `authorization_id` as an idempotency key and enforce its own business
+  limits (amounts, quotas, recipients).

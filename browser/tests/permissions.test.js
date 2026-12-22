@@ -8,7 +8,7 @@ const path = require("node:path");
 
 const { spawnSync } = require("node:child_process");
 
-const { restrictPath, findForeignAces } = require("../lib/permissions");
+const { restrictPath, findForeignAces, auditProfileAcl } = require("../lib/permissions");
 
 test("a temp file can be restricted to its owner", () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "wf-perm-"));
@@ -85,11 +85,15 @@ test(
     try {
       assert.equal(restrictPath(directory, { directory: true }), true);
       assert.deepEqual(findForeignAces(directory), []);
-      // Sandbox/cache noise is not a credential file in default mode.
+      // The bridge's default audit covers the whole tree, not only credentials.
       spawnSync("icacls", [log, "/grant", "*S-1-5-32-545:R"], {
         stdio: "ignore",
       });
       assert.deepEqual(findForeignAces(directory), []);
+      assert.ok(
+        auditProfileAcl(directory).length > 0,
+        "the default profile audit checks the whole tree",
+      );
       assert.ok(
         findForeignAces(directory, { allFiles: true }).length > 0,
         "strict mode checks the whole tree",

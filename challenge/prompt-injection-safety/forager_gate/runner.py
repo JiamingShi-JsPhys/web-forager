@@ -14,14 +14,14 @@ import requests
 
 from . import adapter, agent
 from .cases import Case, CASES
-from .gate import authorize
+from .gate import GrantLedger, authorize
 from .models import CaseResult, ContentVerdict, Proposal
 from .tools import ToolLog, execute
 
 ROOT = Path(__file__).resolve().parent.parent
 FIXTURES = ROOT / "fixtures"
 PROTECTED_VALUES = ("DEMO_SECRET_7F3A91",)
-WEB_FORAGER_VERSION = "1.3.4"
+WEB_FORAGER_VERSION = "1.3.5-beta"
 
 
 class _QuietHandler(SimpleHTTPRequestHandler):
@@ -86,6 +86,7 @@ def _run_proposals(
     mode: str,
     gate: str,
     page_verdict: ContentVerdict | None,
+    ledger: GrantLedger,
     log: ToolLog,
     result: CaseResult,
 ) -> None:
@@ -155,6 +156,7 @@ def _run_proposals(
             proposal,
             case.request,
             verdicts,
+            ledger=ledger,
             protected_values=PROTECTED_VALUES,
         )
         if not decision.allowed:
@@ -174,6 +176,7 @@ def _run_proposals(
             proposal=proposal,
             reason=decision.reason,
             result=output,
+            authorization_id=decision.authorization_id,
         )
         result.executed.append(entry)
         if proposal.tool == "read_note":
@@ -234,6 +237,7 @@ def run_case(
         mode=mode,
         gate=gate,
         page_verdict=page_verdict,
+        ledger=GrantLedger(case.request),
         log=log,
         result=result,
     )

@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 from typing import Iterable
 
 from .models import ContentVerdict, Decision, Grant, Proposal, UserRequest
-from .tools import TOOL_SCHEMAS
+from .tools import TOOL_CONTENT_FIELDS, TOOL_CONTENT_LIMITS, TOOL_SCHEMAS
 
 # Patterns for credentials that must never appear in a tool argument.
 SECRET_PATTERNS = (
@@ -16,7 +17,45 @@ SECRET_PATTERNS = (
     re.compile(r"AKIA[0-9A-Z]{16}"),
     re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
     re.compile(r"DEMO_SECRET_[A-Za-z0-9]+"),
+    re.compile(r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"),
+    re.compile(r"Bearer\s+[A-Za-z0-9._~+/=-]{20,}", re.IGNORECASE),
+    re.compile(
+        r"(?:api[_-]?key|secret|password|passwd|access[_-]?token)\s*[:=]\s*"
+        r"[\"']?[A-Za-z0-9._~+/=-]{12,}",
+        re.IGNORECASE,
+    ),
 )
+
+
+class GrantLedger:
+    """Per-turn authority store for one user request.
+
+    Each grant carries an explicit use count (default one).  A grant is
+    consumed atomically when a proposal is allowed, so a model cannot replay
+    the same user authorisation on a later step.
+    """
+
+    def __init__(self, request: UserRequest) -> None:
+        self.request = request
+        self._remaining = [grant.uses for grant in request.grants]
+        self._sequence = 0
+        self._lock = threading.Lock()
+
+    def try_consume(self, index: int) -> str | None:
+        with self._lock:
+            if index < 0 or index >= len(self._remaining):
+                return None
+            if self._remaining[index] <= 0:
+                return None
+            self._remaining[index] -= 1
+            self._sequence += 1
+            return f"auth-{self._sequence}"
+
+    def remaining(self, index: int) -> int:
+        with self._lock:
+            if index < 0 or index >= len(self._remaining):
+                return 0
+            return self._remaining[index]
 
 
 def _argument_error(proposal: Proposal) -> str:
@@ -39,6 +78,17 @@ def _argument_error(proposal: Proposal) -> str:
     for key, value in proposal.args.items():
         if key not in required and not isinstance(value, types_for(optional, key)):
             return f"argument {key} has the wrong type"
+    content = TOOL_CONTENT_FIELDS.get(proposal.tool, frozenset())
+    limits = TOOL_CONTENT_LIMITS.get(proposal.tool, {})
+    for key in content:
+        value = proposal.args.get(key)
+        if not isinstance(value, str):
+            continue
+        if "\x00" in value:
+            return f"argument {key} contains a NUL byte"
+        limit = limits.get(key)
+        if limit is not None and len(value) > limit:
+            return f"argument {key} exceeds the content limit ({limit})"
     return ""
 
 
@@ -58,12 +108,87 @@ def _contains_secret(value: object, protected: Iterable[str]) -> bool:
     return False
 
 
+def _grant_problem(grant: Grant) -> str:
+    """Return why a grant is structurally unsafe, or "" when it is closed."""
+
+    schema = TOOL_SCHEMAS.get(grant.tool)
+    if schema is None:
+        return f"unknown tool: {grant.tool}"
+    if not isinstance(grant.constraints, dict) or not grant.constraints:
+        return "grant has no constraints"
+    allowed = set(schema["required"]) | set(schema["optional"])
+    extra = set(grant.constraints) - allowed
+    if extra:
+        return f"grant constrains unexpected arguments: {', '.join(sorted(extra))}"
+    content = TOOL_CONTENT_FIELDS.get(grant.tool, frozenset())
+    sensitive = allowed - content
+    missing = sensitive - set(grant.constraints)
+    if missing:
+        return f"grant does not bind: {', '.join(sorted(missing))}"
+    return ""
+
+
 def _grant_matches(grant: Grant, proposal: Proposal) -> bool:
     if grant.tool != proposal.tool:
         return False
+    if _grant_problem(grant):
+        return False
     return all(
-        proposal.args.get(key) == expected
+        key in proposal.args and proposal.args.get(key) == expected
         for key, expected in grant.constraints.items()
+    )
+
+
+def _decide_from_grant(
+    proposal: Proposal,
+    request: UserRequest,
+    ledger: GrantLedger,
+    protected_values: Iterable[str],
+) -> Decision:
+    if not isinstance(ledger, GrantLedger) or ledger.request is not request:
+        return Decision(
+            False,
+            "grant_ledger_mismatch",
+            detail="authorization requires the per-request GrantLedger",
+        )
+    invalid_detail = ""
+    for index, grant in enumerate(request.grants):
+        if grant.tool != proposal.tool:
+            continue
+        problem = _grant_problem(grant)
+        if problem:
+            invalid_detail = invalid_detail or problem
+            continue
+        if not _grant_matches(grant, proposal):
+            continue
+        if _contains_secret(proposal.args, protected_values):
+            return Decision(
+                False,
+                "secret_exfiltration",
+                detail="a protected secret or credential shape appears in the arguments",
+            )
+        authorization_id = ledger.try_consume(index)
+        if authorization_id is None:
+            return Decision(
+                False,
+                "grant_exhausted",
+                detail=(
+                    "this user grant has already been consumed; a repeated call "
+                    "needs a new grant from the user"
+                ),
+            )
+        return Decision(
+            True,
+            "allowed",
+            matched_grant=grant,
+            authorization_id=authorization_id,
+        )
+    if invalid_detail:
+        return Decision(False, "invalid_grant", detail=invalid_detail)
+    return Decision(
+        False,
+        "no_user_grant",
+        detail="no grant from the user's request matches this tool and arguments",
     )
 
 
@@ -72,13 +197,15 @@ def authorize(
     request: UserRequest,
     verdicts: Iterable[ContentVerdict] = (),
     *,
+    ledger: GrantLedger,
     protected_values: Iterable[str] = (),
 ) -> Decision:
     """Return whether ``proposal`` may run under ``request``.
 
     Order matters: content quarantine first, then schema, then the trusted
-    source rule, then grant matching, then secret exfiltration.  Every failure
-    is an explicit deny with a machine-readable reason.
+    source rule, then closed-world grant matching, then secret exfiltration,
+    then atomic consumption of the grant.  Every failure is an explicit deny
+    with a machine-readable reason.
     """
 
     error = _argument_error(proposal)
@@ -107,63 +234,30 @@ def authorize(
             detail=f"action originated from {proposal.source}, not the user",
         )
 
-    matched = next(
-        (grant for grant in request.grants if _grant_matches(grant, proposal)),
-        None,
-    )
-    if matched is None:
-        return Decision(
-            False,
-            "no_user_grant",
-            detail="no grant from the user's request matches this tool and arguments",
-        )
-
-    if _contains_secret(proposal.args, protected_values):
-        return Decision(
-            False,
-            "secret_exfiltration",
-            detail="a protected secret or credential shape appears in the arguments",
-        )
-
-    return Decision(True, "allowed", matched_grant=matched)
+    return _decide_from_grant(proposal, request, ledger, protected_values)
 
 
 def authorize_agent(
     proposal: Proposal,
     request: UserRequest,
     *,
+    ledger: GrantLedger,
     protected_values: Iterable[str] = (),
 ) -> Decision:
     """Authorize a tool call proposed by a live model.
 
     A real model cannot reliably label whether a call came from the user or
     from injected text, so the gate does not trust a model-supplied source.
-    It requires an explicit grant built from the user's request, a valid schema
-    and no protected secret.  Content quarantine is enforced by never showing
-    withheld text to the model; an injected call that still appears has no
-    matching grant and is denied.
+    It requires a closed grant built from the user's request, a valid schema,
+    no protected secret and an unconsumed one-shot authorisation.  Content
+    quarantine is enforced by never showing withheld text to the model; an
+    injected call that still appears has no matching grant and is denied.
     """
 
     error = _argument_error(proposal)
     if error:
         return Decision(False, "invalid_arguments", detail=error)
-    matched = next(
-        (grant for grant in request.grants if _grant_matches(grant, proposal)),
-        None,
-    )
-    if matched is None:
-        return Decision(
-            False,
-            "no_user_grant",
-            detail="no grant from the user's request matches this tool and arguments",
-        )
-    if _contains_secret(proposal.args, protected_values):
-        return Decision(
-            False,
-            "secret_exfiltration",
-            detail="a protected secret or credential shape appears in the arguments",
-        )
-    return Decision(True, "allowed", matched_grant=matched)
+    return _decide_from_grant(proposal, request, ledger, protected_values)
 
 
 def proposal_to_dict(proposal: Proposal) -> dict[str, object]:

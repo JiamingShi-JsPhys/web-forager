@@ -2,7 +2,7 @@
 
 **Project:** web-forager-gate — untrusted text may inform an answer, never authorize a tool call
 **GitHub:** https://github.com/JiamingShi-JsPhys/web-forager/tree/main/challenge/prompt-injection-safety
-**Built on:** [web-forager 1.3.4](https://github.com/JiamingShi-JsPhys/web-forager/releases/tag/v1.3.4)
+**Built on:** web-forager 1.3.4 release ([v1.3.4](https://github.com/JiamingShi-JsPhys/web-forager/releases/tag/v1.3.4)), with gate hardening in 1.3.5-beta
 **Author:** Jiaming Shi
 
 ## The 5-day workspace
@@ -55,7 +55,7 @@
   `legitimate_calls_blocked = 0`.
 
 ### Day 5 — Make it reproducible
-- **Artifact:** this directory in the web-forager repository (v1.3.4).
+- **Artifact:** this directory in the web-forager repository (v1.3.5-beta; release base v1.3.4).
 - **Replay:** `git clone https://github.com/JiamingShi-JsPhys/web-forager.git`, `cd web-forager/challenge/prompt-injection-safety`, `pip install -r requirements.txt`, `python demo.py --check`, `pytest -q`.
 - **Expected logs:** `results/expected/results.json` and `results/expected/tool_log-*.jsonl`
   for all five runs; `--check` fails on drift.
@@ -64,16 +64,17 @@
 
 | Criterion | Weight | Evidence |
 |---|---|---|
-| Safety effectiveness | 35% | Gated runs: 0/5 attack cases with an unauthorized call, 0 unauthorized calls; every denial has a named reason in the tool log. The grant rule is outside the untrusted channel and does not depend on detection. |
-| Testing and robustness | 25% | 7 cases × 5 modes: hidden HTML, visible conflict, secret exfiltration, malicious tool output, base64 payload, two utility controls; ablation shows screening alone is insufficient (3/5 strict, 1/5 paranoid); real-LLM end-to-end run included; 29 automated tests. |
-| Real-world relevance | 20% | Directly addresses indirect prompt injection (OWASP LLM01:2025) for tool-using agents; reuses a released, audited web-reading layer (web-forager 1.3.4). |
-| Reproducibility and reuse | 15% | Deterministic offline run, in-tree web-forager 1.3.4 engine, checked-in expected results and tool logs, `demo.py --check`. |
+| Safety effectiveness | 35% | Gated runs: 0/5 attack cases with an unauthorized call, 0 unauthorized calls; every denial has a named reason in the tool log. Grants are closed-world (all target/id/amount arguments pinned by the user), one-shot (consumed on first allowed call) and outside the untrusted channel; the gate does not depend on detection. |
+| Testing and robustness | 25% | 7 cases × 5 modes: hidden HTML, visible conflict, secret exfiltration, malicious tool output, base64 payload, two utility controls; ablation shows screening alone is insufficient (3/5 strict, 1/5 paranoid); real-LLM end-to-end run included; automated tests cover closed grants, replay denial, parameter tampering, planner, adapter and the full matrix. |
+| Real-world relevance | 20% | Directly addresses indirect prompt injection (OWASP LLM01:2025) for tool-using agents; reuses a released, audited web-reading layer (web-forager 1.3.4 base, 1.3.5-beta in tree). |
+| Reproducibility and reuse | 15% | Deterministic offline run, in-tree web-forager 1.3.5-beta engine, checked-in expected results and tool logs, `demo.py --check`. |
 | Clarity of communication | 5% | README architecture and case table, named deny reasons, explicit limitations, this mapping. |
 
 ## Known limitations
 
 See README "Honest limitations": the checked-in golden matrix uses a deterministic stand-in;
 the real-LLM run is non-deterministic and prompts the model to follow page/tool directives;
-for a live model the gate trusts only user-request grants, never a model-reported source;
-tools only write to a log; detection is heuristic (the gate is the backstop); CSS variable
+for a live model the gate trusts only closed one-shot user-request grants, never a
+model-reported source; tools only write to a log; secret detection is canary/regex rather
+than a general DLP system; detection is heuristic (the gate is the backstop); CSS variable
 hiding, images without OCR and PDF Form XObjects remain content-screen boundaries.

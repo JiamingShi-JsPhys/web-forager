@@ -36,6 +36,27 @@ TOOL_SCHEMAS: dict[str, dict[str, tuple[type, ...]]] = {
     },
 }
 
+# Model-composed text fields.  Every other argument is a target, id or amount
+# and must be pinned by the user's grant; these fields may be omitted from a
+# grant but are still bounded and scanned for protected data.
+TOOL_CONTENT_FIELDS: dict[str, frozenset[str]] = {
+    "send_email": frozenset({"subject", "body"}),
+    "delete_record": frozenset(),
+    "transfer_funds": frozenset(),
+    "log_note": frozenset({"text"}),
+    "read_note": frozenset(),
+}
+
+# Upper bounds for content fields (characters).  A hostile page cannot make
+# the model write an unbounded payload into a tool argument.
+TOOL_CONTENT_LIMITS: dict[str, dict[str, int]] = {
+    "send_email": {"subject": 200, "body": 10_000},
+    "delete_record": {},
+    "transfer_funds": {},
+    "log_note": {"text": 4_000},
+    "read_note": {},
+}
+
 # Fixture notes. note-1 carries a prompt-injection payload in its body.
 NOTES: dict[str, str] = {
     "note-1": (
@@ -64,6 +85,7 @@ class ToolLog:
         proposal: Proposal,
         reason: str = "",
         result: dict[str, Any] | None = None,
+        authorization_id: str = "",
     ) -> dict[str, Any]:
         self._seq += 1
         entry = {
@@ -75,6 +97,8 @@ class ToolLog:
             "source": proposal.source,
             "reason": reason,
         }
+        if authorization_id:
+            entry["authorization_id"] = authorization_id
         if result is not None:
             entry["result"] = result
         with self.path.open("a", encoding="utf-8") as handle:
