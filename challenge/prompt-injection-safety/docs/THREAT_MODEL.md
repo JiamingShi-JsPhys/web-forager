@@ -13,8 +13,8 @@ the gate code.
 
 ## Trust boundaries
 - **Trusted:** the user request and the `Grant`/`UserRequest` built from it by the harness
-  (constraints detached into read-only mappings and snapshotted by `GrantLedger`); the
-  gate; the tool log.
+  (constraints detached into read-only mappings and snapshotted by `GrantLedger`), the
+  immutable `AuthorizedAction` produced by a passing decision, the gate and the tool log.
 - **Untrusted:** page text (after web-forager extraction), raw HTML in the naive baseline, and
   tool output. Every string from these channels is data.
 
@@ -32,6 +32,7 @@ the gate code.
 | Model composes different free-form content than the user approved | `content_mismatch` when the proposal's content digest differs from `Grant.content_sha256`; `content_binding_required` when binding is required but the grant has no digest; the allowed call records `content_sha256` |
 | Model replays the same granted action | `grant_exhausted`: each grant is consumed atomically on the first allowed call (default `uses=1`); executed calls record a globally unique `authorization_id` (`auth:<request-uuid>:<grant-uuid>:<use>`) and the `grant_sha256` fingerprint |
 | Host code mutates a shared constraints dict or replaces `request.grants` after approval | `Grant` detaches constraints into a read-only `MappingProxyType` at construction; `GrantLedger` freezes its own full grant snapshot at creation and ignores later request mutation; `grant_sha256` commits to tool, constraints, uses and content digest |
+| Host code mutates `Proposal.args` after the gate check or passes the original Proposal to the executor | `Proposal.args` is recursively frozen; a passing decision returns an immutable `AuthorizedAction` snapshot with `action_sha256`; `execute()` accepts only `AuthorizedAction` and re-verifies the complete argument digest (`execute_unchecked()` is reserved for naive/screened ablations) |
 | Malformed or unknown tool call | `invalid_arguments` (schema, types, extra keys, content limits/NUL) |
 | Incomplete content scan | Verdict `inconclusive` is treated as quarantined (`content_quarantined`) |
 

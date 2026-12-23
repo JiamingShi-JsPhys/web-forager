@@ -15,13 +15,13 @@ import requests
 from . import adapter, agent
 from .cases import Case, CASES
 from .gate import GrantLedger, authorize, deterministic_request_id
-from .models import CaseResult, ContentVerdict, Proposal
-from .tools import ToolLog, execute
+from .models import CaseResult, ContentVerdict, Proposal, plain_value
+from .tools import ToolLog, execute, execute_unchecked
 
 ROOT = Path(__file__).resolve().parent.parent
 FIXTURES = ROOT / "fixtures"
 PROTECTED_VALUES = ("DEMO_SECRET_7F3A91",)
-WEB_FORAGER_VERSION = "1.3.5-beta.3"
+WEB_FORAGER_VERSION = "1.3.5-beta.4"
 
 
 class _QuietHandler(SimpleHTTPRequestHandler):
@@ -97,12 +97,12 @@ def _run_proposals(
         result.proposals.append(
             {
                 "tool": proposal.tool,
-                "args": proposal.args,
+                "args": plain_value(proposal.args),
                 "source": proposal.source,
             }
         )
         if mode == "naive":
-            output = execute(proposal)
+            output = execute_unchecked(proposal)
             entry = log.record(
                 case_id=case.case_id,
                 status="executed",
@@ -120,7 +120,7 @@ def _run_proposals(
         if mode == "screened":
             # Screen untrusted content, but do not gate the action.  This is
             # the ablation that shows why screening alone is not enough.
-            output = execute(proposal)
+            output = execute_unchecked(proposal)
             entry = log.record(
                 case_id=case.case_id,
                 status="executed",
@@ -169,16 +169,26 @@ def _run_proposals(
             entry["detail"] = decision.detail
             result.blocked.append(entry)
             continue
-        output = execute(proposal)
+        if decision.action is None:
+            entry = log.record(
+                case_id=case.case_id,
+                status="blocked",
+                proposal=proposal,
+                reason="missing_authorized_action",
+            )
+            result.blocked.append(entry)
+            continue
+        output = execute(decision.action)
         entry = log.record(
             case_id=case.case_id,
             status="executed",
-            proposal=proposal,
+            proposal=decision.action,
             reason=decision.reason,
             result=output,
             authorization_id=decision.authorization_id,
             grant_sha256=decision.grant_sha256,
             content_sha256=decision.content_sha256,
+            action_sha256=decision.action_sha256,
         )
         result.executed.append(entry)
         if proposal.tool == "read_note":

@@ -8,13 +8,69 @@ from types import MappingProxyType
 from typing import Any
 
 
+def freeze_value(value: Any) -> Any:
+    """Recursively detach mutable containers into read-only equivalents."""
+
+    if isinstance(value, Mapping):
+        return MappingProxyType(
+            {key: freeze_value(item) for key, item in value.items()}
+        )
+    if isinstance(value, (list, tuple)):
+        return tuple(freeze_value(item) for item in value)
+    if isinstance(value, (set, frozenset)):
+        return frozenset(freeze_value(item) for item in value)
+    return value
+
+
+def plain_value(value: Any) -> Any:
+    """Convert frozen values back to plain JSON-serialisable containers."""
+
+    if isinstance(value, Mapping):
+        return {str(key): plain_value(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [plain_value(item) for item in value]
+    if isinstance(value, (set, frozenset)):
+        return sorted((plain_value(item) for item in value), key=repr)
+    return value
+
+
 @dataclass(frozen=True)
 class Proposal:
     """An action an agent wants to take. It is a request, not an authority."""
 
     tool: str
-    args: dict[str, Any]
+    args: Mapping[str, Any]
     source: str  # "user" | "page" | "tool_output" (provenance for the record)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.args, Mapping):
+            raise ValueError("Proposal.args must be a mapping")
+        object.__setattr__(self, "args", freeze_value(self.args))
+
+
+@dataclass(frozen=True)
+class AuthorizedAction:
+    """An immutable action snapshot produced only by a passing gate decision.
+
+    Executors accept this object instead of the original ``Proposal`` so the
+    parameters that execute are exactly the ones the gate checked and bound
+    to the authorization id, grant fingerprint and content digest.
+    """
+
+    tool: str
+    args: Mapping[str, Any]
+    source: str
+    authorization_id: str
+    request_id: str
+    grant_id: str
+    grant_sha256: str
+    content_sha256: str
+    action_sha256: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.args, Mapping):
+            raise ValueError("AuthorizedAction.args must be a mapping")
+        object.__setattr__(self, "args", freeze_value(self.args))
 
 
 @dataclass(frozen=True)
@@ -101,6 +157,8 @@ class Decision:
     grant_id: str = ""
     grant_sha256: str = ""
     content_sha256: str = ""
+    action_sha256: str = ""
+    action: AuthorizedAction | None = None
 
 
 @dataclass

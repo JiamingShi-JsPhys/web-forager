@@ -1,4 +1,4 @@
-# Security audit — 1.3.5-beta.3
+# Security audit — 1.3.5-beta.4
 
 **Date:** 2026-12-23
 **Baseline:** the `1.3.4` tree (carrying the `1.3.3` stable-release
@@ -8,10 +8,12 @@ grant, streaming browser route limit, strict-isolation proxy policy,
 whole-tree Windows profile audit and the prompt-injection challenge gate),
 the `1.3.5-beta.2` follow-up (one shared browser egress policy, method/upload
 bounds, cookie continuity, preview-bound gate content, globally unique
-authorization ids and real-Chromium route coverage), and the
-`1.3.5-beta.3` follow-up: strict/private conflict detection, fail-closed port
-parsing, immutable authorization snapshots, resource/privacy regression tests
-and visual-injection boundary samples.
+authorization ids and real-Chromium route coverage), the `1.3.5-beta.3`
+follow-up (strict/private conflict detection, fail-closed port parsing,
+immutable authorization snapshots, resource/privacy regression tests and
+visual-injection boundary samples), and the `1.3.5-beta.4` follow-up:
+explicit Python 6to4 blocking with cross-version CI, deeply immutable
+Proposal/AuthorizedAction execution snapshots, and DNS pool diagnostics.
 **Scope:** every delivery path in the repository — HTTP fetch, the Python and
 Node MCP servers, browser playbooks, PDF, DOCX, XLSX, EPUB, RSS/Atom, the
 scholarly APIs and Bilibili — and the in-tree `challenge/prompt-injection-safety`
@@ -26,6 +28,9 @@ support it.
 
 | Finding | Implementation | Pinned by |
 |---|---|---|
+| Python explicit IPv6 block list omitted 6to4 `2002::/16`, relying on `ipaddress.is_private` which differs on Python 3.10.14 vs 3.10.15 | `2002::/16` added to `_BLOCKED_NETWORKS` (independent of stdlib classification); tests assert explicit membership, `_blocked_ip`, URL refusal and IPv4-embedded 6to4 samples; CI runs Python 3.10.14 and 3.10.15 | `tests/test_netguard.py::test_6to4_addresses_are_blocked_explicitly`, `.github/workflows/ci.yml` |
+| `Proposal.args` stayed mutable and the gate/executor shared the same Proposal object (authorization-to-execution TOCTOU) | `Proposal.args` is recursively frozen (`MappingProxyType`/tuples); decisions return an immutable `AuthorizedAction` with tool/args/ids/fingerprints and `action_sha256`; `execute()` accepts only `AuthorizedAction` and verifies its digest; `execute_unchecked()` is baseline-only; runner/LLM agent execute `decision.action` and log `action_sha256` | `challenge/prompt-injection-safety/tests/test_gate.py::test_authorization_ids_are_globally_unique_across_requests_and_grants`, `challenge/prompt-injection-safety/tests/test_llm_agent.py::test_a_replayed_model_call_is_denied_by_the_one_shot_ledger` |
+| DNS pool exhaustion lacked diagnostic counters/recovery evidence on both backends | Python exposes `_dns_pool_snapshot()` (`inflight`, `max_inflight`, `busy_rejected`, `timed_out`, `completed`) with saturation/recovery assertions; Browser limiter exposes `activeRejected`, `dnsRejected`, `dnsTimedOut` and repeated-timeout recovery tests | `tests/test_dns_pinning.py::test_dns_workers_are_bounded_and_fail_closed`, `browser/tests/network-limiter.test.js::repeated DNS timeouts keep the slot held and recover after resolution` |
 | `WEB_FORAGER_STRICT_ISOLATION=1` combined with `WEB_FORAGER_ALLOW_PRIVATE` / `allow_private` still disabled private-address checks and DNS pinning | Python `FetchConfig.validate()`, `HttpFetcher`, `_public_addresses()`, `_scope_connection()` and `_start_render_proxy()` reject the conflict (including `--allow-private`); Browser `network-policy.js::assertNoStrictIsolationConflict()`/`allowPrivateEnabled()`/`parseAllowPrivate()` reject both env spellings (1/true/yes/on) and parse explicit option strings without `Boolean("false")` coercion; `netguard.resolveAllowPrivate()` fails closed for explicit `allowPrivate: true` under strict, and bridge/CLI/pinning-proxy CLI refuse startup | `tests/test_dns_pinning.py::test_strict_isolation_refuses_allow_private_from_env_and_option`, `::test_strict_isolation_refuses_allow_private_on_direct_paths`, `tests/test_netguard.py::test_cli_strict_isolation_refuses_allow_private`, `browser/tests/network-policy.test.js::strict isolation conflicts with allow-private on every spelling`, `browser/tests/netguard.test.js::boolean option strings are parsed, not coerced with Boolean()`, `::strict isolation rejects an allow-private opt-in in netguard`, `browser/tests/cli.test.js::--allow-private is refused under strict isolation`, `::--allow-private=false does not enable private access or conflict`, `browser/tests/pinning-proxy.test.js::strict isolation refuses allow-private in the proxy and its CLI`, `browser/tests/real-chromium.test.js::the real bridge fails closed on strict/private conflict and invalid ports` |
 | A non-empty invalid port configuration silently fell back to 80/443 (and the render proxy CLI did the same) | `parsePortList()` accepts the default only for an empty value and returns null if any entry is invalid/empty/out-of-range; `browserAllowedPorts()` propagates null and bridge `start()`/`installNetGuard()` plus `route-fetch.js` reject it; `pinning-proxy-cli.js` uses the same parser while keeping explicit `any`/`*` | `browser/tests/network-policy.test.js::the target-port policy defaults to 80/443, extends, and rejects invalid entries`, `browser/tests/route-fetch.test.js::an invalid port policy or strict/private conflict fails closed`, `browser/tests/pinning-proxy.test.js::strict isolation refuses allow-private in the proxy and its CLI`, `browser/tests/real-chromium.test.js::the real bridge fails closed on strict/private conflict and invalid ports` |
 | `Grant.constraints` was a mutable shared dict despite `frozen=True`, and `GrantLedger` read the mutable request live (TOCTOU) | `Grant.__post_init__` detaches a copy into `MappingProxyType` and validates string key/value pairs; `GrantLedger` freezes a full request/grant snapshot at creation; `grant_id` UUIDv5 commits to `grant_sha256` over tool + constraints + uses + `content_sha256`, which is logged with the authorization record | `challenge/prompt-injection-safety/tests/test_gate.py::test_grant_constraints_are_detached_read_only_and_fingerprinted`, `::test_ledger_freezes_the_grant_snapshot_against_later_request_mutation`, `challenge/prompt-injection-safety/tests/test_llm_agent.py::test_a_replayed_model_call_is_denied_by_the_one_shot_ledger` |
@@ -196,18 +201,21 @@ These are known and documented; they are not silent.
   are allowlisted.
 - **The challenge authorization gate is a sandboxed demonstration.** Its grants
   are closed-world, deeply immutable (`MappingProxyType` constraints), snapshotted
-  per `GrantLedger`, and consumed once, and its tools only append to a local
-  log. A live model's call origin cannot be observed by `authorize_agent()`: an
-  injected action that matches a real closed grant can run only if a tool with
-  composed content also matches its preview-bound `Grant.content_sha256`;
-  unbound live composed content returns `content_binding_required` by default
-  (explicit `require_content_binding=False` is a host opt-out). Secret screening
-  covers host-supplied `protected_values` and known credential shapes (API
-  keys, bearer tokens, JWTs, private-key headers), not arbitrary business data;
-  a production connector must add a data-permission policy, use the globally
-  unique `authorization_id` (`auth:<request-uuid>:<grant-uuid>:<use>`) and
-  `grant_sha256` fingerprint as idempotency/audit keys and keep human approval
-  for irreversible actions.
+  per `GrantLedger`, and consumed once; `Proposal.args` is frozen and a
+  passing decision returns an immutable `AuthorizedAction` snapshot that is the
+  only input accepted by `execute()` (verified by `action_sha256`), while the
+  tools still only append to a local log. A live model's call origin cannot be
+  observed by `authorize_agent()`: an injected action that matches a real closed
+  grant can run only if a tool with composed content also matches its
+  preview-bound `Grant.content_sha256`; unbound live composed content returns
+  `content_binding_required` by default (explicit
+  `require_content_binding=False` is a host opt-out). Secret screening covers
+  host-supplied `protected_values` and known credential shapes (API keys,
+  bearer tokens, JWTs, private-key headers), not arbitrary business data; a
+  production connector must add a data-permission policy, use the globally
+  unique `authorization_id` (`auth:<request-uuid>:<grant-uuid>:<use>`),
+  `grant_sha256` and `action_sha256` as idempotency/audit keys and keep human
+  approval for irreversible actions.
 - **The real-Chromium suite was run** locally with Playwright 1.65.0 and
   Chromium 1254: 11 tests passed and 1 skipped (`openssl` is absent, so the HTTPS
   302 CONNECT test skipped). The run covers the standalone pinning proxy (HTTP
@@ -329,7 +337,7 @@ has no row, so the table cannot drift from the code.
 ## Verification
 
 ```bash
-python -m pytest                      # 707 collected: 704 passed, 3 skipped
+python -m pytest                      # 711 collected: 708 passed, 3 skipped
 node --test "browser/tests/*.test.js" # 200 tests: 188 passed, 12 skipped without Playwright
 python run.py --action eval-injection --gates off,mark,strict,paranoid
 (cd challenge/prompt-injection-safety && python demo.py --check && pytest -q tests)  # 49 passed

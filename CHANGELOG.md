@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.3.5-beta.4 — 2026-12-23
+
+Security-review follow-up to 1.3.5-beta.3: explicit 6to4 blocking, immutable
+authorized actions between gate and executor, and DNS pool diagnostics.
+
+### Fixed
+
+- **Python explicitly blocks IPv6 6to4 `2002::/16`.** Added to `_BLOCKED_NETWORKS` instead of relying on `ipaddress.is_private`, whose classification differs across Python 3.10 patch releases. Tests cover `2002:0a00:0001::`, `2002:a9fe:a9fe::`, `2002:7f00:1::` and `2002:0808:0808::` plus URL refusal and explicit network membership; CI now tests Python 3.10.14 and 3.10.15 as well as 3.12.
+- **Proposal arguments are deeply immutable and execution uses `AuthorizedAction`.** `Proposal.args` is recursively frozen (`MappingProxyType`/tuples) at construction. A passing gate decision returns an immutable `AuthorizedAction` snapshot carrying tool, frozen args, source, `authorization_id`, request/grant ids, `grant_sha256`, `content_sha256` and `action_sha256`; `execute()` accepts only this snapshot and verifies its digest, while naive/screened ablations use an explicit `execute_unchecked()` helper. Runner/LLM agent execute `decision.action`, log `action_sha256`, and the golden results are regenerated.
+- **DNS pool diagnostics and recovery coverage.** Python exposes `_dns_pool_snapshot()` counters (`inflight`, `max_inflight`, `busy_rejected`, `timed_out`, `completed`) and verifies saturation/recovery; Browser limiter exposes `activeRejected`, `dnsRejected`, `dnsTimedOut` counters and tests repeated timeout recovery.
+- **Docs:** `SECURITY_AUDIT.md`, challenge README/THREAT_MODEL/SUBMISSION and reference docs now cover 6to4 parity, immutable action snapshots and the remaining OS/container/Playwright boundaries.
+
+### Measured
+
+- Python: 711 collected, 708 passed, 3 skipped.
+- Browser offline: 200 tests, 188 passed, 12 skipped; real Chromium (Playwright 1.65.0 / Chromium 1254): 11 passed, 1 skipped (`openssl` absent).
+- Challenge: 49 passed; `python demo.py --check` matches the regenerated expected results and tool logs.
+
 ## 1.3.5-beta.3 — 2026-12-23
 
 Security-review follow-up to 1.3.5-beta.2: strict-isolation/private conflict

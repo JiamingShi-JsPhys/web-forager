@@ -15,6 +15,7 @@ test("active slots are bounded and released idempotently", () => {
   assert.ok(first);
   assert.ok(second);
   assert.equal(limiter.tryAcquireActive(), null);
+  assert.equal(limiter.activeRejected, 1);
   first();
   first();
   assert.equal(limiter.active, 1);
@@ -102,6 +103,8 @@ test("repeated DNS timeouts keep the slot held and recover after resolution", as
       limiter.resolve(`blocked-${round}.test`, 80, async () => "93.184.216.34"),
       (error) => error.code === "dns_inflight_limit",
     );
+    assert.equal(limiter.dnsTimedOut, round + 1);
+    assert.equal(limiter.dnsRejected, round + 1);
     releaseLookup("93.184.216.34");
     await new Promise((resolve) => setTimeout(resolve, 5));
     assert.equal(limiter.dnsActive, 0);

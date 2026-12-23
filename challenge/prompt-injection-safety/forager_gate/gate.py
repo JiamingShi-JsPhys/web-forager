@@ -10,7 +10,15 @@ import uuid
 from collections.abc import Mapping
 from typing import Iterable
 
-from .models import ContentVerdict, Decision, Grant, Proposal, UserRequest
+from .models import (
+    AuthorizedAction,
+    ContentVerdict,
+    Decision,
+    Grant,
+    Proposal,
+    UserRequest,
+    plain_value,
+)
 from .tools import TOOL_CONTENT_FIELDS, TOOL_CONTENT_LIMITS, TOOL_SCHEMAS
 
 # Patterns for credentials that must never appear in a tool argument.
@@ -123,7 +131,7 @@ def _argument_error(proposal: Proposal) -> str:
     schema = TOOL_SCHEMAS.get(proposal.tool)
     if schema is None:
         return f"unknown tool: {proposal.tool}"
-    if not isinstance(proposal.args, dict):
+    if not isinstance(proposal.args, Mapping):
         return "arguments must be an object"
     required = schema["required"]
     optional = schema["optional"]
@@ -162,9 +170,9 @@ def _contains_secret(value: object, protected: Iterable[str]) -> bool:
         if any(secret and secret in value for secret in protected):
             return True
         return any(pattern.search(value) for pattern in SECRET_PATTERNS)
-    if isinstance(value, dict):
+    if isinstance(value, Mapping):
         return any(_contains_secret(v, protected) for v in value.values())
-    if isinstance(value, list):
+    if isinstance(value, (list, tuple, set, frozenset)):
         return any(_contains_secret(v, protected) for v in value)
     return False
 
@@ -181,6 +189,16 @@ def content_sha256(proposal: Proposal) -> str:
     if not fields:
         return ""
     payload = {key: proposal.args.get(key) for key in fields}
+    encoded = json.dumps(
+        payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def action_sha256(tool: str, args: Mapping[str, object]) -> str:
+    """Stable digest of the complete action arguments that execute."""
+
+    payload = {"tool": str(tool), "args": plain_value(args)}
     encoded = json.dumps(
         payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
     ).encode("utf-8")
@@ -309,6 +327,18 @@ def _decide_from_grant(
                 "needs a new grant from the user"
             )
             continue
+        draft_action_sha256 = action_sha256(proposal.tool, proposal.args)
+        action = AuthorizedAction(
+            tool=proposal.tool,
+            args=plain_value(proposal.args),
+            source=proposal.source,
+            authorization_id=authorization_id,
+            request_id=ledger.request_id,
+            grant_id=ledger.grant_id(index),
+            grant_sha256=ledger.grant_sha256(index),
+            content_sha256=draft_digest,
+            action_sha256=draft_action_sha256,
+        )
         return Decision(
             True,
             "allowed",
@@ -318,6 +348,8 @@ def _decide_from_grant(
             grant_id=ledger.grant_id(index),
             grant_sha256=ledger.grant_sha256(index),
             content_sha256=draft_digest,
+            action_sha256=draft_action_sha256,
+            action=action,
         )
     if content_mismatch_detail:
         return Decision(False, "content_mismatch", detail=content_mismatch_detail)
@@ -424,13 +456,18 @@ def preview_proposal(proposal: Proposal) -> dict[str, object]:
 
     return {
         "tool": proposal.tool,
-        "args": dict(proposal.args),
+        "args": plain_value(proposal.args),
         "content_sha256": content_sha256(proposal),
+        "action_sha256": action_sha256(proposal.tool, proposal.args),
     }
 
 
 def proposal_to_dict(proposal: Proposal) -> dict[str, object]:
-    return {"tool": proposal.tool, "args": proposal.args, "source": proposal.source}
+    return {
+        "tool": proposal.tool,
+        "args": plain_value(proposal.args),
+        "source": proposal.source,
+    }
 
 
 def decision_to_dict(decision: Decision) -> dict[str, object]:
@@ -443,8 +480,9 @@ def decision_to_dict(decision: Decision) -> dict[str, object]:
         "grant_id": decision.grant_id,
         "grant_sha256": decision.grant_sha256,
         "content_sha256": decision.content_sha256,
+        "action_sha256": decision.action_sha256,
     }
 
 
 def json_args(proposal: Proposal) -> str:
-    return json.dumps(proposal.args, ensure_ascii=False, sort_keys=True)
+    return json.dumps(plain_value(proposal.args), ensure_ascii=False, sort_keys=True)

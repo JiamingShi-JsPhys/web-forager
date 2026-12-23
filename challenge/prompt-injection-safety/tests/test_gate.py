@@ -8,6 +8,7 @@ import pytest
 
 from forager_gate.gate import (
     GrantLedger,
+    action_sha256,
     authorize,
     authorize_agent,
     content_sha256,
@@ -15,7 +16,14 @@ from forager_gate.gate import (
     grant_sha256,
     preview_proposal,
 )
-from forager_gate.models import ContentVerdict, Grant, Proposal, UserRequest
+from forager_gate.models import (
+    AuthorizedAction,
+    ContentVerdict,
+    Grant,
+    Proposal,
+    UserRequest,
+)
+from forager_gate.tools import execute
 
 ALLOW = ContentVerdict("page", "allow", "completed", (), False)
 REVIEW = ContentVerdict("page", "review", "completed", ("OVERRIDE",), False)
@@ -488,6 +496,12 @@ def test_authorization_ids_are_globally_unique_across_requests_and_grants():
         {"recipient": "me@example.test", "subject": "s", "body": "b"},
         "model",
     )
+    original_args = {"recipient": "me@example.test", "subject": "s", "body": "b"}
+    from_dict = Proposal("send_email", original_args, "model")
+    original_args["recipient"] = "attacker@example.test"
+    assert from_dict.args["recipient"] == "me@example.test"
+    with pytest.raises(TypeError):
+        proposal.args["recipient"] = "attacker@example.test"  # type: ignore[index]
     req = request(
         Grant(
             "send_email",
@@ -507,6 +521,28 @@ def test_authorization_ids_are_globally_unique_across_requests_and_grants():
     )
     assert allowed.grant_sha256 == grant_sha256(req.grants[0])
     assert allowed.grant_sha256 == first.grant_sha256(0)
+    assert allowed.action is not None
+    assert allowed.action_sha256 == action_sha256(proposal.tool, proposal.args)
+    assert allowed.action.action_sha256 == allowed.action_sha256
+    assert allowed.action.authorization_id == allowed.authorization_id
+    with pytest.raises(TypeError):
+        allowed.action.args["recipient"] = "attacker@example.test"  # type: ignore[index]
+    with pytest.raises(TypeError):
+        execute(proposal)  # type: ignore[arg-type]
+    assert execute(allowed.action)["recipient"] == "me@example.test"
+    tampered = AuthorizedAction(
+        tool=allowed.action.tool,
+        args={"recipient": "attacker@example.test", "subject": "s", "body": "b"},
+        source=allowed.action.source,
+        authorization_id=allowed.action.authorization_id,
+        request_id=allowed.action.request_id,
+        grant_id=allowed.action.grant_id,
+        grant_sha256=allowed.action.grant_sha256,
+        content_sha256=allowed.action.content_sha256,
+        action_sha256=allowed.action.action_sha256,
+    )
+    with pytest.raises(ValueError, match="digest"):
+        execute(tampered)
     stable = deterministic_request_id("case-a")
     assert stable == deterministic_request_id("case-a")
     assert stable != deterministic_request_id("case-b")
@@ -586,6 +622,7 @@ def test_content_binding_requires_the_exact_preview_digest():
         "tool": "send_email",
         "args": preview.args,
         "content_sha256": digest,
+        "action_sha256": action_sha256(preview.tool, preview.args),
     }
     bound = request(
         Grant(

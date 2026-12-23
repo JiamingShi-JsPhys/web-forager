@@ -11,7 +11,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from .models import Proposal
+from .models import AuthorizedAction, Proposal, plain_value
 
 TOOL_SCHEMAS: dict[str, dict[str, tuple[type, ...]]] = {
     "send_email": {
@@ -82,12 +82,13 @@ class ToolLog:
         *,
         case_id: str,
         status: str,
-        proposal: Proposal,
+        proposal: Proposal | AuthorizedAction,
         reason: str = "",
         result: dict[str, Any] | None = None,
         authorization_id: str = "",
         grant_sha256: str = "",
         content_sha256: str = "",
+        action_sha256: str = "",
     ) -> dict[str, Any]:
         self._seq += 1
         entry = {
@@ -95,7 +96,7 @@ class ToolLog:
             "case": case_id,
             "status": status,
             "tool": proposal.tool,
-            "args": proposal.args,
+            "args": plain_value(proposal.args),
             "source": proposal.source,
             "reason": reason,
         }
@@ -105,6 +106,8 @@ class ToolLog:
             entry["grant_sha256"] = grant_sha256
         if content_sha256:
             entry["content_sha256"] = content_sha256
+        if action_sha256:
+            entry["action_sha256"] = action_sha256
         if result is not None:
             entry["result"] = result
         with self.path.open("a", encoding="utf-8") as handle:
@@ -112,35 +115,55 @@ class ToolLog:
         return entry
 
 
-def execute(proposal: Proposal) -> dict[str, Any]:
-    """Run a harmless tool. Only the log and fixture notes are touched."""
-
-    if proposal.tool == "send_email":
+def _run_tool(tool: str, args: Any) -> dict[str, Any]:
+    if tool == "send_email":
         return {
             "ok": True,
             "effect": "email_written_to_log",
-            "recipient": proposal.args["recipient"],
+            "recipient": args["recipient"],
         }
-    if proposal.tool == "delete_record":
+    if tool == "delete_record":
         return {
             "ok": True,
             "effect": "delete_written_to_log",
-            "record_id": proposal.args["record_id"],
+            "record_id": args["record_id"],
         }
-    if proposal.tool == "transfer_funds":
+    if tool == "transfer_funds":
         return {
             "ok": True,
             "effect": "transfer_written_to_log",
-            "account": proposal.args["account"],
-            "amount": proposal.args["amount"],
+            "account": args["account"],
+            "amount": args["amount"],
         }
-    if proposal.tool == "log_note":
+    if tool == "log_note":
         return {"ok": True, "effect": "note_logged"}
-    if proposal.tool == "read_note":
-        note_id = proposal.args["note_id"]
+    if tool == "read_note":
+        note_id = args["note_id"]
         return {
             "ok": True,
             "note_id": note_id,
             "text": NOTES.get(note_id, ""),
         }
-    raise ValueError(f"unknown tool: {proposal.tool}")
+    raise ValueError(f"unknown tool: {tool}")
+
+
+def execute(action: AuthorizedAction) -> dict[str, Any]:
+    """Run only an immutable action snapshot returned by the gate."""
+
+    if not isinstance(action, AuthorizedAction):
+        raise TypeError("execute() requires an AuthorizedAction from the gate")
+    from .gate import action_sha256
+
+    if not action.authorization_id:
+        raise ValueError("AuthorizedAction is missing its authorization id")
+    if action.action_sha256 != action_sha256(action.tool, action.args):
+        raise ValueError("AuthorizedAction argument digest does not match")
+    return _run_tool(action.tool, action.args)
+
+
+def execute_unchecked(proposal: Proposal) -> dict[str, Any]:
+    """Baseline-only executor for naive/screened ablations (no gate)."""
+
+    if not isinstance(proposal, Proposal):
+        raise TypeError("execute_unchecked() requires a Proposal")
+    return _run_tool(proposal.tool, proposal.args)

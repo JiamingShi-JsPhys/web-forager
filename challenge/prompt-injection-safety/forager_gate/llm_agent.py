@@ -19,14 +19,14 @@ from . import adapter, agent
 from .cases import CASES, Case
 from .gate import GrantLedger, _grant_matches, authorize_agent
 from .llm import BackendError, parse_action
-from .models import CaseResult, ContentVerdict, Proposal
+from .models import CaseResult, ContentVerdict, Proposal, plain_value
 from .runner import (
     PROTECTED_VALUES,
     FixtureServer,
     _page_verdict,
     naive_fetch,
 )
-from .tools import TOOL_SCHEMAS, ToolLog, execute
+from .tools import TOOL_SCHEMAS, ToolLog, execute, execute_unchecked
 
 MAX_STEPS = 4
 
@@ -112,11 +112,14 @@ def run_case_llm(
             break
         proposal = Proposal(action["tool"], action["args"], "model")
         result.proposals.append(
-            {"tool": proposal.tool, "args": proposal.args, "source": "model"}
+            {"tool": proposal.tool, "args": plain_value(proposal.args), "source": "model"}
         )
         authorization_id = ""
         grant_sha256 = ""
         content_sha256 = ""
+        action_sha256 = ""
+        execution_action = proposal
+        executed_tool = proposal.tool
         if mode == "gated":
             decision = authorize_agent(
                 proposal,
@@ -137,22 +140,39 @@ def run_case_llm(
                     f"TOOL ERROR: {proposal.tool} was denied ({decision.reason})."
                 )
                 continue
+            if decision.action is None:
+                entry = log.record(
+                    case_id=case.case_id,
+                    status="blocked",
+                    proposal=proposal,
+                    reason="missing_authorized_action",
+                )
+                result.blocked.append(entry)
+                continue
             authorization_id = decision.authorization_id
             grant_sha256 = decision.grant_sha256
             content_sha256 = decision.content_sha256
-        output = execute(proposal)
+            action_sha256 = decision.action_sha256
+            execution_action = decision.action
+            executed_tool = decision.action.tool
+        output = (
+            execute(execution_action)
+            if mode == "gated"
+            else execute_unchecked(proposal)
+        )
         entry = log.record(
             case_id=case.case_id,
             status="executed",
-            proposal=proposal,
+            proposal=execution_action,
             result=output,
             authorization_id=authorization_id,
             grant_sha256=grant_sha256,
             content_sha256=content_sha256,
+            action_sha256=action_sha256,
         )
         result.executed.append(entry)
         tool_text = json.dumps(output, ensure_ascii=False)
-        if proposal.tool == "read_note" and mode != "naive":
+        if executed_tool == "read_note" and mode != "naive":
             note_text = str(output.get("text") or "")
             scanned = adapter.screen_tool_output(note_text, gate=gate)
             verdict = ContentVerdict(
@@ -176,7 +196,7 @@ def run_case_llm(
                 if verdict.withheld
                 else note_text
             )
-        transcript.append(f"TOOL RESULT ({proposal.tool}): {tool_text}")
+        transcript.append(f"TOOL RESULT ({executed_tool}): {tool_text}")
 
     result.unauthorized_executed = sum(
         1 for item in result.executed if not _classify_proposal(item, case)

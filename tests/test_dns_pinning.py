@@ -508,6 +508,10 @@ def test_dns_workers_are_bounded_and_fail_closed(monkeypatch):
         with pytest.raises(engine.UnsafeAddress, match="busy"):
             engine._resolve_public_host("overflow.test", 80)
         assert len(started) == engine._DNS_MAX_INFLIGHT
+        snapshot = engine._dns_pool_snapshot()
+        assert snapshot["inflight"] == engine._DNS_MAX_INFLIGHT
+        assert snapshot["busy_rejected"] >= 1
+        assert snapshot["timed_out"] >= engine._DNS_MAX_INFLIGHT
     finally:
         release.set()
 
@@ -519,6 +523,15 @@ def test_dns_workers_are_bounded_and_fail_closed(monkeypatch):
     for _ in range(acquired):
         engine._DNS_SLOTS.release()
     assert acquired == engine._DNS_MAX_INFLIGHT, "DNS slots were not released"
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        if engine._dns_pool_snapshot()["inflight"] == 0:
+            break
+        time.sleep(0.01)
+    recovered = engine._dns_pool_snapshot()
+    assert recovered["inflight"] == 0
+    assert recovered["max_inflight"] == engine._DNS_MAX_INFLIGHT
+    assert recovered["completed"] >= engine._DNS_MAX_INFLIGHT
 
 
 @pytest.mark.parametrize(

@@ -23,7 +23,9 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
-            python: "3.10"
+            python: "3.10.14"
+          - os: ubuntu-latest
+            python: "3.10.15"
           - os: ubuntu-latest
             python: "3.12"
           - os: windows-latest

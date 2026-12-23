@@ -174,10 +174,16 @@ function createNetworkLimiter(options = {}) {
 
   let active = 0;
   let dnsActive = 0;
+  let activeRejected = 0;
+  let dnsRejected = 0;
+  let dnsTimedOut = 0;
   const dnsPending = new Map();
 
   function tryAcquireActive() {
-    if (active >= maxActive) return null;
+    if (active >= maxActive) {
+      activeRejected += 1;
+      return null;
+    }
     active += 1;
     let released = false;
     return () => {
@@ -194,6 +200,7 @@ function createNetworkLimiter(options = {}) {
     const existing = dnsPending.get(key);
     if (existing) return existing;
     if (dnsActive >= dnsInflightMax) {
+      dnsRejected += 1;
       const error = new Error("dns inflight limit reached");
       error.code = "dns_inflight_limit";
       return Promise.reject(error);
@@ -209,6 +216,7 @@ function createNetworkLimiter(options = {}) {
     const timeoutMs = positiveNumber(resolveOptions.timeoutMs, dnsTimeoutMs);
     const promise = new Promise((resolvePromise, rejectPromise) => {
       const timer = setTimeout(() => {
+        dnsTimedOut += 1;
         const error = new Error("resolution timeout");
         error.code = "dns_timeout";
         rejectPromise(error);
@@ -253,6 +261,15 @@ function createNetworkLimiter(options = {}) {
     },
     get dnsActive() {
       return dnsActive;
+    },
+    get activeRejected() {
+      return activeRejected;
+    },
+    get dnsRejected() {
+      return dnsRejected;
+    },
+    get dnsTimedOut() {
+      return dnsTimedOut;
     },
     tryAcquireActive,
     resolve,

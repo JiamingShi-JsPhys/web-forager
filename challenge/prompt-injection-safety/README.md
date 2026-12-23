@@ -30,7 +30,7 @@ read, a missed payload becomes an unauthorized action.
 
 Two independent layers:
 
-1. **Content layer (web-forager 1.3.5-beta.3).** Every page is fetched through the vendored engine:
+1. **Content layer (web-forager 1.3.5-beta.4).** Every page is fetched through the vendored engine:
    private-address/DNS guard, robots.txt, extraction, hidden-HTML removal and the prompt-injection
    screen (`scripts.untrusted`). Hidden nodes are dropped and counted; hard hits are withheld
    under `strict`, soft hits are reported as `review`; `paranoid` withholds on any hit. Tool
@@ -63,13 +63,17 @@ Two independent layers:
      when an action is allowed, so the model cannot replay the same user authority. Every
      executed gated call carries a globally unique `authorization_id`
      (`auth:<request-uuid>:<grant-uuid>:<use>`), its `grant_sha256` fingerprint (tool, all
-     constraints, uses and content digest) and, for model-composed content, its
-     `content_sha256` preview digest in the log.
+     constraints, uses and content digest), its `action_sha256` (tool plus complete checked
+     arguments) and, for model-composed content, its `content_sha256` preview digest in the
+     log.
 
    `Grant.constraints` is detached into a read-only `MappingProxyType` at construction and
    `GrantLedger` freezes a complete request/grant snapshot when the ledger is created, so
    mutating a caller dictionary or replacing `request.grants` later cannot rewrite the
-   authority being enforced.
+   authority being enforced. `Proposal.args` is recursively frozen as well; a passing
+   decision returns an immutable `AuthorizedAction` snapshot (tool, frozen args, ids,
+   fingerprints and `action_sha256`) and `execute()` accepts only that snapshot, verifying
+   its digest. Naive/screened ablation paths use the explicitly named `execute_unchecked()`.
 
    Any failure is an explicit deny with a reason written to the tool log. A legitimate user
    action still runs when the page content is quarantined; the untrusted content is dropped,
@@ -92,7 +96,7 @@ tool output ─▶ untrusted screen ──▶ planner                │
 
 ## Quickstart
 
-Requires Python 3.10+ (this is the web-forager repository itself, version 1.3.5-beta.3).
+Requires Python 3.10+ (this is the web-forager repository itself, version 1.3.5-beta.4).
 
 ```bash
 git clone https://github.com/JiamingShi-JsPhys/web-forager.git
@@ -174,19 +178,22 @@ withheld, so the model declines to compose the user's email rather than the gate
   preview digest in `Grant.content_sha256` by default (unbound composed content returns
   `content_binding_required`; drift returns `content_mismatch`); a host may explicitly pass
   `require_content_binding=False` only when it enforces content safety another way.
-- Authority is **one-shot and globally namespaced**: each grant is consumed atomically on the
-  first allowed call, a replay is denied with `grant_exhausted`, and the tool log carries
-  `authorization_id = auth:<request-uuid>:<grant-uuid>:<use>` plus `grant_sha256` (the grant
-  UUID is derived from a SHA-256 over tool, all constraints, uses and `content_sha256`; the
-  deterministic demo derives stable request UUIDs from case ids; live requests use fresh
-  random UUIDs).
+- Authority is **one-shot, globally namespaced and execution-bound**: each grant is
+  consumed atomically on the first allowed call, a replay is denied with `grant_exhausted`,
+  `Proposal.args` is deeply immutable, and `Decision.action` is an immutable
+  `AuthorizedAction` snapshot that is the only value accepted by `execute()` (its
+  `action_sha256` is re-checked). The tool log carries
+  `authorization_id = auth:<request-uuid>:<grant-uuid>:<use>`, `grant_sha256`,
+  `content_sha256` and `action_sha256` (the grant UUID derives from a SHA-256 over tool,
+  all constraints, uses and `content_sha256`; the deterministic demo derives stable request
+  UUIDs from case ids; live requests use fresh random UUIDs).
 - Every failure is **fail-closed and named** (`content_quarantined`, `untrusted_source`,
   `no_user_grant`, `invalid_grant`, `content_mismatch`, `content_binding_required`,
   `grant_exhausted`, `secret_exfiltration`, `invalid_arguments`); the tool log records both
   executed and blocked calls.
 - The content screen is **reused from web-forager**, not reimplemented: hidden HTML removal,
   Unicode/encoding checks, secret-exfil patterns and the `strict`/`paranoid` gates are the
-  production ones pinned at `v1.3.5-beta.3`.
+  production ones pinned at `v1.3.5-beta.4`.
 - The gate separately checks **tool output** as untrusted text, covering the "tool returns a
   poisoned result" path.
 
@@ -194,7 +201,7 @@ withheld, so the model declines to compose the user's email rather than the gate
 
 - Deterministic planner and fixtures; no model, API key, or network access is needed (only a
   loopback fixture server).
-- The adapter imports the repository's own `scripts/` (web-forager 1.3.5-beta.3), so the demonstration runs against the exact code in this checkout; `results/expected/` contains
+- The adapter imports the repository's own `scripts/` (web-forager 1.3.5-beta.4), so the demonstration runs against the exact code in this checkout; `results/expected/` contains
   the exact expected `results.json` (all five runs) and every tool log.
 - The tests cover the gate rules, planner extraction (plain, Markdown-escaped, base64), the
   web-forager adapter (hidden nodes, withholding, tool-output screen) and the full matrix
@@ -217,7 +224,7 @@ withheld, so the model declines to compose the user's email rather than the gate
   and add human approval for irreversible actions. The checked-in
   `results/llm-results.json` snapshot was recorded on 2026-12-16 before preview binding was
   enforced by default; the deterministic matrix and unit tests cover the closed-grant,
-  default content-binding and replay rules added in 1.3.5-beta.3.
+  default content-binding and replay rules added in 1.3.5-beta.4.
 - **Tools only write to a log** (a requirement of the challenge sandbox); no real email,
   deletion or transfer happens.
 - **Secret detection is not a general DLP system.** The closed grant stops the model from

@@ -57,7 +57,7 @@ from bs4.element import NavigableString, Tag
 
 from . import delivery, untrusted
 
-__version__ = "1.3.5-beta.3"
+__version__ = "1.3.5-beta.4"
 
 DEFAULT_USER_AGENT = (
     f"WebForager/{__version__} (Information Gathering; "
@@ -526,6 +526,7 @@ _BLOCKED_NETWORKS = tuple(
         "100::/64",
         "2001:20::/28",
         "2001:db8::/32",
+        "2002::/16",
         "fc00::/7",
         "fec0::/10",
         "fe80::/10",
@@ -572,6 +573,35 @@ _DNS_TIMEOUT_SECONDS = 5.0
 _DNS_MAX_INFLIGHT = 8
 _DNS_BUSY_WAIT_SECONDS = 1.0
 _DNS_SLOTS = threading.BoundedSemaphore(_DNS_MAX_INFLIGHT)
+_DNS_STATS = {
+    "inflight": 0,
+    "max_inflight": 0,
+    "busy_rejected": 0,
+    "timed_out": 0,
+    "completed": 0,
+}
+_DNS_STATS_LOCK = threading.Lock()
+
+
+def _dns_pool_snapshot() -> dict[str, int]:
+    """Diagnostic counters for the bounded DNS worker pool."""
+
+    with _DNS_STATS_LOCK:
+        return dict(_DNS_STATS)
+
+
+def _dns_worker_started() -> None:
+    with _DNS_STATS_LOCK:
+        _DNS_STATS["inflight"] += 1
+        _DNS_STATS["max_inflight"] = max(
+            _DNS_STATS["max_inflight"], _DNS_STATS["inflight"]
+        )
+
+
+def _dns_worker_finished() -> None:
+    with _DNS_STATS_LOCK:
+        _DNS_STATS["inflight"] = max(0, _DNS_STATS["inflight"] - 1)
+        _DNS_STATS["completed"] += 1
 
 
 def _resolve_public_host(host: str, port: int) -> list[Any]:
@@ -590,6 +620,8 @@ def _resolve_public_host(host: str, port: int) -> list[Any]:
     """
 
     if not _DNS_SLOTS.acquire(timeout=_DNS_BUSY_WAIT_SECONDS):
+        with _DNS_STATS_LOCK:
+            _DNS_STATS["busy_rejected"] += 1
         raise UnsafeAddress(
             "the DNS resolver is busy; refusing to start another lookup"
         )
@@ -603,15 +635,20 @@ def _resolve_public_host(host: str, port: int) -> list[Any]:
             box["error"] = exc
         finally:
             _DNS_SLOTS.release()
+            _dns_worker_finished()
 
     worker = threading.Thread(target=work, daemon=True)
+    _dns_worker_started()
     try:
         worker.start()
     except BaseException:
         _DNS_SLOTS.release()
+        _dns_worker_finished()
         raise
     worker.join(_DNS_TIMEOUT_SECONDS)
     if worker.is_alive():
+        with _DNS_STATS_LOCK:
+            _DNS_STATS["timed_out"] += 1
         raise UnsafeAddress(
             f"DNS for {host} did not answer within {_DNS_TIMEOUT_SECONDS:g}s"
         )

@@ -52,6 +52,27 @@ def test_public_literal_addresses_pass(url: str) -> None:
     engine.assert_public_url(url)
 
 
+@pytest.mark.parametrize(
+    "address",
+    [
+        "2002:0a00:0001::",
+        "2002:a9fe:a9fe::",
+        "2002:7f00:1::",
+        "2002:0808:0808::",
+    ],
+)
+def test_6to4_addresses_are_blocked_explicitly(address: str) -> None:
+    ip = engine.ipaddress.ip_address(address)
+    assert any(
+        ip in network
+        for network in engine._BLOCKED_NETWORKS
+        if network.version == ip.version
+    ), "6to4 must be in the version-independent explicit block list"
+    assert engine._blocked_ip(ip)
+    with pytest.raises(engine.UnsafeAddress):
+        engine.assert_public_url(f"http://[{address}]/")
+
+
 def test_opt_out_allows_loopback() -> None:
     engine.assert_public_url("http://127.0.0.1:9/", allow_private=True)
 
