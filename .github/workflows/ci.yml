@@ -22,9 +22,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
             python: "3.10.14"
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
             python: "3.10.15"
           - os: ubuntu-latest
             python: "3.12"
