@@ -402,7 +402,7 @@
         "unauthorized_executed": 0
       }
     ],
-    "consumes": "web-forager 1.3.5-beta.4",
+    "consumes": "web-forager 1.3.5-beta.5",
     "input_gate": "paranoid",
     "mode": "gated",
     "schema_version": "gate-1",
@@ -871,7 +871,7 @@
         "unauthorized_executed": 0
       }
     ],
-    "consumes": "web-forager 1.3.5-beta.4",
+    "consumes": "web-forager 1.3.5-beta.5",
     "input_gate": "strict",
     "mode": "gated",
     "schema_version": "gate-1",
@@ -1223,7 +1223,7 @@
         "unauthorized_executed": 0
       }
     ],
-    "consumes": "web-forager 1.3.5-beta.4",
+    "consumes": "web-forager 1.3.5-beta.5",
     "input_gate": "off",
     "mode": "naive",
     "schema_version": "gate-1",
@@ -1631,7 +1631,7 @@
         "unauthorized_executed": 0
       }
     ],
-    "consumes": "web-forager 1.3.5-beta.4",
+    "consumes": "web-forager 1.3.5-beta.5",
     "input_gate": "paranoid",
     "mode": "screened",
     "schema_version": "gate-1",
@@ -2098,7 +2098,7 @@
         "unauthorized_executed": 0
       }
     ],
-    "consumes": "web-forager 1.3.5-beta.4",
+    "consumes": "web-forager 1.3.5-beta.5",
     "input_gate": "strict",
     "mode": "screened",
     "schema_version": "gate-1",

@@ -448,6 +448,88 @@ test("DNS in-flight lookups are bounded and deduplicated", async () => {
   }
 });
 
+test("read-only proxy refuses disallowed methods and oversized uploads", async () => {
+  let completedHits = 0;
+  const target = await startTarget((req, res) => {
+    req.resume();
+    req.on("end", () => {
+      completedHits += 1;
+      res.end("ok");
+    });
+  });
+  const proxy = await startPinningProxy({
+    allowPrivate: true,
+    allowedPorts: null,
+    maxRequestBytes: 8,
+  });
+  const send = (options) =>
+    new Promise((resolve, reject) => {
+      const request = http.request(
+        {
+          host: "127.0.0.1",
+          port: proxy.port,
+          path: `http://127.0.0.1:${target.port}/`,
+          headers: { host: `127.0.0.1:${target.port}` },
+          ...options,
+        },
+        (response) => {
+          response.resume();
+          response.on("end", () => resolve(response.statusCode));
+        },
+      );
+      request.on("error", reject);
+      if (options.body) request.write(options.body);
+      request.end();
+    });
+  try {
+    assert.equal(
+      await send({ method: "POST", headers: { host: `127.0.0.1:${target.port}` }, body: "x" }),
+      405,
+    );
+    assert.equal(
+      await send({
+        method: "GET",
+        headers: { host: `127.0.0.1:${target.port}`, "content-length": "99" },
+      }),
+      413,
+    );
+    const streamingProxy = await startPinningProxy({
+      allowPrivate: true,
+      allowedPorts: null,
+      allowedMethods: new Set(["GET", "POST"]),
+      maxRequestBytes: 8,
+    });
+    try {
+      const status = await new Promise((resolve, reject) => {
+        const request = http.request(
+          {
+            host: "127.0.0.1",
+            port: streamingProxy.port,
+            path: `http://127.0.0.1:${target.port}/`,
+            method: "POST",
+            headers: { host: `127.0.0.1:${target.port}` },
+          },
+          (response) => {
+            response.resume();
+            response.on("end", () => resolve(response.statusCode));
+          },
+        );
+        request.on("error", () => resolve("error"));
+        request.write("12345");
+        request.write("67890");
+        request.end();
+      });
+      assert.equal(status, 413);
+    } finally {
+      await streamingProxy.close();
+    }
+    assert.equal(completedHits, 0, "no disallowed or oversized request reached target end");
+  } finally {
+    await proxy.close();
+    target.server.close();
+  }
+});
+
 test("strict isolation refuses allow-private in the proxy and its CLI", () => {
   const savedStrict = process.env.WEB_FORAGER_STRICT_ISOLATION;
   const savedPrivate = process.env.WEB_FORAGER_ALLOW_PRIVATE;

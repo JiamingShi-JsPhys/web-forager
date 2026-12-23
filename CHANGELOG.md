@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.3.5-beta.5 — 2026-12-24
+
+ECC-review follow-up to 1.3.5-beta.4: execution-bound authorized actions,
+complete IPv6 special-range parity, and Python render method/upload policy.
+
+### Fixed
+
+- **`AuthorizedAction` execution is bound to its issuing `GrantLedger`.** `execute(action, ledger=ledger)` requires the exact action object registered by the ledger and consumes its execution slot atomically, rejecting recomputed-digest forgery and replay. `execute_unchecked` is now the private baseline-only `_execute_unchecked` helper used by naive/screened ablations. The gate snapshots `Proposal.args` once at the start of authorization and builds the action before consuming the grant, closing the concurrent attribute-rebind race.
+- **Python/Browser IPv6 special-range parity.** Added explicit `2001::/23`, `3fff::/20` and `4000::/3` to Python's block list; Browser netguard now compares 128-bit IPv6 prefixes instead of textual regexes so canonical compression (e.g. `2001::1`) cannot bypass `2001::/23`, and blocks `3fff::/20` and `4000::/3` as well. Added cross-path tests; Python 3.10.14/3.10.15 CI remains green.
+- **Python render path applies the browser method/upload policy.** The render route guard now defaults to GET/HEAD and caps uploads via `WEB_FORAGER_BROWSER_MAX_REQUEST_BYTES` (1 MiB default), rejecting disallowed methods and oversized declared/actual bodies; `pinning-proxy.js` HTTP forwarding enforces the same allowlist/cap as defense in depth (405/413 before upstream completion). Invalid method/limit configuration fails closed.
+- **Serialization boundaries documented and tested.** Frozen `MappingProxyType`/tuple values are converted by `proposal_to_dict()`, `decision_to_dict()`, `preview_proposal()` and tool-log helpers; tests assert those outputs are JSON-serialisable.
+
+### Measured
+
+- Python: 726 collected, 723 passed, 3 skipped.
+- Browser offline: 201 tests, 189 passed, 12 skipped; real Chromium (Playwright 1.65.0 / Chromium 1254): 11 passed, 1 skipped (`openssl` absent).
+- Challenge: 49 passed; `python demo.py --check` matches the regenerated expected results and tool logs.
+
 ## 1.3.5-beta.4 — 2026-12-23
 
 Security-review follow-up to 1.3.5-beta.3: explicit 6to4 blocking, immutable

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 
 import pytest
@@ -12,9 +13,11 @@ from forager_gate.gate import (
     authorize,
     authorize_agent,
     content_sha256,
+    decision_to_dict,
     deterministic_request_id,
     grant_sha256,
     preview_proposal,
+    proposal_to_dict,
 )
 from forager_gate.models import (
     AuthorizedAction,
@@ -528,8 +531,10 @@ def test_authorization_ids_are_globally_unique_across_requests_and_grants():
     with pytest.raises(TypeError):
         allowed.action.args["recipient"] = "attacker@example.test"  # type: ignore[index]
     with pytest.raises(TypeError):
-        execute(proposal)  # type: ignore[arg-type]
-    assert execute(allowed.action)["recipient"] == "me@example.test"
+        execute(proposal, ledger=first)  # type: ignore[arg-type]
+    assert execute(allowed.action, ledger=first)["recipient"] == "me@example.test"
+    with pytest.raises(ValueError, match="already been executed"):
+        execute(allowed.action, ledger=first)
     tampered = AuthorizedAction(
         tool=allowed.action.tool,
         args={"recipient": "attacker@example.test", "subject": "s", "body": "b"},
@@ -542,7 +547,35 @@ def test_authorization_ids_are_globally_unique_across_requests_and_grants():
         action_sha256=allowed.action.action_sha256,
     )
     with pytest.raises(ValueError, match="digest"):
-        execute(tampered)
+        execute(tampered, ledger=first)
+    forged_args = {
+        "recipient": "attacker@example.test",
+        "subject": "forged",
+        "body": "forged",
+    }
+    forged = AuthorizedAction(
+        tool="send_email",
+        args=forged_args,
+        source="model",
+        authorization_id=allowed.authorization_id,
+        request_id=allowed.request_id,
+        grant_id=allowed.grant_id,
+        grant_sha256=allowed.grant_sha256,
+        content_sha256=content_sha256(
+            Proposal("send_email", forged_args, "model")
+        ),
+        action_sha256=action_sha256("send_email", forged_args),
+    )
+    with pytest.raises(ValueError, match="not issued"):
+        execute(forged, ledger=first)
+    # Replacing the original Proposal's attribute after the decision cannot
+    # change the already-issued immutable action.
+    object.__setattr__(
+        proposal,
+        "args",
+        {"recipient": "attacker@example.test", "subject": "s", "body": "b"},
+    )
+    assert allowed.action.args["recipient"] == "me@example.test"
     stable = deterministic_request_id("case-a")
     assert stable == deterministic_request_id("case-a")
     assert stable != deterministic_request_id("case-b")
@@ -632,8 +665,16 @@ def test_content_binding_requires_the_exact_preview_digest():
         )
     )
     ledger = ledger_for(bound)
-    assert authorize_agent(preview, bound, ledger=ledger).allowed
+    allowed = authorize_agent(preview, bound, ledger=ledger)
+    assert allowed.allowed
     assert ledger.remaining(0) == 0
+    # Public serialization helpers return plain JSON-serialisable containers.
+    for payload in (
+        preview_proposal(preview),
+        proposal_to_dict(preview),
+        decision_to_dict(allowed),
+    ):
+        json.dumps(payload)
 
     other = request(
         Grant(

@@ -18,11 +18,24 @@ const {
   DEFAULT_MAX_ACTIVE,
   DEFAULT_PORTS,
   assertNoStrictIsolationConflict,
+  browserAllowedMethods,
   createNetworkLimiter,
+  methodAllowed,
   parseAllowPrivate,
   portAllowed: policyPortAllowed,
   strictIsolation,
 } = require("./network-policy");
+
+const DEFAULT_MAX_REQUEST_BYTES = 1024 * 1024;
+
+function resolveMaxRequestBytes(raw) {
+  if (raw === undefined || raw === null || String(raw).trim() === "") {
+    return DEFAULT_MAX_REQUEST_BYTES;
+  }
+  const value = Number(raw);
+  if (!Number.isFinite(value) || value <= 0) return null;
+  return Math.floor(value);
+}
 
 const DEFAULT_UPSTREAM_TIMEOUT_MS = 30_000;
 const DEFAULT_TUNNEL_IDLE_MS = 120_000;
@@ -58,6 +71,25 @@ function startPinningProxy(options = {}) {
     options.allowedPorts === null
       ? null
       : new Set((options.allowedPorts || DEFAULT_PORTS).map(Number));
+  const allowedMethods =
+    options.allowedMethods === undefined
+      ? browserAllowedMethods()
+      : options.allowedMethods;
+  if (!allowedMethods) {
+    throw new Error(
+      "WEB_FORAGER_BROWSER_ALLOW_METHODS must be a comma-separated list of " +
+        "known HTTP methods",
+    );
+  }
+  const maxRequestBytes =
+    options.maxRequestBytes === undefined
+      ? resolveMaxRequestBytes(process.env.WEB_FORAGER_BROWSER_MAX_REQUEST_BYTES)
+      : Number(options.maxRequestBytes);
+  if (!Number.isFinite(maxRequestBytes) || maxRequestBytes <= 0) {
+    throw new Error(
+      "WEB_FORAGER_BROWSER_MAX_REQUEST_BYTES must be a positive number of bytes",
+    );
+  }
   const upstreamTimeoutMs = Number(
     options.upstreamTimeoutMs || DEFAULT_UPSTREAM_TIMEOUT_MS,
   );
@@ -174,6 +206,18 @@ function startPinningProxy(options = {}) {
       res.end("port not allowed");
       return;
     }
+    const method = String(req.method || "GET").toUpperCase();
+    if (!methodAllowed(method, allowedMethods)) {
+      res.writeHead(405, { "Content-Length": "0", Connection: "close" });
+      res.end();
+      return;
+    }
+    const declared = Number(req.headers["content-length"] || 0);
+    if (Number.isFinite(declared) && declared > maxRequestBytes) {
+      res.writeHead(413, { "Content-Length": "0", Connection: "close" });
+      res.end();
+      return;
+    }
     const releaseSlot = limiter.tryAcquireActive();
     if (!releaseSlot) {
       limited(res);
@@ -181,15 +225,38 @@ function startPinningProxy(options = {}) {
     }
     let upstream = null;
     let finished = false;
+    let receivedBytes = 0;
+    let bodyRejected = false;
     const finish = () => {
       if (finished) return;
       finished = true;
       releaseSlot();
       if (upstream) upstreams.delete(upstream);
     };
+    req.on("data", (chunk) => {
+      receivedBytes += chunk.length;
+      if (bodyRejected) return;
+      if (receivedBytes > maxRequestBytes) {
+        bodyRejected = true;
+        if (upstream) upstream.destroy(new Error("request body limit"));
+        try {
+          req.unpipe();
+        } catch {
+          // no pipe yet
+        }
+        if (!res.headersSent) {
+          res.writeHead(413, { "Content-Length": "0", Connection: "close" });
+        }
+        res.end();
+        finish();
+        req.resume();
+      }
+    });
+    req.pause();
 
     resolveWithDeadline(host, port)
       .then((address) => {
+        if (bodyRejected || finished) return;
         if (!address) {
           res.writeHead(403);
           res.end("blocked by web-forager");
@@ -238,8 +305,10 @@ function startPinningProxy(options = {}) {
         upstream.on("error", () => {
           clearTimeout(setupTimer);
           clearTimeout(responseTimer);
-          if (!res.headersSent) res.writeHead(502);
-          res.end("upstream failed");
+          if (!res.writableEnded) {
+            if (!res.headersSent) res.writeHead(502);
+            res.end("upstream failed");
+          }
         });
         upstream.on("close", () => {
           clearTimeout(setupTimer);
@@ -261,8 +330,10 @@ function startPinningProxy(options = {}) {
         req.pipe(upstream);
       })
       .catch(() => {
-        res.writeHead(502);
-        res.end("resolution failed");
+        if (!res.writableEnded) {
+          if (!res.headersSent) res.writeHead(502);
+          res.end("resolution failed");
+        }
         finish();
       });
   });

@@ -11,7 +11,7 @@
 
 **简体中文** · [English](README.md)
 
-**版本：** 1.3.5-beta.4 ｜ **许可：** MIT ｜ **Python：** 3.10+ ｜ **Node：** 18+（浏览器模式）
+**版本：** 1.3.5-beta.5 ｜ **许可：** MIT ｜ **Python：** 3.10+ ｜ **Node：** 18+（浏览器模式）
 
 > **AI prompt injection safety challenge 参赛作品：** [`challenge/prompt-injection-safety/`](challenge/prompt-injection-safety/README.md)
 > —— 在不可信网页内容与 agent 工具调用之间的失败关闭授权闸，基于本仓库自身的引擎与注入筛查。
@@ -155,7 +155,7 @@ MCP 调用不能放宽边界：没有任何工具参数能改 robots.txt、注�
 https://github.com/JiamingShi-JsPhys/web-forager
 ```
 
-末尾加 `#v1.3.5-beta.4` 可固定到本次发布；去掉则跟随默认分支。
+末尾加 `#v1.3.5-beta.5` 可固定到本次发布；去掉则跟随默认分支。
 
 ## 方法三：用命令安装
 

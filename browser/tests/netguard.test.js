@@ -126,10 +126,22 @@ test("IPv6 transition and special ranges are blocked", () => {
     "2001:0:4136:e378:8000:63bf:3fff:fdd2", // Teredo
     "2001:2::1", // benchmarking
     "2001:10::1", // ORCHID
+    "2001:20::1", // ORCHIDv2
+    "2001::1", // compressed Teredo/2001::/23
+    "2001::",
+    "2001:0::1",
+    "2001:1::3",
+    "2001:db8::1", // documentation
     "2002:7f00:1::", // 6to4
+    "3fff::1", // documentation (3fff::/20)
+    "5f00::1", // reserved 4000::/3
     "100::1", // discard-only
+    "64:ff9b::7f00:1", // NAT64
   ]) {
     assert.equal(isBlockedIp(ip), true, ip);
+  }
+  for (const ip of ["2001:4860:4860::8888", "2606:4700:4700::1111"]) {
+    assert.equal(isBlockedIp(ip), false, ip);
   }
 });
 

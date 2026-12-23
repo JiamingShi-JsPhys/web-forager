@@ -32,6 +32,7 @@ import hashlib
 import html as html_lib
 import ipaddress
 import json
+import math
 import os
 import random
 import re
@@ -57,7 +58,7 @@ from bs4.element import NavigableString, Tag
 
 from . import delivery, untrusted
 
-__version__ = "1.3.5-beta.4"
+__version__ = "1.3.5-beta.5"
 
 DEFAULT_USER_AGENT = (
     f"WebForager/{__version__} (Information Gathering; "
@@ -524,9 +525,12 @@ _BLOCKED_NETWORKS = tuple(
         "::1/128",
         "64:ff9b::/96",
         "100::/64",
+        "2001::/23",
         "2001:20::/28",
         "2001:db8::/32",
         "2002::/16",
+        "3fff::/20",
+        "4000::/3",
         "fc00::/7",
         "fec0::/10",
         "fe80::/10",
@@ -5125,6 +5129,68 @@ def _stop_render_proxy(process: Any) -> None:
             pass
 
 
+_RENDER_ALLOWED_METHOD_DEFAULTS = frozenset({"GET", "HEAD"})
+_RENDER_OPTIONAL_METHODS = frozenset(
+    {"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"}
+)
+_RENDER_DEFAULT_MAX_REQUEST_BYTES = 1024 * 1024
+
+
+def _render_allowed_methods() -> frozenset[str] | None:
+    raw = os.environ.get("WEB_FORAGER_BROWSER_ALLOW_METHODS", "").strip()
+    if not raw:
+        return _RENDER_ALLOWED_METHOD_DEFAULTS
+    tokens = [item.strip().upper() for item in raw.split(",") if item.strip()]
+    if not tokens:
+        return None
+    methods = set(_RENDER_ALLOWED_METHOD_DEFAULTS)
+    for token in tokens:
+        if token not in _RENDER_OPTIONAL_METHODS:
+            return None
+        methods.add(token)
+    return frozenset(methods)
+
+
+def _render_max_request_bytes() -> int | None:
+    raw = os.environ.get("WEB_FORAGER_BROWSER_MAX_REQUEST_BYTES", "").strip()
+    if not raw:
+        return _RENDER_DEFAULT_MAX_REQUEST_BYTES
+    try:
+        value = float(raw)
+    except ValueError:
+        return None
+    if not math.isfinite(value) or value <= 0:
+        return None
+    return max(1, int(value))
+
+
+def _render_request_allowed(
+    request: Any,
+    allowed_methods: frozenset[str],
+    max_request_bytes: int,
+) -> bool:
+    method = str(getattr(request, "method", "GET") or "GET").upper()
+    if method not in allowed_methods:
+        return False
+    if method in ("GET", "HEAD"):
+        return True
+    headers = getattr(request, "headers", {}) or {}
+    declared_raw = headers.get("content-length") or headers.get("Content-Length") or 0
+    try:
+        declared = int(declared_raw)
+    except (TypeError, ValueError):
+        return False
+    if declared > max_request_bytes:
+        return False
+    try:
+        payload = request.post_data_buffer()
+    except Exception:
+        payload = None
+    if payload is not None and len(payload) > max_request_bytes:
+        return False
+    return True
+
+
 def render_html(
     url: str,
     config: FetchConfig,
@@ -5140,6 +5206,18 @@ def render_html(
     """
 
     ensure_budget(config)
+    allowed_methods = _render_allowed_methods()
+    max_request_bytes = _render_max_request_bytes()
+    if allowed_methods is None:
+        raise RenderUnavailable(
+            "WEB_FORAGER_BROWSER_ALLOW_METHODS must be a comma-separated list "
+            "of known HTTP methods"
+        )
+    if max_request_bytes is None:
+        raise RenderUnavailable(
+            "WEB_FORAGER_BROWSER_MAX_REQUEST_BYTES must be a positive number "
+            "of bytes"
+        )
     assert_public_url(url, allow_private=config.allow_private)
     if robots_guard is not None:
         robots_guard(url)
@@ -5223,6 +5301,11 @@ def render_html(
                             return
                         except RobotsDenied:
                             denied.append(request_url)
+                            route.abort()
+                            return
+                        if not _render_request_allowed(
+                            route.request, allowed_methods, max_request_bytes
+                        ):
                             route.abort()
                             return
                     route.continue_()

@@ -10,7 +10,7 @@ def test_web_forager_is_vendored_at_the_pinned_version():
     version_file = adapter.REPO_ROOT / "scripts" / "engine.py"
     assert version_file.exists()
     text = version_file.read_text(encoding="utf-8")
-    assert '__version__ = "1.3.5-beta.4"' in text
+    assert '__version__ = "1.3.5-beta.5"' in text
 
 
 def test_hidden_node_is_dropped_by_web_forager():

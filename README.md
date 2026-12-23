@@ -12,7 +12,7 @@ The MCP servers default to `paranoid`; CLI actions default to `mark`.
 
 **English** · [简体中文](README_zh.md)
 
-**Version:** 1.3.5-beta.4 | **License:** MIT | **Python:** 3.10+ | **Node:** 18+ (browser mode)
+**Version:** 1.3.5-beta.5 | **License:** MIT | **Python:** 3.10+ | **Node:** 18+ (browser mode)
 
 > **AI prompt injection safety challenge submission:** [`challenge/prompt-injection-safety/`](challenge/prompt-injection-safety/README.md)
 > — a fail-closed authorization gate between untrusted web content and agent tool calls, built on this
@@ -165,7 +165,7 @@ install the plugin it lists. Registering the same URL twice is harmless.
 https://github.com/JiamingShi-JsPhys/web-forager
 ```
 
-Append `#v1.3.5-beta.4` to pin the install to this release. Drop it to follow the
+Append `#v1.3.5-beta.5` to pin the install to this release. Drop it to follow the
 default branch.
 
 ## Method 3: install with commands

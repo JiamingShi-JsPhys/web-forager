@@ -8,7 +8,7 @@ import re
 import threading
 import uuid
 from collections.abc import Mapping
-from typing import Iterable
+from typing import Any, Callable, Iterable
 
 from .models import (
     AuthorizedAction,
@@ -87,6 +87,8 @@ class GrantLedger:
         ]
         self._remaining = [grant.uses for grant in snapshot_grants]
         self._uses = [0 for _ in snapshot_grants]
+        self._issued: dict[str, AuthorizedAction] = {}
+        self._executed: set[str] = set()
         self._sequence = 0
         self._lock = threading.Lock()
 
@@ -103,7 +105,11 @@ class GrantLedger:
             return ""
         return self._grant_ids[index]
 
-    def try_consume(self, index: int) -> str | None:
+    def issue_action(
+        self, index: int, build: Callable[[str], AuthorizedAction]
+    ) -> AuthorizedAction | None:
+        """Atomically consume a grant use and register the issued action."""
+
         with self._lock:
             if index < 0 or index >= len(self._remaining):
                 return None
@@ -112,13 +118,45 @@ class GrantLedger:
             self._remaining[index] -= 1
             self._uses[index] += 1
             self._sequence += 1
-            # Globally unique across requests and grants: both UUIDs are part
-            # of the identifier, and the trailing counter distinguishes uses
-            # of an explicitly multi-use grant.
+            authorization_id = (
+                f"auth:{self.request_id}:{self._grant_ids[index]}:"
+                f"{self._uses[index]}"
+            )
+            action = build(authorization_id)
+            if not isinstance(action, AuthorizedAction):
+                raise TypeError("grant action builder did not return AuthorizedAction")
+            self._issued[authorization_id] = action
+            return action
+
+    def try_consume(self, index: int) -> str | None:
+        # Kept for callers that only need the id; the gate itself uses
+        # issue_action so execution is bound to a registered action object.
+        with self._lock:
+            if index < 0 or index >= len(self._remaining):
+                return None
+            if self._remaining[index] <= 0:
+                return None
+            self._remaining[index] -= 1
+            self._uses[index] += 1
+            self._sequence += 1
             return (
                 f"auth:{self.request_id}:{self._grant_ids[index]}:"
                 f"{self._uses[index]}"
             )
+
+    def consume_execution(self, action: AuthorizedAction) -> str:
+        """Authorize exactly one execution of an action this ledger issued."""
+
+        if not isinstance(action, AuthorizedAction):
+            return "forged_authorized_action"
+        with self._lock:
+            stored = self._issued.get(action.authorization_id)
+            if stored is not action:
+                return "forged_authorized_action"
+            if action.authorization_id in self._executed:
+                return "authorized_action_replayed"
+            self._executed.add(action.authorization_id)
+            return ""
 
     def remaining(self, index: int) -> int:
         with self._lock:
@@ -320,25 +358,29 @@ def _decide_from_grant(
                 "approved preview with Grant.content_sha256"
             )
             continue
-        authorization_id = ledger.try_consume(index)
-        if authorization_id is None:
+        draft_action_sha256 = action_sha256(proposal.tool, proposal.args)
+
+        def build_action(authorization_id: str) -> AuthorizedAction:
+            return AuthorizedAction(
+                tool=proposal.tool,
+                args=plain_value(proposal.args),
+                source=proposal.source,
+                authorization_id=authorization_id,
+                request_id=ledger.request_id,
+                grant_id=ledger.grant_id(index),
+                grant_sha256=ledger.grant_sha256(index),
+                content_sha256=draft_digest,
+                action_sha256=draft_action_sha256,
+            )
+
+        action = ledger.issue_action(index, build_action)
+        if action is None:
             exhausted_detail = (
                 "this user grant has already been consumed; a repeated call "
                 "needs a new grant from the user"
             )
             continue
-        draft_action_sha256 = action_sha256(proposal.tool, proposal.args)
-        action = AuthorizedAction(
-            tool=proposal.tool,
-            args=plain_value(proposal.args),
-            source=proposal.source,
-            authorization_id=authorization_id,
-            request_id=ledger.request_id,
-            grant_id=ledger.grant_id(index),
-            grant_sha256=ledger.grant_sha256(index),
-            content_sha256=draft_digest,
-            action_sha256=draft_action_sha256,
-        )
+        authorization_id = action.authorization_id
         return Decision(
             True,
             "allowed",
@@ -366,6 +408,12 @@ def _decide_from_grant(
     )
 
 
+def _snapshot_proposal(proposal: Proposal) -> Proposal:
+    """Detach one immutable copy used for every check and the issued action."""
+
+    return Proposal(proposal.tool, plain_value(proposal.args), proposal.source)
+
+
 def authorize(
     proposal: Proposal,
     request: UserRequest,
@@ -382,6 +430,7 @@ def authorize(
     with a machine-readable reason.
     """
 
+    proposal = _snapshot_proposal(proposal)
     error = _argument_error(proposal)
     if error:
         return Decision(False, "invalid_arguments", detail=error)
@@ -434,6 +483,7 @@ def authorize_agent(
     ``content_sha256`` for review.  Content quarantine is enforced by never
     showing withheld text to the model."""
 
+    proposal = _snapshot_proposal(proposal)
     error = _argument_error(proposal)
     if error:
         return Decision(False, "invalid_arguments", detail=error)

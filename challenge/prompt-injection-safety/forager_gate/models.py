@@ -50,11 +50,12 @@ class Proposal:
 
 @dataclass(frozen=True)
 class AuthorizedAction:
-    """An immutable action snapshot produced only by a passing gate decision.
+    """Immutable action snapshot issued by a passing gate decision.
 
-    Executors accept this object instead of the original ``Proposal`` so the
-    parameters that execute are exactly the ones the gate checked and bound
-    to the authorization id, grant fingerprint and content digest.
+    The gate creates this object from a checked snapshot; `execute()` also
+    requires the owning `GrantLedger` and verifies that this exact issued
+    object has not already been executed, so a recomputed-digest forgery or a
+    replay is rejected at the execution boundary.
     """
 
     tool: str

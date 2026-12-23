@@ -372,7 +372,7 @@ python -m pytest tests -q
 npm run test:browser
 ```
 
-That is **711 Python tests** (708 passed, 3 skipped) plus **200 browser tests** (188 passed, 12 skipped), all running offline. The skips are the optional-backend and real-browser cases.
+That is **726 Python tests** (723 passed, 3 skipped) plus **201 browser tests** (189 passed, 12 skipped), all running offline. The skips are the optional-backend and real-browser cases.
 
 A real Chromium check of the egress pinning proxy is opt-in. It needs Playwright 1.48+ and its Chromium binary:
 

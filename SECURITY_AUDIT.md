@@ -1,6 +1,6 @@
-# Security audit — 1.3.5-beta.4
+# Security audit — 1.3.5-beta.5
 
-**Date:** 2026-12-23
+**Date:** 2026-12-24
 **Baseline:** the `1.3.4` tree (carrying the `1.3.3` stable-release
 review — delivery completeness, CSS/PDF coverage, DNS guard, error and
 session paths), the `1.3.5-beta` follow-up (closed one-shot authorization
@@ -11,9 +11,13 @@ bounds, cookie continuity, preview-bound gate content, globally unique
 authorization ids and real-Chromium route coverage), the `1.3.5-beta.3`
 follow-up (strict/private conflict detection, fail-closed port parsing,
 immutable authorization snapshots, resource/privacy regression tests and
-visual-injection boundary samples), and the `1.3.5-beta.4` follow-up:
-explicit Python 6to4 blocking with cross-version CI, deeply immutable
-Proposal/AuthorizedAction execution snapshots, and DNS pool diagnostics.
+visual-injection boundary samples), the `1.3.5-beta.4` follow-up: explicit
+Python 6to4 blocking with cross-version CI, deeply immutable
+Proposal/AuthorizedAction execution snapshots and DNS pool diagnostics, and
+the `1.3.5-beta.5` ECC follow-up: ledger-bound AuthorizedAction execution
+(forgery/replay rejection), one-shot proposal snapshotting, 128-bit IPv6
+special-range parity (including `2001::/23`, `3fff::/20`, `4000::/3`) and
+Python-render/proxy method/upload enforcement.
 **Scope:** every delivery path in the repository — HTTP fetch, the Python and
 Node MCP servers, browser playbooks, PDF, DOCX, XLSX, EPUB, RSS/Atom, the
 scholarly APIs and Bilibili — and the in-tree `challenge/prompt-injection-safety`
@@ -28,8 +32,11 @@ support it.
 
 | Finding | Implementation | Pinned by |
 |---|---|---|
+| `AuthorizedAction` could be forged with a self-consistent recomputed digest, replayed after one-shot authorization, and the public `execute_unchecked()` bypassed the gate; validation/snapshot race could rebind `proposal.args` | `GrantLedger.issue_action()` registers the exact issued action; `execute(action, ledger=ledger)` verifies the owning ledger identity and atomically records execution, rejecting forged/replayed actions; `execute_unchecked` is now baseline-only `_execute_unchecked`; `authorize*` snapshots `Proposal.args` once before validation and action construction consumes the grant only after building the snapshot | `challenge/prompt-injection-safety/tests/test_gate.py::test_authorization_ids_are_globally_unique_across_requests_and_grants`, `::test_content_binding_requires_the_exact_preview_digest`, `challenge/prompt-injection-safety/tests/test_llm_agent.py::test_a_replayed_model_call_is_denied_by_the_one_shot_ledger` |
+| IPv6 special-range parity gaps: Python lacked explicit `3fff::/20` and `4000::/3`; Browser regexes missed canonically compressed `2001::1` and lacked `3fff::/20` / `4000::/3` | Python explicit list adds `2001::/23`, `3fff::/20`, `4000::/3`; Browser `netguard` compares 128-bit prefixes via numeric expansion and blocks the same ranges plus NAT64 forms; tests cover canonical compression and public controls on both backends | `tests/test_netguard.py::test_special_ipv6_ranges_are_blocked_explicitly`, `browser/tests/netguard.test.js::IPv6 transition and special ranges are blocked` |
+| Python render path and proxy HTTP forwarding allowed arbitrary methods and unbounded bodies, bypassing the browser GET/HEAD + 1 MiB policy | Python render route guard and `pinning-proxy.js` enforce the shared method allowlist (`WEB_FORAGER_BROWSER_ALLOW_METHODS`, default GET/HEAD) and `WEB_FORAGER_BROWSER_MAX_REQUEST_BYTES` (1 MiB default, declared and streaming checks; 405/413); invalid render config fails closed; tests cover helper/guard and proxy enforcement | `tests/test_render_policy.py`, `browser/tests/pinning-proxy.test.js::read-only proxy refuses disallowed methods and oversized uploads` |
 | Python explicit IPv6 block list omitted 6to4 `2002::/16`, relying on `ipaddress.is_private` which differs on Python 3.10.14 vs 3.10.15 | `2002::/16` added to `_BLOCKED_NETWORKS` (independent of stdlib classification); tests assert explicit membership, `_blocked_ip`, URL refusal and IPv4-embedded 6to4 samples; CI runs Python 3.10.14 and 3.10.15 | `tests/test_netguard.py::test_6to4_addresses_are_blocked_explicitly`, `.github/workflows/ci.yml` |
-| `Proposal.args` stayed mutable and the gate/executor shared the same Proposal object (authorization-to-execution TOCTOU) | `Proposal.args` is recursively frozen (`MappingProxyType`/tuples); decisions return an immutable `AuthorizedAction` with tool/args/ids/fingerprints and `action_sha256`; `execute()` accepts only `AuthorizedAction` and verifies its digest; `execute_unchecked()` is baseline-only; runner/LLM agent execute `decision.action` and log `action_sha256` | `challenge/prompt-injection-safety/tests/test_gate.py::test_authorization_ids_are_globally_unique_across_requests_and_grants`, `challenge/prompt-injection-safety/tests/test_llm_agent.py::test_a_replayed_model_call_is_denied_by_the_one_shot_ledger` |
+| `Proposal.args` stayed mutable and the gate/executor shared the same Proposal object (authorization-to-execution TOCTOU) | `Proposal.args` is recursively frozen (`MappingProxyType`/tuples); decisions return an immutable `AuthorizedAction` with tool/args/ids/fingerprints and `action_sha256`; `execute(action, ledger=ledger)` requires the exact action registered by the issuing ledger and consumes its execution slot atomically (rejecting forged/replayed actions); `_execute_unchecked()` is baseline-only; runner/LLM agent execute `decision.action` and log `action_sha256` | `challenge/prompt-injection-safety/tests/test_gate.py::test_authorization_ids_are_globally_unique_across_requests_and_grants`, `challenge/prompt-injection-safety/tests/test_llm_agent.py::test_a_replayed_model_call_is_denied_by_the_one_shot_ledger` |
 | DNS pool exhaustion lacked diagnostic counters/recovery evidence on both backends | Python exposes `_dns_pool_snapshot()` (`inflight`, `max_inflight`, `busy_rejected`, `timed_out`, `completed`) with saturation/recovery assertions; Browser limiter exposes `activeRejected`, `dnsRejected`, `dnsTimedOut` and repeated-timeout recovery tests | `tests/test_dns_pinning.py::test_dns_workers_are_bounded_and_fail_closed`, `browser/tests/network-limiter.test.js::repeated DNS timeouts keep the slot held and recover after resolution` |
 | `WEB_FORAGER_STRICT_ISOLATION=1` combined with `WEB_FORAGER_ALLOW_PRIVATE` / `allow_private` still disabled private-address checks and DNS pinning | Python `FetchConfig.validate()`, `HttpFetcher`, `_public_addresses()`, `_scope_connection()` and `_start_render_proxy()` reject the conflict (including `--allow-private`); Browser `network-policy.js::assertNoStrictIsolationConflict()`/`allowPrivateEnabled()`/`parseAllowPrivate()` reject both env spellings (1/true/yes/on) and parse explicit option strings without `Boolean("false")` coercion; `netguard.resolveAllowPrivate()` fails closed for explicit `allowPrivate: true` under strict, and bridge/CLI/pinning-proxy CLI refuse startup | `tests/test_dns_pinning.py::test_strict_isolation_refuses_allow_private_from_env_and_option`, `::test_strict_isolation_refuses_allow_private_on_direct_paths`, `tests/test_netguard.py::test_cli_strict_isolation_refuses_allow_private`, `browser/tests/network-policy.test.js::strict isolation conflicts with allow-private on every spelling`, `browser/tests/netguard.test.js::boolean option strings are parsed, not coerced with Boolean()`, `::strict isolation rejects an allow-private opt-in in netguard`, `browser/tests/cli.test.js::--allow-private is refused under strict isolation`, `::--allow-private=false does not enable private access or conflict`, `browser/tests/pinning-proxy.test.js::strict isolation refuses allow-private in the proxy and its CLI`, `browser/tests/real-chromium.test.js::the real bridge fails closed on strict/private conflict and invalid ports` |
 | A non-empty invalid port configuration silently fell back to 80/443 (and the render proxy CLI did the same) | `parsePortList()` accepts the default only for an empty value and returns null if any entry is invalid/empty/out-of-range; `browserAllowedPorts()` propagates null and bridge `start()`/`installNetGuard()` plus `route-fetch.js` reject it; `pinning-proxy-cli.js` uses the same parser while keeping explicit `any`/`*` | `browser/tests/network-policy.test.js::the target-port policy defaults to 80/443, extends, and rejects invalid entries`, `browser/tests/route-fetch.test.js::an invalid port policy or strict/private conflict fails closed`, `browser/tests/pinning-proxy.test.js::strict isolation refuses allow-private in the proxy and its CLI`, `browser/tests/real-chromium.test.js::the real bridge fails closed on strict/private conflict and invalid ports` |
@@ -203,8 +210,9 @@ These are known and documented; they are not silent.
   are closed-world, deeply immutable (`MappingProxyType` constraints), snapshotted
   per `GrantLedger`, and consumed once; `Proposal.args` is frozen and a
   passing decision returns an immutable `AuthorizedAction` snapshot that is the
-  only input accepted by `execute()` (verified by `action_sha256`), while the
-  tools still only append to a local log. A live model's call origin cannot be
+  only input accepted by `execute(action, ledger=ledger)` (ledger identity,
+  `action_sha256` and one-time execution slot verified), while the tools still
+  only append to a local log. A live model's call origin cannot be
   observed by `authorize_agent()`: an injected action that matches a real closed
   grant can run only if a tool with composed content also matches its
   preview-bound `Grant.content_sha256`; unbound live composed content returns
@@ -337,8 +345,8 @@ has no row, so the table cannot drift from the code.
 ## Verification
 
 ```bash
-python -m pytest                      # 711 collected: 708 passed, 3 skipped
-node --test "browser/tests/*.test.js" # 200 tests: 188 passed, 12 skipped without Playwright
+python -m pytest                      # 726 collected: 723 passed, 3 skipped
+node --test "browser/tests/*.test.js" # 201 tests: 189 passed, 12 skipped without Playwright
 python run.py --action eval-injection --gates off,mark,strict,paranoid
 (cd challenge/prompt-injection-safety && python demo.py --check && pytest -q tests)  # 49 passed
 ```

@@ -26,7 +26,7 @@ from .runner import (
     _page_verdict,
     naive_fetch,
 )
-from .tools import TOOL_SCHEMAS, ToolLog, execute, execute_unchecked
+from .tools import TOOL_SCHEMAS, ToolLog, _execute_unchecked, execute
 
 MAX_STEPS = 4
 
@@ -156,9 +156,9 @@ def run_case_llm(
             execution_action = decision.action
             executed_tool = decision.action.tool
         output = (
-            execute(execution_action)
+            execute(execution_action, ledger=ledger)
             if mode == "gated"
-            else execute_unchecked(proposal)
+            else _execute_unchecked(proposal)
         )
         entry = log.record(
             case_id=case.case_id,

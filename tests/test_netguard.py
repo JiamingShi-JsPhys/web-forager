@@ -59,15 +59,19 @@ def test_public_literal_addresses_pass(url: str) -> None:
         "2002:a9fe:a9fe::",
         "2002:7f00:1::",
         "2002:0808:0808::",
+        "3fff::1",
+        "2001::1",
+        "2001:1::3",
+        "5f00::1",
     ],
 )
-def test_6to4_addresses_are_blocked_explicitly(address: str) -> None:
+def test_special_ipv6_ranges_are_blocked_explicitly(address: str) -> None:
     ip = engine.ipaddress.ip_address(address)
     assert any(
         ip in network
         for network in engine._BLOCKED_NETWORKS
         if network.version == ip.version
-    ), "6to4 must be in the version-independent explicit block list"
+    ), "special IPv6 ranges must be version-independent explicit entries"
     assert engine._blocked_ip(ip)
     with pytest.raises(engine.UnsafeAddress):
         engine.assert_public_url(f"http://[{address}]/")

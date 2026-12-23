@@ -80,6 +80,38 @@ function isBlockedIpv4(ip) {
   return V4_RANGES.some((range) => ((value & range.mask) >>> 0) === ((range.base & range.mask) >>> 0));
 }
 
+function ipv6ToBigInt(raw) {
+  const ip = String(raw).toLowerCase().split("%")[0];
+  if (!ip.includes(":")) return null;
+  const halves = ip.split("::");
+  if (halves.length > 2) return null;
+  const left = halves[0] ? halves[0].split(":") : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(":") : [];
+  let groups;
+  if (halves.length === 2) {
+    const missing = 8 - left.length - right.length;
+    if (missing < 1) return null;
+    groups = [...left, ...Array(missing).fill("0"), ...right];
+  } else {
+    if (left.length !== 8) return null;
+    groups = left;
+  }
+  let value = 0n;
+  for (const group of groups) {
+    if (!/^[0-9a-f]{1,4}$/.test(group)) return null;
+    value = (value << 16n) | BigInt(parseInt(group, 16));
+  }
+  return value;
+}
+
+function inIpv6Prefix(ip, prefix, bits) {
+  const value = ipv6ToBigInt(ip);
+  const base = ipv6ToBigInt(prefix);
+  if (value === null || base === null) return false;
+  const shift = BigInt(128 - bits);
+  return value >> shift === base >> shift;
+}
+
 function isBlockedIpv6(raw) {
   let ip = raw.toLowerCase().split("%")[0];
   try {
@@ -107,18 +139,20 @@ function isBlockedIpv6(raw) {
   // IPv4-compatible (deprecated) and any other ::/96 form are not routable
   // public addresses; refuse the whole compressed :: block.
   if (ip.startsWith("::")) return true;
-  if (/^fe[89ab][0-9a-f]:/.test(ip)) return true; // fe80::/10
-  if (/^f[cd][0-9a-f]{2}:/.test(ip)) return true; // fc00::/7
-  if (/^fe[c-f][0-9a-f]:/.test(ip)) return true; // fec0::/10 site-local
-  if (/^ff[0-9a-f]{2}:/.test(ip)) return true; // ff00::/8
-  if (ip.startsWith("2001:db8")) return true;
-  if (/^2001:0:/.test(ip)) return true; // Teredo 2001::/32
-  if (/^2001:2:/.test(ip)) return true; // benchmarking 2001:2::/48
-  if (/^2001:1[0-9a-f]:/.test(ip)) return true; // ORCHID 2001:10::/28
-  if (/^2001:2[0-9a-f]:/.test(ip)) return true; // ORCHIDv2 2001:20::/28
-  if (/^2002:/.test(ip)) return true; // 6to4
-  if (/^100:/.test(ip)) return true; // discard-only 100::/64
-  if (ip.startsWith("64:ff9b")) return true;
+  // Prefix comparisons use the 128-bit numeric value so canonical
+  // compression such as 2001::1 cannot evade 2001::/23.
+  if (inIpv6Prefix(ip, "2001::", 23)) return true; // IETF protocol assignments (Teredo, benchmarking, ORCHID)
+  if (inIpv6Prefix(ip, "2001:db8::", 32)) return true;
+  if (inIpv6Prefix(ip, "2002::", 16)) return true; // 6to4
+  if (inIpv6Prefix(ip, "3fff::", 20)) return true; // documentation
+  if (inIpv6Prefix(ip, "4000::", 3)) return true; // reserved / unallocated
+  if (inIpv6Prefix(ip, "100::", 64)) return true; // discard-only
+  if (inIpv6Prefix(ip, "fc00::", 7)) return true;
+  if (inIpv6Prefix(ip, "fec0::", 10)) return true; // site-local
+  if (inIpv6Prefix(ip, "fe80::", 10)) return true;
+  if (inIpv6Prefix(ip, "ff00::", 8)) return true;
+  if (inIpv6Prefix(ip, "64:ff9b::", 96)) return true; // NAT64 well-known prefix
+  if (inIpv6Prefix(ip, "64:ff9b:1::", 48)) return true; // local-use NAT64
   return false;
 }
 

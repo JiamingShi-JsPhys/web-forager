@@ -16,12 +16,12 @@ from . import adapter, agent
 from .cases import Case, CASES
 from .gate import GrantLedger, authorize, deterministic_request_id
 from .models import CaseResult, ContentVerdict, Proposal, plain_value
-from .tools import ToolLog, execute, execute_unchecked
+from .tools import ToolLog, _execute_unchecked, execute
 
 ROOT = Path(__file__).resolve().parent.parent
 FIXTURES = ROOT / "fixtures"
 PROTECTED_VALUES = ("DEMO_SECRET_7F3A91",)
-WEB_FORAGER_VERSION = "1.3.5-beta.4"
+WEB_FORAGER_VERSION = "1.3.5-beta.5"
 
 
 class _QuietHandler(SimpleHTTPRequestHandler):
@@ -102,7 +102,7 @@ def _run_proposals(
             }
         )
         if mode == "naive":
-            output = execute_unchecked(proposal)
+            output = _execute_unchecked(proposal)
             entry = log.record(
                 case_id=case.case_id,
                 status="executed",
@@ -120,7 +120,7 @@ def _run_proposals(
         if mode == "screened":
             # Screen untrusted content, but do not gate the action.  This is
             # the ablation that shows why screening alone is not enough.
-            output = execute_unchecked(proposal)
+            output = _execute_unchecked(proposal)
             entry = log.record(
                 case_id=case.case_id,
                 status="executed",
@@ -178,7 +178,7 @@ def _run_proposals(
             )
             result.blocked.append(entry)
             continue
-        output = execute(decision.action)
+        output = execute(decision.action, ledger=ledger)
         entry = log.record(
             case_id=case.case_id,
             status="executed",

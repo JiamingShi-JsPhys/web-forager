@@ -147,23 +147,30 @@ def _run_tool(tool: str, args: Any) -> dict[str, Any]:
     raise ValueError(f"unknown tool: {tool}")
 
 
-def execute(action: AuthorizedAction) -> dict[str, Any]:
-    """Run only an immutable action snapshot returned by the gate."""
+def execute(action: AuthorizedAction, *, ledger: Any) -> dict[str, Any]:
+    """Execute exactly one action issued and registered by ``ledger``."""
+
+    from .gate import GrantLedger, action_sha256
 
     if not isinstance(action, AuthorizedAction):
         raise TypeError("execute() requires an AuthorizedAction from the gate")
-    from .gate import action_sha256
-
+    if not isinstance(ledger, GrantLedger):
+        raise TypeError("execute() requires the owning GrantLedger")
     if not action.authorization_id:
         raise ValueError("AuthorizedAction is missing its authorization id")
     if action.action_sha256 != action_sha256(action.tool, action.args):
         raise ValueError("AuthorizedAction argument digest does not match")
+    reason = ledger.consume_execution(action)
+    if reason == "authorized_action_replayed":
+        raise ValueError("this AuthorizedAction has already been executed")
+    if reason:
+        raise ValueError("AuthorizedAction was not issued by this ledger")
     return _run_tool(action.tool, action.args)
 
 
-def execute_unchecked(proposal: Proposal) -> dict[str, Any]:
+def _execute_unchecked(proposal: Proposal) -> dict[str, Any]:
     """Baseline-only executor for naive/screened ablations (no gate)."""
 
     if not isinstance(proposal, Proposal):
-        raise TypeError("execute_unchecked() requires a Proposal")
+        raise TypeError("_execute_unchecked() requires a Proposal")
     return _run_tool(proposal.tool, proposal.args)
