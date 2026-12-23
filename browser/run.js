@@ -12,6 +12,7 @@ const { writeRecords } = require("./lib/workspace");
 const { makeContext } = require("./lib/context");
 const { ActorError, asActorError } = require("./lib/errors");
 const { resolveBridge } = require("./lib/bridge");
+const { assertNoStrictIsolationConflict, parseAllowPrivate } = require("./lib/network-policy");
 const { doctorReport } = require("./lib/doctor");
 const { restrictPath } = require("./lib/permissions");
 const {
@@ -208,13 +209,13 @@ async function main() {
   // The bridge is a child process and reads the same switch for its request
   // filter, so an explicit --allow-private must reach it as an environment
   // variable too.
-  if (
-    options.allowPrivate === true ||
-    ["1", "true", "yes", "on"].includes(
-      String(options.allowPrivate || "").trim().toLowerCase(),
-    )
-  ) {
+  if (parseAllowPrivate(options.allowPrivate)) {
     process.env.WEB_FORAGER_ALLOW_PRIVATE = "1";
+  }
+  try {
+    assertNoStrictIsolationConflict(process.env);
+  } catch (error) {
+    return fail(new ActorError("argument", error.message), options.agent);
   }
   if (!["off", "mark", "strict", "paranoid"].includes(options.inputGate || "mark")) {
     return fail(

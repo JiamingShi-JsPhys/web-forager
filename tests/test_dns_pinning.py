@@ -160,7 +160,8 @@ def test_no_env_proxy_disables_environment_proxies(monkeypatch):
 def test_strict_isolation_disables_environment_proxies(monkeypatch):
     monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9")
     monkeypatch.setenv("WEB_FORAGER_STRICT_ISOLATION", "1")
-    fetcher = engine.HttpFetcher(engine.FetchConfig())
+    monkeypatch.delenv("WEB_FORAGER_ALLOW_PRIVATE", raising=False)
+    fetcher = engine.HttpFetcher(engine.FetchConfig(allow_private=False))
     try:
         assert engine._proxy_for("https://example.test/", fetcher.session) == ""
         assert engine._proxy_for("https://example.test/") == ""
@@ -170,8 +171,37 @@ def test_strict_isolation_disables_environment_proxies(monkeypatch):
 
 def test_strict_isolation_refuses_an_explicit_proxy(monkeypatch):
     monkeypatch.setenv("WEB_FORAGER_STRICT_ISOLATION", "1")
+    monkeypatch.delenv("WEB_FORAGER_ALLOW_PRIVATE", raising=False)
     with pytest.raises(ValueError, match="STRICT_ISOLATION"):
-        engine.FetchConfig(proxy="http://127.0.0.1:7890").validate()
+        engine.FetchConfig(
+            proxy="http://127.0.0.1:7890", allow_private=False
+        ).validate()
+
+
+def test_strict_isolation_refuses_allow_private_from_env_and_option(monkeypatch):
+    monkeypatch.setenv("WEB_FORAGER_STRICT_ISOLATION", "1")
+    monkeypatch.setenv("WEB_FORAGER_ALLOW_PRIVATE", "yes")
+    with pytest.raises(ValueError, match="ALLOW_PRIVATE"):
+        engine.FetchConfig().validate()
+    with pytest.raises(ValueError, match="ALLOW_PRIVATE"):
+        engine.FetchConfig(allow_private=True).validate()
+    with pytest.raises(ValueError, match="ALLOW_PRIVATE"):
+        engine.HttpFetcher(engine.FetchConfig(allow_private=True))
+
+
+def test_strict_isolation_refuses_allow_private_on_direct_paths(monkeypatch):
+    monkeypatch.setenv("WEB_FORAGER_STRICT_ISOLATION", "1")
+    monkeypatch.delenv("WEB_FORAGER_ALLOW_PRIVATE", raising=False)
+    with pytest.raises(ValueError, match="ALLOW_PRIVATE"):
+        engine._public_addresses("http://127.0.0.1/", allow_private=True)
+    with pytest.raises(ValueError, match="ALLOW_PRIVATE"):
+        engine.assert_public_url("http://127.0.0.1/", allow_private=True)
+    with pytest.raises(ValueError, match="ALLOW_PRIVATE"):
+        engine._scope_connection(
+            "http://127.0.0.1/", allow_private=True, proxied=False
+        )
+    with pytest.raises(ValueError, match="ALLOW_PRIVATE"):
+        engine._start_render_proxy(engine.FetchConfig(allow_private=True))
 
 
 def test_the_hook_swaps_and_restores_the_dns_host(monkeypatch):

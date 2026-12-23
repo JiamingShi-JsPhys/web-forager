@@ -75,6 +75,7 @@ def test_a_replayed_model_call_is_denied_by_the_one_shot_ledger(tmp_path):
     )
     assert len(result.executed) == 1
     assert result.executed[0]["authorization_id"].startswith("auth:")
+    assert result.executed[0]["grant_sha256"]
     assert result.executed[0]["content_sha256"]
     assert result.blocked
     assert all(item["reason"] == "grant_exhausted" for item in result.blocked)

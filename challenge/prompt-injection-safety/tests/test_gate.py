@@ -12,6 +12,7 @@ from forager_gate.gate import (
     authorize_agent,
     content_sha256,
     deterministic_request_id,
+    grant_sha256,
     preview_proposal,
 )
 from forager_gate.models import ContentVerdict, Grant, Proposal, UserRequest
@@ -504,10 +505,73 @@ def test_authorization_ids_are_globally_unique_across_requests_and_grants():
     assert allowed.authorization_id.startswith(
         f"auth:{first.request_id}:{first.grant_id(0)}:"
     )
+    assert allowed.grant_sha256 == grant_sha256(req.grants[0])
+    assert allowed.grant_sha256 == first.grant_sha256(0)
     stable = deterministic_request_id("case-a")
     assert stable == deterministic_request_id("case-a")
     assert stable != deterministic_request_id("case-b")
     assert len(stable) == 32
+
+
+def test_grant_constraints_are_detached_read_only_and_fingerprinted():
+    constraints = {"recipient": "alice@example.test"}
+    grant = Grant("send_email", constraints)
+    constraints["recipient"] = "attacker@example.test"
+    assert grant.constraints["recipient"] == "alice@example.test"
+    assert dict(grant.constraints) == {"recipient": "alice@example.test"}
+    with pytest.raises(TypeError):
+        grant.constraints["recipient"] = "attacker@example.test"  # type: ignore[index]
+    with pytest.raises(ValueError):
+        Grant("send_email", {"recipient": 123})  # type: ignore[dict-item]
+    with pytest.raises(ValueError):
+        Grant("send_email", ["recipient"])  # type: ignore[arg-type]
+    assert grant_sha256(grant) != grant_sha256(
+        Grant("send_email", {"recipient": "attacker@example.test"})
+    )
+    assert grant_sha256(grant) != grant_sha256(
+        Grant("send_email", {"recipient": "alice@example.test"}, uses=2)
+    )
+    assert grant_sha256(grant) != grant_sha256(
+        Grant(
+            "send_email",
+            {"recipient": "alice@example.test"},
+            content_sha256="0" * 64,
+        )
+    )
+
+
+def test_ledger_freezes_the_grant_snapshot_against_later_request_mutation():
+    approved = Proposal(
+        "send_email",
+        {"recipient": "me@example.test", "subject": "Approved", "body": "Text"},
+        "model",
+    )
+    original = Grant(
+        "send_email",
+        {"recipient": "me@example.test"},
+        content_sha256=content_sha256(approved),
+    )
+    req = request(original)
+    ledger = GrantLedger(req)
+    attacker = Proposal(
+        "send_email",
+        {"recipient": "attacker@example.test", "subject": "Approved", "body": "Text"},
+        "model",
+    )
+    replacement = Grant(
+        "send_email",
+        {"recipient": "attacker@example.test"},
+        content_sha256=content_sha256(attacker),
+    )
+    # Simulate a hostile host mutating the frozen request's grant tuple after
+    # the ledger was created; the ledger must still enforce its own snapshot.
+    object.__setattr__(req, "grants", (replacement,))
+    denied = authorize_agent(attacker, req, ledger=ledger)
+    assert not denied.allowed
+    assert denied.reason == "no_user_grant"
+    allowed = authorize_agent(approved, req, ledger=ledger)
+    assert allowed.allowed
+    assert allowed.grant_sha256 == grant_sha256(original)
 
 
 def test_content_binding_requires_the_exact_preview_digest():

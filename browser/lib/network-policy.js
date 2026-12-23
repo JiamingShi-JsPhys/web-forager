@@ -24,6 +24,21 @@ function flagIsOne(env, name) {
   return String((env && env[name]) || "").trim() === "1";
 }
 
+// The Python side accepts 1/true/yes/on for WEB_FORAGER_ALLOW_PRIVATE; use
+// exactly the same spelling on every browser path and never Boolean() a
+// string (Boolean("false") would enable the opt-in).
+function parseAllowPrivate(value) {
+  if (value === true) return true;
+  if (value === false || value === undefined || value === null) return false;
+  return ["1", "true", "yes", "on"].includes(
+    String(value).trim().toLowerCase(),
+  );
+}
+
+function allowPrivateEnabled(env = process.env) {
+  return parseAllowPrivate(env && env.WEB_FORAGER_ALLOW_PRIVATE);
+}
+
 // The global switch must win over every browser-specific escape hatch.  Keep
 // accepting the browser-only name for existing deployments, but treat either
 // variable as strict isolation.
@@ -34,14 +49,32 @@ function strictIsolation(env = process.env) {
   );
 }
 
+function assertNoStrictIsolationConflict(env = process.env) {
+  if (strictIsolation(env) && allowPrivateEnabled(env)) {
+    throw new Error(
+      "WEB_FORAGER_STRICT_ISOLATION=1 conflicts with " +
+        "WEB_FORAGER_ALLOW_PRIVATE=1: strict isolation requires " +
+        "public-address checks and DNS pinning; unset allow-private or " +
+        "disable strict isolation",
+    );
+  }
+}
+
 function parsePortList(raw, fallback = DEFAULT_PORTS) {
   const text = String(raw || "").trim();
   if (!text) return fallback.slice();
-  const ports = text
-    .split(",")
-    .map((item) => Number(item.trim()))
-    .filter((item) => Number.isInteger(item) && item > 0 && item < 65536);
-  if (!ports.length) return fallback.slice();
+  const ports = [];
+  for (const item of text.split(",")) {
+    const token = item.trim();
+    // Non-empty configuration is fail-closed: every entry must be a valid
+    // port.  A partial/typo configuration must not silently fall back to the
+    // defaults, which would change the operator's intended egress policy.
+    if (!/^\d+$/.test(token)) return null;
+    const port = Number(token);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+    ports.push(port);
+  }
+  if (!ports.length) return null;
   return Array.from(new Set(ports));
 }
 
@@ -232,11 +265,14 @@ module.exports = {
   DEFAULT_DNS_TIMEOUT_MS,
   DEFAULT_MAX_ACTIVE,
   DEFAULT_PORTS,
+  allowPrivateEnabled,
+  assertNoStrictIsolationConflict,
   browserAllowedMethods,
   browserAllowedPorts,
   browserCookiePolicy,
   createNetworkLimiter,
   methodAllowed,
+  parseAllowPrivate,
   parsePortList,
   portAllowed,
   resolveAllowedMethods,

@@ -15,7 +15,10 @@ const { ActorError } = require("./errors");
 const {
   DEFAULT_DNS_INFLIGHT,
   DEFAULT_DNS_TIMEOUT_MS,
+  allowPrivateEnabled,
   createNetworkLimiter,
+  parseAllowPrivate,
+  strictIsolation,
 } = require("./network-policy");
 
 // Every netguard resolution shares this process-wide in-flight cap, even when
@@ -166,15 +169,23 @@ async function resolveHost(host, options = {}) {
   });
 }
 
-function allowPrivate() {
-  return ["1", "true", "yes", "on"].includes(
-    String(process.env.WEB_FORAGER_ALLOW_PRIVATE || "").trim().toLowerCase(),
-  );
+function resolveAllowPrivate(options = {}) {
+  const allow =
+    options.allowPrivate === undefined
+      ? allowPrivateEnabled()
+      : parseAllowPrivate(options.allowPrivate);
+  if (allow && strictIsolation()) {
+    throw new Error(
+      "WEB_FORAGER_STRICT_ISOLATION=1 conflicts with allow_private: " +
+        "strict isolation requires public-address checks and DNS pinning",
+    );
+  }
+  return allow;
 }
 
 /** True when the URL is http(s) and points at a public address. */
 async function isPublicRequestUrl(rawUrl, options = {}) {
-  const allow = options.allowPrivate === undefined ? allowPrivate() : Boolean(options.allowPrivate);
+  const allow = resolveAllowPrivate(options);
   if (allow) return true;
   let parsed;
   try {
@@ -206,10 +217,7 @@ async function isPublicRequestUrl(rawUrl, options = {}) {
  * returns the host unchanged for an explicitly authorised intranet target.
  */
 async function resolvePublicAddress(host, port = 443, options = {}) {
-  const allow =
-    options.allowPrivate === undefined
-      ? allowPrivate()
-      : Boolean(options.allowPrivate);
+  const allow = resolveAllowPrivate(options);
   const name = String(host || "").replace(/^\[|\]$/g, "");
   if (!name) return null;
   if (allow) return name;
@@ -241,7 +249,7 @@ async function assertPublicUrl(rawUrl, options = {}) {  let parsed;
       "only http and https pages are opened",
     );
   }
-  const allow = options.allowPrivate === undefined ? allowPrivate() : Boolean(options.allowPrivate);
+  const allow = resolveAllowPrivate(options);
   if (allow) return;
   if (
     !(await isPublicRequestUrl(rawUrl, {
@@ -264,4 +272,5 @@ module.exports = {
   resolvePublicAddress,
   isBlockedIp,
   isLocalName,
+  resolveAllowPrivate,
 };

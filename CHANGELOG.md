@@ -1,5 +1,26 @@
 # Changelog
 
+## 1.3.5-beta.3 — 2026-12-23
+
+Security-review follow-up to 1.3.5-beta.2: strict-isolation/private conflict
+handling, fail-closed port parsing, deeply immutable authorization snapshots
+and additional resource/privacy tests.
+
+### Fixed
+
+- **Strict isolation conflicts with allow-private.** Python `FetchConfig.validate()` / `HttpFetcher` / `_public_addresses` / `_scope_connection` / render-proxy startup now reject `WEB_FORAGER_STRICT_ISOLATION=1` combined with `WEB_FORAGER_ALLOW_PRIVATE` or `allow_private=True` (including `--allow-private`), instead of shutting off checks and DNS pinning. Browser `network-policy.js` centralizes `allowPrivateEnabled()` (1/true/yes/on), `parseAllowPrivate()` (no `Boolean("false")` coercion), `assertNoStrictIsolationConflict()`, and netguard rejects explicit `allowPrivate: true` under strict isolation; the bridge, CLI and pinning-proxy CLI fail closed at startup. Docs now state strict isolation requires public-address checks and DNS pinning.
+- **Port configuration is fail-closed.** `parsePortList()` returns the default only for an empty value; any non-empty `WEB_FORAGER_BROWSER_ALLOWED_PORTS` containing an invalid/empty/out-of-range entry fails bridge startup instead of silently falling back to 80/443. `WEB_FORAGER_RENDER_ALLOWED_PORTS` in `pinning-proxy-cli.js` uses the same parser (with explicit `any`/`*` still available); bridge `start()` and route-fetch reject an invalid policy.
+- **Challenge Grant objects are deeply immutable and snapshotted.** `Grant.constraints` is copied into a `MappingProxyType` at construction (shared caller dict mutation no longer changes a grant; direct mutation raises `TypeError`). `GrantLedger` freezes a complete `UserRequest`/Grant snapshot at creation, derives `grant_id` from a SHA-256 fingerprint over tool + all constraints + uses + `content_sha256`, and logs `grant_sha256` alongside `authorization_id`/`content_sha256`. The silver/golden challenge results are regenerated.
+- **Upload pre-buffer risk is covered and documented.** Default GET/HEAD and explicit `WEB_FORAGER_BROWSER_ALLOW_METHODS` remain; a real-Chromium test verifies a 1 MiB + 1 upload is rejected before reaching the server. Docs state Playwright's route API exposes request bodies only after buffering and recommend OS/container memory limits for Chromium and the bridge; high-assurance deployments get concrete guidance.
+- **DNS timeout recovery and cookie redaction are regression-tested.** Repeated DNS timeouts keep the slot held until the underlying resolver settles, then recover; a real bridge failure path checks that a forwarded Cookie value never appears in bridge stderr, JSON-RPC errors or results.
+- **P3 visual-injection boundary samples added.** Tests pin the known CSS `color: var()` boundary and assert fail-closed `paranoid` behavior for cross-origin stylesheets, PDF Form XObjects and unavailable OCR layers.
+
+### Measured
+
+- Python: 707 collected, 704 passed, 3 skipped.
+- Browser offline: 200 tests, 188 passed, 12 skipped; real Chromium (Playwright 1.65.0 / Chromium 1254): 11 passed, 1 skipped (`openssl` absent).
+- Challenge: 49 passed; `python demo.py --check` matches the regenerated expected results and tool logs.
+
 ## 1.3.5-beta.2 — 2026-12-23
 
 Security-review follow-up to 1.3.5-beta: one browser egress policy for the

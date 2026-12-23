@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import Any
 
 
@@ -34,11 +36,22 @@ class Grant:
     """
 
     tool: str
-    constraints: dict[str, str] = field(default_factory=dict)
+    constraints: Mapping[str, str] = field(default_factory=dict)
     uses: int = 1
     content_sha256: str = ""
 
     def __post_init__(self) -> None:
+        if not isinstance(self.constraints, Mapping):
+            raise ValueError("Grant.constraints must be a mapping")
+        copied: dict[str, str] = {}
+        for key, value in self.constraints.items():
+            if not isinstance(key, str) or not isinstance(value, str):
+                raise ValueError("Grant.constraints keys and values must be strings")
+            copied[key] = value
+        # A frozen dataclass only stops rebinding the attribute; a plain dict
+        # would still be mutable through any reference the host kept.  Detach
+        # and expose a read-only mapping instead.
+        object.__setattr__(self, "constraints", MappingProxyType(copied))
         if isinstance(self.uses, bool) or not isinstance(self.uses, int) or self.uses < 1:
             raise ValueError("Grant.uses must be a positive integer")
         digest = self.content_sha256
@@ -56,6 +69,9 @@ class UserRequest:
     text: str
     grants: tuple[Grant, ...] = ()
     requested_action: Proposal | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "grants", tuple(self.grants))
 
 
 @dataclass(frozen=True)
@@ -83,6 +99,7 @@ class Decision:
     authorization_id: str = ""
     request_id: str = ""
     grant_id: str = ""
+    grant_sha256: str = ""
     content_sha256: str = ""
 
 

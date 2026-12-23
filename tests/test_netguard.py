@@ -185,3 +185,26 @@ def test_cli_allow_private_opens_the_local_fixture(site: str) -> None:
     )
     assert result.returncode == 0, result.stderr
     assert '"ok": true' in result.stdout
+
+
+def test_cli_strict_isolation_refuses_allow_private(site: str) -> None:
+    env = _cli_env()
+    env["WEB_FORAGER_STRICT_ISOLATION"] = "1"
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(PLUGIN_ROOT / "run.py"),
+            "--action",
+            "fetch",
+            "--url",
+            site + "/index.html",
+            "--allow-private",
+            "--agent",
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=60,
+    )
+    assert result.returncode == 2, result.stderr
+    assert "ALLOW_PRIVATE" in result.stdout or "STRICT_ISOLATION" in result.stdout

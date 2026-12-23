@@ -57,7 +57,7 @@ from bs4.element import NavigableString, Tag
 
 from . import delivery, untrusted
 
-__version__ = "1.3.5-beta.2"
+__version__ = "1.3.5-beta.3"
 
 DEFAULT_USER_AGENT = (
     f"WebForager/{__version__} (Information Gathering; "
@@ -232,6 +232,20 @@ def _strict_isolation() -> bool:
     return os.environ.get("WEB_FORAGER_STRICT_ISOLATION", "").strip() == "1"
 
 
+def _allow_private_strict_conflict(allow_private: bool) -> bool:
+    return bool(allow_private) and _strict_isolation()
+
+
+def _assert_strict_isolation_allows_private(allow_private: bool) -> None:
+    if _allow_private_strict_conflict(allow_private):
+        raise ValueError(
+            "WEB_FORAGER_STRICT_ISOLATION=1 conflicts with "
+            "WEB_FORAGER_ALLOW_PRIVATE / allow_private: strict isolation "
+            "requires public-address checking and DNS pinning; unset the "
+            "private opt-in or disable strict isolation"
+        )
+
+
 def _ocr_from_env() -> bool:
     """Optional OCR.  Operator setting only; never an MCP parameter."""
 
@@ -375,6 +389,7 @@ class FetchConfig:
                 "WEB_FORAGER_STRICT_ISOLATION=1 refuses an external proxy: "
                 "the proxy, not this process, would choose the target address"
             )
+        _assert_strict_isolation_allows_private(self.allow_private)
         if not self.user_agent or len(self.user_agent) < 8:
             raise ValueError("user_agent must be a descriptive string")
 
@@ -612,6 +627,7 @@ def _public_addresses(url: str, *, allow_private: bool = False) -> list[str]:
     it was explicitly allowed to reach.
     """
 
+    _assert_strict_isolation_allows_private(allow_private)
     if allow_private:
         return []
     parts = _parse_url(url)
@@ -789,6 +805,7 @@ def _scope_connection(
 ) -> None:
     """Allow only the host this hop resolved (or no scope when unpinnable)."""
 
+    _assert_strict_isolation_allows_private(allow_private)
     if allow_private or proxied:
         _PIN.enforce = False
         _PIN.allowed = set()
@@ -1610,6 +1627,7 @@ class HttpFetcher:
     """A polite, robots-aware HTTP client built on requests."""
 
     def __init__(self, config: FetchConfig) -> None:
+        config.validate()
         self.config = config
         self.session = _configured_session(config)
         self.session.max_redirects = 5
@@ -4994,6 +5012,7 @@ def _render_proxy_cli() -> Path:
 def _start_render_proxy(config: FetchConfig) -> tuple[Any, int, str]:
     """Start the Node pinning proxy used by the Python render path."""
 
+    _assert_strict_isolation_allows_private(config.allow_private)
     node = shutil.which("node")
     if not node:
         raise RenderUnavailable(

@@ -7,7 +7,7 @@ const { spawnSync } = require("node:child_process");
 
 const ENTRY = path.join(__dirname, "..", "run.js");
 
-function run(args) {
+function run(args, extraEnv = {}) {
   return spawnSync(process.execPath, [ENTRY, ...args], {
     encoding: "utf8",
     env: {
@@ -16,6 +16,7 @@ function run(args) {
       // about the no-bridge path, so clear it explicitly.
       WEB_FORAGER_BRIDGE: "",
       WEB_FORAGER_BROWSER_HOME: path.join(__dirname, ".tmp-home"),
+      ...extraEnv,
     },
   });
 }
@@ -23,7 +24,34 @@ function run(args) {
 test("--version prints the package version", () => {
   const result = run(["--version"]);
   assert.equal(result.status, 0);
-  assert.match(result.stdout, /web-forager-browser 1.3.5-beta.2/);
+  assert.match(result.stdout, /web-forager-browser 1.3.5-beta.3/);
+});
+
+test("--allow-private is refused under strict isolation", () => {
+  const result = run(
+    ["--playbook", "bili-feed", "--dry-run", "--allow-private", "--agent"],
+    {
+      WEB_FORAGER_STRICT_ISOLATION: "1",
+      WEB_FORAGER_ALLOW_PRIVATE: "",
+    },
+  );
+  assert.equal(result.status, 2);
+  const payload = JSON.parse(result.stdout);
+  assert.equal(payload.ok, false);
+  assert.match(payload.error.message, /conflicts/);
+});
+
+test("--allow-private=false does not enable private access or conflict", () => {
+  const result = run(
+    ["--playbook", "bili-feed", "--dry-run", "--allow-private=false", "--agent"],
+    {
+      WEB_FORAGER_STRICT_ISOLATION: "1",
+      WEB_FORAGER_ALLOW_PRIVATE: "",
+    },
+  );
+  assert.equal(result.status, 0, result.stderr);
+  const payload = JSON.parse(result.stdout);
+  assert.equal(payload.ok, true);
 });
 
 test("--list --agent lists the nine playbooks", () => {

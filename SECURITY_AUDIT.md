@@ -1,15 +1,17 @@
-# Security audit — 1.3.5-beta.2
+# Security audit — 1.3.5-beta.3
 
 **Date:** 2026-12-23
 **Baseline:** the `1.3.4` tree (carrying the `1.3.3` stable-release
 review — delivery completeness, CSS/PDF coverage, DNS guard, error and
-session paths) plus the `1.3.5-beta` follow-up (closed one-shot
-authorization grant, streaming browser route limit, strict-isolation proxy
-policy, whole-tree Windows profile audit and the prompt-injection challenge
-gate) and the `1.3.5-beta.2` review follow-up: one shared browser egress
-policy for the proxy and route fetch, method/upload bounds, cookie
-continuity, preview-bound gate content, globally unique authorization ids and
-real-Chromium route coverage.
+session paths), the `1.3.5-beta` follow-up (closed one-shot authorization
+grant, streaming browser route limit, strict-isolation proxy policy,
+whole-tree Windows profile audit and the prompt-injection challenge gate),
+the `1.3.5-beta.2` follow-up (one shared browser egress policy, method/upload
+bounds, cookie continuity, preview-bound gate content, globally unique
+authorization ids and real-Chromium route coverage), and the
+`1.3.5-beta.3` follow-up: strict/private conflict detection, fail-closed port
+parsing, immutable authorization snapshots, resource/privacy regression tests
+and visual-injection boundary samples.
 **Scope:** every delivery path in the repository — HTTP fetch, the Python and
 Node MCP servers, browser playbooks, PDF, DOCX, XLSX, EPUB, RSS/Atom, the
 scholarly APIs and Bilibili — and the in-tree `challenge/prompt-injection-safety`
@@ -24,6 +26,10 @@ support it.
 
 | Finding | Implementation | Pinned by |
 |---|---|---|
+| `WEB_FORAGER_STRICT_ISOLATION=1` combined with `WEB_FORAGER_ALLOW_PRIVATE` / `allow_private` still disabled private-address checks and DNS pinning | Python `FetchConfig.validate()`, `HttpFetcher`, `_public_addresses()`, `_scope_connection()` and `_start_render_proxy()` reject the conflict (including `--allow-private`); Browser `network-policy.js::assertNoStrictIsolationConflict()`/`allowPrivateEnabled()`/`parseAllowPrivate()` reject both env spellings (1/true/yes/on) and parse explicit option strings without `Boolean("false")` coercion; `netguard.resolveAllowPrivate()` fails closed for explicit `allowPrivate: true` under strict, and bridge/CLI/pinning-proxy CLI refuse startup | `tests/test_dns_pinning.py::test_strict_isolation_refuses_allow_private_from_env_and_option`, `::test_strict_isolation_refuses_allow_private_on_direct_paths`, `tests/test_netguard.py::test_cli_strict_isolation_refuses_allow_private`, `browser/tests/network-policy.test.js::strict isolation conflicts with allow-private on every spelling`, `browser/tests/netguard.test.js::boolean option strings are parsed, not coerced with Boolean()`, `::strict isolation rejects an allow-private opt-in in netguard`, `browser/tests/cli.test.js::--allow-private is refused under strict isolation`, `::--allow-private=false does not enable private access or conflict`, `browser/tests/pinning-proxy.test.js::strict isolation refuses allow-private in the proxy and its CLI`, `browser/tests/real-chromium.test.js::the real bridge fails closed on strict/private conflict and invalid ports` |
+| A non-empty invalid port configuration silently fell back to 80/443 (and the render proxy CLI did the same) | `parsePortList()` accepts the default only for an empty value and returns null if any entry is invalid/empty/out-of-range; `browserAllowedPorts()` propagates null and bridge `start()`/`installNetGuard()` plus `route-fetch.js` reject it; `pinning-proxy-cli.js` uses the same parser while keeping explicit `any`/`*` | `browser/tests/network-policy.test.js::the target-port policy defaults to 80/443, extends, and rejects invalid entries`, `browser/tests/route-fetch.test.js::an invalid port policy or strict/private conflict fails closed`, `browser/tests/pinning-proxy.test.js::strict isolation refuses allow-private in the proxy and its CLI`, `browser/tests/real-chromium.test.js::the real bridge fails closed on strict/private conflict and invalid ports` |
+| `Grant.constraints` was a mutable shared dict despite `frozen=True`, and `GrantLedger` read the mutable request live (TOCTOU) | `Grant.__post_init__` detaches a copy into `MappingProxyType` and validates string key/value pairs; `GrantLedger` freezes a full request/grant snapshot at creation; `grant_id` UUIDv5 commits to `grant_sha256` over tool + constraints + uses + `content_sha256`, which is logged with the authorization record | `challenge/prompt-injection-safety/tests/test_gate.py::test_grant_constraints_are_detached_read_only_and_fingerprinted`, `::test_ledger_freezes_the_grant_snapshot_against_later_request_mutation`, `challenge/prompt-injection-safety/tests/test_llm_agent.py::test_a_replayed_model_call_is_denied_by_the_one_shot_ledger` |
+| A large upload could be buffered before the bridge checked its size; DNS sustained failures and cookie error logging lacked regression coverage; visual-injection boundaries lacked adversarial samples | Default GET/HEAD and 1 MiB cap remain; a real Chromium 1 MiB + 1 probe is rejected before the server; repeated DNS timeouts hold/release slots and recover; a real bridge error path asserts forwarded Cookie values never appear in stderr/JSON-RPC/results; new P3 tests pin CSS `color: var()` as a known boundary and assert `paranoid` fail-closed for cross-origin CSS, PDF Form XObjects and unavailable OCR | `browser/tests/real-chromium.test.js::the real bridge refuses an upload above the default 1 MiB cap`, `::the real bridge route fetch forwards cookies and follows redirects`, `browser/tests/network-limiter.test.js::repeated DNS timeouts keep the slot held and recover after resolution`, `tests/test_visual_injection_regressions.py` |
 | Global `WEB_FORAGER_STRICT_ISOLATION=1` did not reach the browser bridge; the bridge checked only `WEB_FORAGER_BROWSER_STRICT_ISOLATION`, and `ALLOW_UNSAFE_CDP=1` could still attach | `browser/lib/network-policy.js::strictIsolation()` accepts either switch; strict mode is checked before `ALLOW_UNSAFE_CDP`, overrides `ALLOW_UNSAFE_PROFILE`/`ALLOW_UNRESTRICTED_PROFILE`, and audits new/reused profiles; docs and release wording corrected | `browser/tests/network-policy.test.js::global strict isolation applies to the browser and cannot be shadowed by browser flags`, `browser/tests/real-chromium.test.js::global strict isolation refuses CDP even with the unsafe opt-in set` |
 | The new route fetch bypassed the proxy's target-port allowlist and active/DNS concurrency limits | `network-policy.js` defines the shared port allowlist (80/443 default, `WEB_FORAGER_BROWSER_ALLOWED_PORTS` extends), one limiter (64 active requests, 16 in-flight DNS lookups, same-hostname dedupe) and the bridge passes it to both `startPinningProxy` and `boundedRouteFetch`; the DNS cap now sits in the shared `netguard` resolution layer (with a process-wide default for pre-navigation/robots callers), and `route-fetch.js` checks the port before DNS and holds an active slot while waiting for DNS, connect, headers and the body; `WEB_FORAGER_BROWSER_MAX_ACTIVE`/`WEB_FORAGER_BROWSER_DNS_INFLIGHT` override the defaults and invalid values fail startup | `browser/tests/route-fetch.test.js::the target-port allowlist is enforced before any connection`, `::default policy refuses 8080 and 8443 before DNS or connect`, `::a shared limiter refuses an active request while a download is streaming`, `browser/tests/network-limiter.test.js`, `browser/tests/netguard.test.js::netguard resolutions use the shared DNS limiter and fail closed when full`, `browser/tests/real-chromium.test.js::the real bridge enforces the shared active request limit` |
 | Routed browser requests forwarded any HTTP method and an unbounded body | Default method policy is GET/HEAD; `WEB_FORAGER_BROWSER_ALLOW_METHODS` opts into known methods; uploads are capped by `WEB_FORAGER_BROWSER_MAX_REQUEST_BYTES` (default 1 MiB), with GET/HEAD never copied, declared `Content-Length` checked first when Playwright exposes it, the returned Buffer reused and the remaining browser-to-bridge copy documented as unavoidable in Playwright's route API; invalid settings fail bridge startup | `browser/tests/route-fetch.test.js::POST method and body are forwarded only when explicitly allowed`, `::an upload above the request-body limit is refused before contact`, `browser/tests/route-limit.test.js`, `browser/tests/real-chromium.test.js::the real bridge enforces the target-port allowlist and method/upload caps` |
@@ -189,8 +195,9 @@ These are known and documented; they are not silent.
   both unsafe-profile opt-outs; only AppContainer SIDs and `Everyone:ExecuteFile`
   are allowlisted.
 - **The challenge authorization gate is a sandboxed demonstration.** Its grants
-  are closed-world and consumed once, and its tools only append to a local log.
-  A live model's call origin cannot be observed by `authorize_agent()`: an
+  are closed-world, deeply immutable (`MappingProxyType` constraints), snapshotted
+  per `GrantLedger`, and consumed once, and its tools only append to a local
+  log. A live model's call origin cannot be observed by `authorize_agent()`: an
   injected action that matches a real closed grant can run only if a tool with
   composed content also matches its preview-bound `Grant.content_sha256`;
   unbound live composed content returns `content_binding_required` by default
@@ -198,22 +205,27 @@ These are known and documented; they are not silent.
   covers host-supplied `protected_values` and known credential shapes (API
   keys, bearer tokens, JWTs, private-key headers), not arbitrary business data;
   a production connector must add a data-permission policy, use the globally
-  unique `authorization_id` (`auth:<request-uuid>:<grant-uuid>:<use>`) as an
-  idempotency key and keep human approval for irreversible actions.
+  unique `authorization_id` (`auth:<request-uuid>:<grant-uuid>:<use>`) and
+  `grant_sha256` fingerprint as idempotency/audit keys and keep human approval
+  for irreversible actions.
 - **The real-Chromium suite was run** locally with Playwright 1.65.0 and
-  Chromium 1254: 9 tests passed and 1 skipped (`openssl` is absent, so the HTTPS
+  Chromium 1254: 11 tests passed and 1 skipped (`openssl` is absent, so the HTTPS
   302 CONNECT test skipped). The run covers the standalone pinning proxy (HTTP
   302 into loopback/private name rejected before any private server hit, a
   changing resolver refused), the real bridge (file:// refusal, loopback target
   blocked), and the route chain: cookie set by a response is forwarded on a
-  routed subresource, 301/302/303/307/308 redirects are followed with the guard
-  on each hop, POST is preserved on 307/308, the target-port allowlist rejects a
-  nonstandard port before contact, POST opt-in with a 16-byte upload cap
-  accepts the small request while the oversized one never reaches the server,
-  the shared active-request limit caps six simultaneous page fetches at the
-  configured two, and global strict isolation refuses CDP despite the unsafe
-  opt-in. The full bridge's route/WebSocket/service-worker assertions also live
-  in the unit suite; the opt-in suite skips when Playwright is absent.
+  routed subresource and a later socket-failure path never echoes that cookie
+  value in bridge stderr, JSON-RPC errors or results; 301/302/303/307/308
+  redirects are followed with the guard on each hop; POST is preserved on
+  307/308; the target-port allowlist rejects a nonstandard port before contact;
+  POST opt-in with a 16-byte cap accepts the small request while the oversized
+  one never reaches the server; a 1 MiB + 1 upload is refused before contact
+  under the default cap; the shared active-request limit caps six simultaneous
+  page fetches at the configured two; strict isolation refuses CDP despite the
+  unsafe opt-in; and strict/private plus invalid-port configurations fail
+  closed at startup. The full bridge's route/WebSocket/service-worker assertions
+  also live in the unit suite; the opt-in suite skips when Playwright is
+  absent.
 - **The proxy token lives in the bridge process and is passed to Chromium
   through Playwright's proxy configuration**, not through `process.env`. A
   same-user process that can inspect the bridge or the browser's debugging
@@ -253,17 +265,22 @@ These are known and documented; they are not silent.
   decoded chunks, the `Buffer.concat` copy and one `route.fulfill` copy until
   fulfillment completes, so one maximum-size response can consume the whole JS
   budget. Chromium's own process memory is still outside the bridge budget;
-  use an OS/container memory limit for high-assurance deployments. Routed
-  requests allow GET/HEAD by default; form/POST sites need
+  high-assurance deployments should set an OS/container memory limit (Docker
+  `--memory`, systemd `MemoryMax=`, or a Windows Job Object); renderer, native
+  network and Playwright IPC memory stay outside JS control. Routed requests
+  allow GET/HEAD by default; form/POST sites need
   `WEB_FORAGER_BROWSER_ALLOW_METHODS`, and uploads above
-  `WEB_FORAGER_BROWSER_MAX_REQUEST_BYTES` (default 1 MiB) are refused.
+  `WEB_FORAGER_BROWSER_MAX_REQUEST_BYTES` (default 1 MiB) are refused; a real
+  Chromium test verifies a 1 MiB + 1 upload never reaches the server.
   Playwright's route API exposes request bodies only as an already-buffered
   `postDataBuffer()` and may omit `Content-Length`, so the browser-to-bridge
   copy happens before the bridge can inspect its size; GET/HEAD bodies are
   never copied and the bridge reuses the returned Buffer for the upstream
   request. Forwarded `Cookie`/`Set-Cookie` headers are held transiently by the
-  trusted bridge process and never logged; `WEB_FORAGER_BROWSER_COOKIE_POLICY=strip`
-  removes them from the Node route layer at the cost of login continuity.
+  trusted bridge process and never logged (real bridge error-path test asserts
+  the cookie value is absent from stderr/JSON-RPC/results);
+  `WEB_FORAGER_BROWSER_COOKIE_POLICY=strip` removes them from the Node route
+  layer at the cost of login continuity.
 - **Cross-origin stylesheets are not fetched.** Same-origin `<link
   rel="stylesheet">` files and one `@import` level are read under
   `strict`/`paranoid`, so a `display:none` class from a linked sheet is applied
@@ -312,10 +329,10 @@ has no row, so the table cannot drift from the code.
 ## Verification
 
 ```bash
-python -m pytest                      # 700 collected: 697 passed, 3 skipped
-node --test "browser/tests/*.test.js" # 190 tests: 180 passed, 10 skipped without Playwright
+python -m pytest                      # 707 collected: 704 passed, 3 skipped
+node --test "browser/tests/*.test.js" # 200 tests: 188 passed, 12 skipped without Playwright
 python run.py --action eval-injection --gates off,mark,strict,paranoid
-(cd challenge/prompt-injection-safety && python demo.py --check && pytest -q tests)  # 47 passed
+(cd challenge/prompt-injection-safety && python demo.py --check && pytest -q tests)  # 49 passed
 ```
 
 The full browser run includes occasional timing jitter in the
@@ -326,25 +343,27 @@ The DNS-pinning tests were also run with the official urllib3 1.26.20, 2.4.0
 and 2.6.3 wheels (not only the 2.24 build in this environment); the real
 `requests.Session` test passes on each.
 
-The 10 skipped browser tests are the opt-in real-Chromium suite. They run when
+The 12 skipped browser tests are the opt-in real-Chromium suite. They run when
 Playwright and a Chromium binary are installed:
 
 ```bash
 WEB_FORAGER_REAL_BROWSER=1 node --test browser/tests/real-chromium.test.js
 ```
 
-In this environment (Playwright 1.65.0, Chromium 1254) 9 passed and 1 skipped
+In this environment (Playwright 1.65.0, Chromium 1254) 11 passed and 1 skipped
 (`openssl` is absent, so the HTTPS CONNECT test skipped): HTTP 302 into
 loopback/private name blocked with zero private hits, a changing resolver
 refused, `file://` and loopback navigations refused by the real bridge, cookie
-set by a routed response forwarded on a routed subresource, 301/302/303/307/308
-redirects followed with policy checks on each hop, POST preserved on 307/308,
-non-allowed target port refused before contact, POST opt-in with the upload cap
-enforced, the shared active-request limit enforced, and global strict isolation
-refusing CDP despite the unsafe opt-in. The dedicated `route-fetch.test.js`
+set by a routed response forwarded on a routed subresource, cookie-value
+redaction on an error path, 301/302/303/307/308 redirects followed with policy
+checks on each hop, POST preserved on 307/308, non-allowed target port refused
+before contact, POST opt-in with the upload cap enforced, a 1 MiB + 1 upload
+refused before contact, the shared active-request limit enforced, global strict
+isolation refusing CDP despite the unsafe opt-in, and strict/private plus
+invalid-port configurations failing closed. The dedicated `route-fetch.test.js`
 suite also covers chunked/declared/compressed limits, concat budget, shared
-active/DNS limits, port/method/upload rules, cookie-policy parsing and timeouts
-offline.
+active/DNS limits, port/method/upload rules, cookie-policy parsing, invalid policy handling, repeated DNS timeout recovery and
+timeouts offline.
 
 The gate matrix is the before/after evidence: the same 268-entry corpus under
 each policy. `malicious delivered` counts review/block entries the gate did not

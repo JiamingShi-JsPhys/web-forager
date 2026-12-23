@@ -84,6 +84,38 @@ test("a resolver that rejects releases its DNS slot", async () => {
   assert.equal(address, "93.184.216.34");
 });
 
+test("repeated DNS timeouts keep the slot held and recover after resolution", async () => {
+  const limiter = createNetworkLimiter({ dnsInflightMax: 1, dnsTimeoutMs: 20 });
+  for (let round = 0; round < 3; round += 1) {
+    let releaseLookup;
+    const held = limiter.resolve(
+      `slow-${round}.test`,
+      80,
+      () =>
+        new Promise((resolve) => {
+          releaseLookup = resolve;
+        }),
+    );
+    await assert.rejects(held, (error) => error.code === "dns_timeout");
+    assert.equal(limiter.dnsActive, 1, "timed-out lookup still owns the slot");
+    await assert.rejects(
+      limiter.resolve(`blocked-${round}.test`, 80, async () => "93.184.216.34"),
+      (error) => error.code === "dns_inflight_limit",
+    );
+    releaseLookup("93.184.216.34");
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    assert.equal(limiter.dnsActive, 0);
+    assert.equal(
+      await limiter.resolve(
+        `recovered-${round}.test`,
+        80,
+        async () => "93.184.216.34",
+      ),
+      "93.184.216.34",
+    );
+  }
+});
+
 test("the pinning proxy and route fetch draw from the same active limit", async () => {
   let releaseBody;
   let notifyStarted;

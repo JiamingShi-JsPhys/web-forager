@@ -174,10 +174,18 @@ async function boundedRouteFetch(rawUrl, options = {}) {
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
     throw new RouteFetchError("invalid_port", `invalid target port: ${parsed.port}`);
   }
-  const allowedPorts =
-    options.allowedPorts === undefined
-      ? browserAllowedPorts()
-      : options.allowedPorts;
+  let allowedPorts;
+  if (options.allowedPorts === undefined) {
+    allowedPorts = browserAllowedPorts();
+    if (allowedPorts === null) {
+      throw new RouteFetchError(
+        "invalid_port_policy",
+        "WEB_FORAGER_BROWSER_ALLOWED_PORTS must be a comma-separated list of valid ports",
+      );
+    }
+  } else {
+    allowedPorts = options.allowedPorts;
+  }
   if (!portAllowed(port, allowedPorts)) {
     throw new RouteFetchError("port_not_allowed", `target port ${port} is not allowed`);
   }
@@ -244,6 +252,9 @@ async function boundedRouteFetch(rawUrl, options = {}) {
     });
   } catch (error) {
     releaseSlot();
+    if (error && /STRICT_ISOLATION/.test(String(error.message || ""))) {
+      throw new RouteFetchError("strict_isolation_conflict", error.message);
+    }
     if (error && error.code === "dns_inflight_limit") {
       throw new RouteFetchError(
         "dns_limit",

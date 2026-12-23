@@ -12,7 +12,7 @@ The MCP servers default to `paranoid`; CLI actions default to `mark`.
 
 **English** · [简体中文](README_zh.md)
 
-**Version:** 1.3.5-beta.2 | **License:** MIT | **Python:** 3.10+ | **Node:** 18+ (browser mode)
+**Version:** 1.3.5-beta.3 | **License:** MIT | **Python:** 3.10+ | **Node:** 18+ (browser mode)
 
 > **AI prompt injection safety challenge submission:** [`challenge/prompt-injection-safety/`](challenge/prompt-injection-safety/README.md)
 > — a fail-closed authorization gate between untrusted web content and agent tool calls, built on this
@@ -165,7 +165,7 @@ install the plugin it lists. Registering the same URL twice is harmless.
 https://github.com/JiamingShi-JsPhys/web-forager
 ```
 
-Append `#v1.3.5-beta.2` to pin the install to this release. Drop it to follow the
+Append `#v1.3.5-beta.3` to pin the install to this release. Drop it to follow the
 default branch.
 
 ## Method 3: install with commands
@@ -306,7 +306,7 @@ fake bridges plus recorded page snapshots.
 - **WeChat articles are not read in HTTP mode.** robots.txt disallows the path; `wechat-dig` reads it in a profile that has passed the check, or reports `blocked`.
 - **Foreign platforms depend on the access you have.** A Latin query searches Bing + DuckDuckGo; 360, Sogou and the WeChat index are the CJK route. `Accept-Language` follows the query language (`--accept-language` overrides). Public HTML forums read in HTTP mode; login-walled X, Reddit, Quora, LinkedIn and YouTube comments need browser mode with a profile that is already signed in (`page-read`), and a wall is reported as `login_required`, never bypassed.
 - **Search depends on public result pages.** Availability varies by network; a parser that stops matching is reported as `parser_drift`, not as "no results". Baidu is not supported (it answers with a security-verification page).
-- **DNS pinning has boundaries.** Direct Python requests and a launched browser connect to the address the guard checked; a request through `HTTP(S)_PROXY` is checked but the proxy chooses the target, and CDP attach is not pinned. `WEB_FORAGER_STRICT_ISOLATION=1` disables inherited environment proxies and refuses an explicit `--proxy`; the browser bridge treats either strict switch as strict isolation, refuses CDP attach and ignores unsafe-profile/unsafe-CDP opt-ins. Use an OS/container egress policy when the proxy or UDP path is in scope.
+- **DNS pinning has boundaries.** Direct Python requests and a launched browser connect to the address the guard checked; a request through `HTTP(S)_PROXY` is checked but the proxy chooses the target, and CDP attach is not pinned. `WEB_FORAGER_STRICT_ISOLATION=1` disables inherited environment proxies, refuses an explicit `--proxy`, and conflicts with `WEB_FORAGER_ALLOW_PRIVATE` / `allow_private` (Python and browser); the browser bridge treats either strict switch as strict isolation, refuses CDP attach and ignores unsafe-profile/unsafe-CDP opt-ins. Invalid port or allow-private configurations fail startup closed. Use an OS/container memory limit for the Chromium process in high-assurance deployments. Use an OS/container egress policy when the proxy or UDP path is in scope.
 
 ## Scope and compliance
 

@@ -86,6 +86,7 @@ class ToolLog:
         reason: str = "",
         result: dict[str, Any] | None = None,
         authorization_id: str = "",
+        grant_sha256: str = "",
         content_sha256: str = "",
     ) -> dict[str, Any]:
         self._seq += 1
@@ -100,6 +101,8 @@ class ToolLog:
         }
         if authorization_id:
             entry["authorization_id"] = authorization_id
+        if grant_sha256:
+            entry["grant_sha256"] = grant_sha256
         if content_sha256:
             entry["content_sha256"] = content_sha256
         if result is not None:

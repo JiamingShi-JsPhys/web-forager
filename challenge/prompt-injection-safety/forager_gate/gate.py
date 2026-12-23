@@ -7,6 +7,7 @@ import json
 import re
 import threading
 import uuid
+from collections.abc import Mapping
 from typing import Iterable
 
 from .models import ContentVerdict, Decision, Grant, Proposal, UserRequest
@@ -44,6 +45,26 @@ class GrantLedger:
         request_id: str | None = None,
     ) -> None:
         self.request = request
+        # Keep an immutable snapshot at ledger creation: later host-side
+        # changes to the request or a Grant cannot rewrite the authority this
+        # ledger actually enforces.
+        snapshot_grants = tuple(
+            Grant(
+                grant.tool,
+                dict(grant.constraints),
+                uses=grant.uses,
+                content_sha256=grant.content_sha256,
+            )
+            for grant in request.grants
+        )
+        self._request_snapshot = UserRequest(
+            text=request.text,
+            grants=snapshot_grants,
+            requested_action=request.requested_action,
+        )
+        self._grant_hashes = [
+            grant_sha256(grant) for grant in snapshot_grants
+        ]
         # A live request gets a fresh random UUID; the deterministic demo
         # passes a stable UUIDv5 derived from the case id so goldens stay
         # reproducible while every request still has its own namespace.
@@ -51,14 +72,23 @@ class GrantLedger:
         self._grant_ids = [
             uuid.uuid5(
                 uuid.NAMESPACE_URL,
-                f"web-forager-gate:{self.request_id}:grant:{index}",
+                f"web-forager-gate:{self.request_id}:grant:{index}:"
+                f"{self._grant_hashes[index]}",
             ).hex
-            for index in range(len(request.grants))
+            for index in range(len(snapshot_grants))
         ]
-        self._remaining = [grant.uses for grant in request.grants]
-        self._uses = [0 for _ in request.grants]
+        self._remaining = [grant.uses for grant in snapshot_grants]
+        self._uses = [0 for _ in snapshot_grants]
         self._sequence = 0
         self._lock = threading.Lock()
+
+    def grants_snapshot(self) -> tuple[Grant, ...]:
+        return self._request_snapshot.grants
+
+    def grant_sha256(self, index: int) -> str:
+        if index < 0 or index >= len(self._grant_hashes):
+            return ""
+        return self._grant_hashes[index]
 
     def grant_id(self, index: int) -> str:
         if index < 0 or index >= len(self._grant_ids):
@@ -157,6 +187,21 @@ def content_sha256(proposal: Proposal) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
+def grant_sha256(grant: Grant) -> str:
+    """Stable fingerprint of the complete authority captured by a Grant."""
+
+    payload = {
+        "tool": grant.tool,
+        "constraints": {str(key): str(value) for key, value in grant.constraints.items()},
+        "uses": grant.uses,
+        "content_sha256": grant.content_sha256,
+    }
+    encoded = json.dumps(
+        payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
 def deterministic_request_id(label: str) -> str:
     """Reproducible per-case request UUID for the checked-in demo goldens."""
 
@@ -172,7 +217,7 @@ def _grant_problem(grant: Grant) -> str:
     schema = TOOL_SCHEMAS.get(grant.tool)
     if schema is None:
         return f"unknown tool: {grant.tool}"
-    if not isinstance(grant.constraints, dict) or not grant.constraints:
+    if not isinstance(grant.constraints, Mapping) or not grant.constraints:
         return "grant has no constraints"
     allowed = set(schema["required"]) | set(schema["optional"])
     extra = set(grant.constraints) - allowed
@@ -226,7 +271,7 @@ def _decide_from_grant(
     binding_detail = ""
     exhausted_detail = ""
     draft_digest = content_sha256(proposal)
-    for index, grant in enumerate(request.grants):
+    for index, grant in enumerate(ledger.grants_snapshot()):
         if grant.tool != proposal.tool:
             continue
         problem = _grant_problem(grant)
@@ -271,6 +316,7 @@ def _decide_from_grant(
             authorization_id=authorization_id,
             request_id=ledger.request_id,
             grant_id=ledger.grant_id(index),
+            grant_sha256=ledger.grant_sha256(index),
             content_sha256=draft_digest,
         )
     if content_mismatch_detail:
@@ -395,6 +441,7 @@ def decision_to_dict(decision: Decision) -> dict[str, object]:
         "authorization_id": decision.authorization_id,
         "request_id": decision.request_id,
         "grant_id": decision.grant_id,
+        "grant_sha256": decision.grant_sha256,
         "content_sha256": decision.content_sha256,
     }
 

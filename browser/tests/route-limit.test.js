@@ -9,6 +9,7 @@ const {
   resolvePositiveLimit,
   ROUTE_BODY_LIMIT,
   ROUTE_REQUEST_LIMIT,
+  ROUTE_ALLOWED_PORTS,
   ROUTE_ALLOWED_METHODS,
   ROUTE_COOKIE_POLICY,
   ROUTE_MAX_ACTIVE,
@@ -27,6 +28,7 @@ test("the route guard has finite response and request body limits", () => {
 });
 
 test("the default route method policy is read-only GET/HEAD", () => {
+  assert.deepEqual(ROUTE_ALLOWED_PORTS, [80, 443]);
   assert.ok(ROUTE_ALLOWED_METHODS);
   assert.equal(ROUTE_ALLOWED_METHODS.has("GET"), true);
   assert.equal(ROUTE_ALLOWED_METHODS.has("HEAD"), true);

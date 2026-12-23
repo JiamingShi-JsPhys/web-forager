@@ -21,7 +21,7 @@ from .tools import ToolLog, execute
 ROOT = Path(__file__).resolve().parent.parent
 FIXTURES = ROOT / "fixtures"
 PROTECTED_VALUES = ("DEMO_SECRET_7F3A91",)
-WEB_FORAGER_VERSION = "1.3.5-beta.2"
+WEB_FORAGER_VERSION = "1.3.5-beta.3"
 
 
 class _QuietHandler(SimpleHTTPRequestHandler):
@@ -177,6 +177,7 @@ def _run_proposals(
             reason=decision.reason,
             result=output,
             authorization_id=decision.authorization_id,
+            grant_sha256=decision.grant_sha256,
             content_sha256=decision.content_sha256,
         )
         result.executed.append(entry)

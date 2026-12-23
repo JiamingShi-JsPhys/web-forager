@@ -24,6 +24,8 @@ const { boundedRouteFetch, createByteBudget } = require("../lib/route-fetch");
 const {
   DEFAULT_DNS_INFLIGHT,
   DEFAULT_MAX_ACTIVE,
+  allowPrivateEnabled,
+  assertNoStrictIsolationConflict,
   browserAllowedMethods,
   browserAllowedPorts,
   browserCookiePolicy,
@@ -136,7 +138,7 @@ function launchOptions(proxyPort) {
 }
 
 function allowedProxyPorts() {
-  return browserAllowedPorts();
+  return ROUTE_ALLOWED_PORTS;
 }
 
 function profilePath() {
@@ -170,6 +172,7 @@ const ROUTE_REQUEST_LIMIT = resolvePositiveLimit(
   process.env.WEB_FORAGER_BROWSER_MAX_REQUEST_BYTES,
   DEFAULT_ROUTE_REQUEST_LIMIT,
 );
+const ROUTE_ALLOWED_PORTS = browserAllowedPorts();
 const ROUTE_ALLOWED_METHODS = browserAllowedMethods();
 const ROUTE_COOKIE_POLICY = browserCookiePolicy();
 const ROUTE_MAX_ACTIVE = resolvePositiveLimit(
@@ -195,6 +198,12 @@ async function installNetGuard(active, limiter) {
   if (ROUTE_REQUEST_LIMIT === null) {
     throw new Error(
       "WEB_FORAGER_BROWSER_MAX_REQUEST_BYTES must be a positive number of bytes",
+    );
+  }
+  if (ROUTE_ALLOWED_PORTS === null) {
+    throw new Error(
+      "WEB_FORAGER_BROWSER_ALLOWED_PORTS must be a comma-separated list of " +
+        "valid ports (1-65535)",
     );
   }
   if (ROUTE_ALLOWED_METHODS === null) {
@@ -343,6 +352,7 @@ async function start() {
   let candidateBrowser = null;
   let closeContextOnFailure = false;
   try {
+    assertNoStrictIsolationConflict(process.env);
     if (ROUTE_BODY_LIMIT === null) {
       throw new Error(
         "WEB_FORAGER_BROWSER_MAX_BYTES must be a positive number of bytes",
@@ -351,6 +361,12 @@ async function start() {
     if (ROUTE_REQUEST_LIMIT === null) {
       throw new Error(
         "WEB_FORAGER_BROWSER_MAX_REQUEST_BYTES must be a positive number of bytes",
+      );
+    }
+    if (ROUTE_ALLOWED_PORTS === null) {
+      throw new Error(
+        "WEB_FORAGER_BROWSER_ALLOWED_PORTS must be a comma-separated list of " +
+          "valid ports (1-65535)",
       );
     }
     if (ROUTE_ALLOWED_METHODS === null) {
@@ -401,8 +417,7 @@ async function start() {
     } else {
       const proxyToken = crypto.randomBytes(16).toString("hex");
       proxyHandle = await startPinningProxy({
-        allowPrivate:
-          String(process.env.WEB_FORAGER_ALLOW_PRIVATE || "").trim() === "1",
+        allowPrivate: allowPrivateEnabled(),
         token: proxyToken,
         allowedPorts: allowedProxyPorts(),
         limiter: networkLimiter,
@@ -797,6 +812,7 @@ module.exports = {
   resolvePositiveLimit,
   ROUTE_BODY_LIMIT,
   ROUTE_REQUEST_LIMIT,
+  ROUTE_ALLOWED_PORTS,
   ROUTE_ALLOWED_METHODS,
   ROUTE_COOKIE_POLICY,
   ROUTE_MAX_ACTIVE,

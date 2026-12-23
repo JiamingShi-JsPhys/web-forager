@@ -3,7 +3,12 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 
-const { assertPublicUrl, isPublicRequestUrl, isBlockedIp, resolvePublicAddress } = require("../lib/netguard");
+const {
+  assertPublicUrl,
+  isPublicRequestUrl,
+  isBlockedIp,
+  resolvePublicAddress,
+} = require("../lib/netguard");
 const { createNetworkLimiter } = require("../lib/network-policy");
 
 test("private, loopback and metadata addresses are blocked", () => {
@@ -150,4 +155,70 @@ test("netguard resolutions use the shared DNS limiter and fail closed when full"
   releaseHeld("93.184.216.34");
   await held;
   assert.equal(limiter.dnsActive, 0);
+});
+
+test("boolean option strings are parsed, not coerced with Boolean()", async () => {
+  const savedStrict = process.env.WEB_FORAGER_STRICT_ISOLATION;
+  const savedPrivate = process.env.WEB_FORAGER_ALLOW_PRIVATE;
+  try {
+    delete process.env.WEB_FORAGER_STRICT_ISOLATION;
+    delete process.env.WEB_FORAGER_ALLOW_PRIVATE;
+    assert.equal(
+      await resolvePublicAddress("127.0.0.1", 80, { allowPrivate: "false" }),
+      null,
+    );
+    assert.equal(
+      await isPublicRequestUrl("http://127.0.0.1/", { allowPrivate: "false" }),
+      false,
+    );
+    await assert.rejects(
+      () => assertPublicUrl("http://127.0.0.1/", { allowPrivate: "false" }),
+      (error) => error.code === "unsafe_url",
+    );
+    assert.equal(
+      await resolvePublicAddress("127.0.0.1", 80, { allowPrivate: "yes" }),
+      "127.0.0.1",
+    );
+    process.env.WEB_FORAGER_STRICT_ISOLATION = "1";
+    assert.equal(
+      await resolvePublicAddress("127.0.0.1", 80, { allowPrivate: "false" }),
+      null,
+    );
+  } finally {
+    if (savedStrict === undefined) delete process.env.WEB_FORAGER_STRICT_ISOLATION;
+    else process.env.WEB_FORAGER_STRICT_ISOLATION = savedStrict;
+    if (savedPrivate === undefined) delete process.env.WEB_FORAGER_ALLOW_PRIVATE;
+    else process.env.WEB_FORAGER_ALLOW_PRIVATE = savedPrivate;
+  }
+});
+
+test("strict isolation rejects an allow-private opt-in in netguard", async () => {
+  const savedStrict = process.env.WEB_FORAGER_STRICT_ISOLATION;
+  const savedPrivate = process.env.WEB_FORAGER_ALLOW_PRIVATE;
+  try {
+    process.env.WEB_FORAGER_STRICT_ISOLATION = "1";
+    delete process.env.WEB_FORAGER_ALLOW_PRIVATE;
+    await assert.rejects(
+      resolvePublicAddress("127.0.0.1", 80, { allowPrivate: true }),
+      /conflicts/,
+    );
+    await assert.rejects(
+      isPublicRequestUrl("http://127.0.0.1/", { allowPrivate: true }),
+      /conflicts/,
+    );
+    process.env.WEB_FORAGER_ALLOW_PRIVATE = "yes";
+    await assert.rejects(
+      resolvePublicAddress("127.0.0.1", 80),
+      /conflicts/,
+    );
+    await assert.rejects(
+      assertPublicUrl("http://127.0.0.1/"),
+      /conflicts/,
+    );
+  } finally {
+    if (savedStrict === undefined) delete process.env.WEB_FORAGER_STRICT_ISOLATION;
+    else process.env.WEB_FORAGER_STRICT_ISOLATION = savedStrict;
+    if (savedPrivate === undefined) delete process.env.WEB_FORAGER_ALLOW_PRIVATE;
+    else process.env.WEB_FORAGER_ALLOW_PRIVATE = savedPrivate;
+  }
 });

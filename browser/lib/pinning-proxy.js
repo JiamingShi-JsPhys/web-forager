@@ -17,8 +17,11 @@ const {
   DEFAULT_DNS_INFLIGHT,
   DEFAULT_MAX_ACTIVE,
   DEFAULT_PORTS,
+  assertNoStrictIsolationConflict,
   createNetworkLimiter,
+  parseAllowPrivate,
   portAllowed: policyPortAllowed,
+  strictIsolation,
 } = require("./network-policy");
 
 const DEFAULT_UPSTREAM_TIMEOUT_MS = 30_000;
@@ -36,7 +39,14 @@ function connectTarget(raw) {
 }
 
 function startPinningProxy(options = {}) {
-  const allowPrivate = Boolean(options.allowPrivate);
+  const allowPrivate = parseAllowPrivate(options.allowPrivate);
+  assertNoStrictIsolationConflict();
+  if (allowPrivate && strictIsolation()) {
+    throw new Error(
+      "WEB_FORAGER_STRICT_ISOLATION=1 conflicts with allowPrivate: " +
+        "strict isolation requires public-address checks and DNS pinning",
+    );
+  }
   const customResolver = options.resolve || null;
   const resolver = customResolver || resolvePublicAddress;
   const connect = options.connect || net.connect;

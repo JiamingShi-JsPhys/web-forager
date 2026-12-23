@@ -4,6 +4,8 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const http = require("node:http");
 const net = require("node:net");
+const path = require("node:path");
+const { spawnSync } = require("node:child_process");
 
 const { startPinningProxy, connectTarget } = require("../lib/pinning-proxy");
 const { resolvePublicAddress } = require("../lib/netguard");
@@ -444,4 +446,65 @@ test("DNS in-flight lookups are bounded and deduplicated", async () => {
     await proxy.close();
     target.server.close();
   }
+});
+
+test("strict isolation refuses allow-private in the proxy and its CLI", () => {
+  const savedStrict = process.env.WEB_FORAGER_STRICT_ISOLATION;
+  const savedPrivate = process.env.WEB_FORAGER_ALLOW_PRIVATE;
+  try {
+    process.env.WEB_FORAGER_STRICT_ISOLATION = "1";
+    delete process.env.WEB_FORAGER_ALLOW_PRIVATE;
+    assert.throws(
+      () =>
+        startPinningProxy({
+          allowPrivate: true,
+          allowedPorts: null,
+          resolve: async () => "127.0.0.1",
+        }),
+      /conflicts/,
+    );
+    process.env.WEB_FORAGER_ALLOW_PRIVATE = "yes";
+    assert.throws(
+      () =>
+        startPinningProxy({
+          allowedPorts: null,
+          resolve: async () => "127.0.0.1",
+        }),
+      /conflicts/,
+    );
+  } finally {
+    if (savedStrict === undefined) delete process.env.WEB_FORAGER_STRICT_ISOLATION;
+    else process.env.WEB_FORAGER_STRICT_ISOLATION = savedStrict;
+    if (savedPrivate === undefined) delete process.env.WEB_FORAGER_ALLOW_PRIVATE;
+    else process.env.WEB_FORAGER_ALLOW_PRIVATE = savedPrivate;
+  }
+
+  const cli = path.resolve(__dirname, "..", "lib", "pinning-proxy-cli.js");
+  const baseEnv = {
+    ...process.env,
+    WEB_FORAGER_PROXY_TOKEN: "cli-test",
+    WEB_FORAGER_STRICT_ISOLATION: "",
+    WEB_FORAGER_ALLOW_PRIVATE: "",
+    WEB_FORAGER_RENDER_ALLOWED_PORTS: "",
+  };
+  const badPorts = spawnSync(process.execPath, [cli], {
+    env: { ...baseEnv, WEB_FORAGER_RENDER_ALLOWED_PORTS: "8443,invalid" },
+    input: "",
+    encoding: "utf8",
+    timeout: 5000,
+  });
+  assert.notEqual(badPorts.status, 0);
+  assert.match(badPorts.stderr, /RENDER_ALLOWED_PORTS|valid ports/);
+  const conflict = spawnSync(process.execPath, [cli], {
+    env: {
+      ...baseEnv,
+      WEB_FORAGER_STRICT_ISOLATION: "1",
+      WEB_FORAGER_ALLOW_PRIVATE: "1",
+    },
+    input: "",
+    encoding: "utf8",
+    timeout: 5000,
+  });
+  assert.notEqual(conflict.status, 0);
+  assert.match(conflict.stderr, /conflicts/);
 });

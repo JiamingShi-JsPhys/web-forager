@@ -277,7 +277,11 @@ function startBridge(env = {}) {
       }
     }
   });
-  child.stderr.resume();
+  let stderrText = "";
+  child.stderr.setEncoding("utf8");
+  child.stderr.on("data", (chunk) => {
+    stderrText = (stderrText + chunk).slice(-100000);
+  });
   function request(method, params, timeoutMs = 30000) {
     const id = nextId++;
     return new Promise((resolve, reject) => {
@@ -310,7 +314,7 @@ function startBridge(env = {}) {
       // already exited
     }
   }
-  return { child, request, close };
+  return { child, request, close, stderr: () => stderrText };
 }
 
 test(
@@ -384,6 +388,7 @@ test(
   { skip: enabled ? false : "set WEB_FORAGER_REAL_BROWSER=1 and install Playwright" },
   async () => {
     let seenCookie = "";
+    let failedCookie = "";
     let finalHits = 0;
     const server = http.createServer((req, res) => {
       if (req.url.startsWith("/login")) {
@@ -398,6 +403,11 @@ test(
         seenCookie = req.headers.cookie || "";
         res.writeHead(200, { "Content-Type": "text/plain" });
         res.end("ok");
+        return;
+      }
+      if (req.url.startsWith("/cookie-fail")) {
+        failedCookie = req.headers.cookie || "";
+        req.socket.destroy();
         return;
       }
       if (req.url.startsWith("/redirect")) {
@@ -437,6 +447,16 @@ test(
       assert.ok(redirected.result, JSON.stringify(redirected.error));
       assert.match(redirected.result.url, /\/final$/);
       assert.equal(finalHits, 1);
+
+      const failed = await bridge.request(
+        "goto",
+        { url: `http://127.0.0.1:${port}/cookie-fail` },
+        60000,
+      );
+      assert.ok(failed.error || !failed.result);
+      assert.match(failedCookie, /sid=route-cookie/);
+      assert.doesNotMatch(bridge.stderr(), /route-cookie/);
+      assert.doesNotMatch(JSON.stringify(failed), /route-cookie/);
     } finally {
       await bridge.close();
       server.close();
@@ -521,6 +541,7 @@ test(
       WEB_FORAGER_STRICT_ISOLATION: "1",
       WEB_FORAGER_BROWSER_ALLOW_UNSAFE_CDP: "1",
       WEB_FORAGER_BROWSER_CDP: "http://127.0.0.1:9",
+      WEB_FORAGER_ALLOW_PRIVATE: "",
     });
     try {
       const response = await bridge.request(
@@ -532,6 +553,90 @@ test(
       assert.match(String(response.error.message), /strict|CDP attach is disabled/i);
     } finally {
       await bridge.close();
+    }
+  },
+);
+
+test(
+  "the real bridge fails closed on strict/private conflict and invalid ports",
+  { skip: enabled ? false : "set WEB_FORAGER_REAL_BROWSER=1 and install Playwright" },
+  async () => {
+    const conflict = startBridge({
+      WEB_FORAGER_STRICT_ISOLATION: "1",
+      WEB_FORAGER_ALLOW_PRIVATE: "yes",
+    });
+    try {
+      const response = await conflict.request(
+        "goto",
+        { url: "https://example.org/" },
+        60000,
+      );
+      assert.ok(response.error, "strict + allow-private must be refused");
+      assert.match(String(response.error.message), /conflicts/);
+    } finally {
+      await conflict.close();
+    }
+    const badPorts = startBridge({
+      WEB_FORAGER_BROWSER_ALLOWED_PORTS: "8443,invalid",
+    });
+    try {
+      const response = await badPorts.request(
+        "goto",
+        { url: "https://example.org/" },
+        60000,
+      );
+      assert.ok(response.error, "invalid port config must be refused");
+      assert.match(String(response.error.message), /ALLOWED_PORTS|valid ports/);
+    } finally {
+      await badPorts.close();
+    }
+  },
+);
+
+test(
+  "the real bridge refuses an upload above the default 1 MiB cap",
+  { skip: enabled ? false : "set WEB_FORAGER_REAL_BROWSER=1 and install Playwright" },
+  async () => {
+    let apiHits = 0;
+    const server = http.createServer((req, res) => {
+      if (req.url.startsWith("/page")) {
+        res.writeHead(200, { "Content-Type": "text/html" });
+        res.end(
+          "<html><body><script>" +
+            "fetch('/api', { method: 'POST', body: 'x'.repeat(1024 * 1024 + 1) })" +
+            ".catch(() => {});" +
+            "</script></body></html>",
+        );
+        return;
+      }
+      if (req.url.startsWith("/api")) {
+        apiHits += 1;
+        res.writeHead(200, { "Content-Type": "text/plain" });
+        res.end("accepted");
+        return;
+      }
+      res.writeHead(404);
+      res.end("missing");
+    });
+    const port = await listen(server);
+    const bridge = startBridge({
+      WEB_FORAGER_ALLOW_PRIVATE: "1",
+      WEB_FORAGER_BROWSER_ALLOWED_PORTS: String(port),
+      WEB_FORAGER_BROWSER_ALLOW_METHODS: "POST",
+    });
+    try {
+      const page = await bridge.request(
+        "goto",
+        { url: `http://127.0.0.1:${port}/page` },
+        60000,
+      );
+      assert.ok(page.result, JSON.stringify(page.error));
+      await new Promise((resolve) => setTimeout(resolve, 700));
+      assert.equal(apiHits, 0, "oversized upload never reaches the server");
+      assert.doesNotMatch(bridge.stderr(), /x{100}/);
+    } finally {
+      await bridge.close();
+      server.close();
     }
   },
 );

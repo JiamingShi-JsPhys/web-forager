@@ -12,23 +12,30 @@
 const crypto = require("node:crypto");
 
 const { startPinningProxy } = require("./pinning-proxy");
+const {
+  allowPrivateEnabled,
+  assertNoStrictIsolationConflict,
+  parsePortList,
+} = require("./network-policy");
 
 async function main() {
   const token =
     String(process.env.WEB_FORAGER_PROXY_TOKEN || "").trim() ||
     crypto.randomBytes(16).toString("hex");
-  const allowPrivate =
-    String(process.env.WEB_FORAGER_ALLOW_PRIVATE || "").trim() === "1";
+  assertNoStrictIsolationConflict(process.env);
+  const allowPrivate = allowPrivateEnabled(process.env);
   const rawPorts = String(process.env.WEB_FORAGER_RENDER_ALLOWED_PORTS || "").trim();
   let allowedPorts = [80, 443];
   if (/^(any|\*)$/i.test(rawPorts)) {
     allowedPorts = null;
   } else if (rawPorts) {
-    const parsed = rawPorts
-      .split(",")
-      .map((value) => Number(value.trim()))
-      .filter((value) => Number.isInteger(value) && value > 0 && value < 65536);
-    if (parsed.length) allowedPorts = parsed;
+    allowedPorts = parsePortList(rawPorts, [80, 443]);
+    if (allowedPorts === null) {
+      throw new Error(
+        "WEB_FORAGER_RENDER_ALLOWED_PORTS must be a comma-separated list " +
+          "of valid ports (1-65535)",
+      );
+    }
   }
   const proxy = await startPinningProxy({
     allowPrivate,

@@ -396,6 +396,39 @@ test("default policy refuses 8080 and 8443 before DNS or connect", async () => {
   }
 });
 
+test("an invalid port policy or strict/private conflict fails closed", async () => {
+  const savedPorts = process.env.WEB_FORAGER_BROWSER_ALLOWED_PORTS;
+  const savedStrict = process.env.WEB_FORAGER_STRICT_ISOLATION;
+  const savedPrivate = process.env.WEB_FORAGER_ALLOW_PRIVATE;
+  try {
+    process.env.WEB_FORAGER_BROWSER_ALLOWED_PORTS = "8443,invalid";
+    await assert.rejects(
+      boundedRouteFetch("http://127.0.0.1:80/", {
+        limit: 1024,
+        allowPrivate: true,
+      }),
+      (error) => error.code === "invalid_port_policy",
+    );
+    delete process.env.WEB_FORAGER_BROWSER_ALLOWED_PORTS;
+    process.env.WEB_FORAGER_STRICT_ISOLATION = "1";
+    process.env.WEB_FORAGER_ALLOW_PRIVATE = "1";
+    await assert.rejects(
+      boundedRouteFetch("http://127.0.0.1:80/", {
+        limit: 1024,
+        allowedPorts: null,
+      }),
+      (error) => error.code === "strict_isolation_conflict",
+    );
+  } finally {
+    if (savedPorts === undefined) delete process.env.WEB_FORAGER_BROWSER_ALLOWED_PORTS;
+    else process.env.WEB_FORAGER_BROWSER_ALLOWED_PORTS = savedPorts;
+    if (savedStrict === undefined) delete process.env.WEB_FORAGER_STRICT_ISOLATION;
+    else process.env.WEB_FORAGER_STRICT_ISOLATION = savedStrict;
+    if (savedPrivate === undefined) delete process.env.WEB_FORAGER_ALLOW_PRIVATE;
+    else process.env.WEB_FORAGER_ALLOW_PRIVATE = savedPrivate;
+  }
+});
+
 test("a shared limiter refuses an active request while a download is streaming", async () => {
   let releaseBody;
   let notifyStarted;
