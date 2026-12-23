@@ -180,7 +180,10 @@ function createNetworkLimiter(options = {}) {
         error.code = "dns_timeout";
         rejectPromise(error);
       }, timeoutMs);
-      if (typeof timer.unref === "function") timer.unref();
+      // Keep this timer ref'd: DNS resolution happens before a socket exists,
+      // so there may be no other active handle.  Unref'ing it lets a caller
+      // exit with the promise still pending under Node's test runner/older
+      // runtimes instead of observing the bounded timeout.
       Promise.resolve()
         .then(resolveFn)
         .then(
