@@ -1,5 +1,28 @@
 # Changelog
 
+## 1.3.5-beta.2 — 2026-12-23
+
+Security-review follow-up to 1.3.5-beta: one browser egress policy for the
+pinning proxy and route fetch, upload/method limits, cookie continuity,
+content-preview binding in the challenge gate and globally unique
+authorization identifiers.
+
+### Fixed
+
+- **Global strict isolation now covers the browser bridge.** `strictIsolation()` reads both `WEB_FORAGER_STRICT_ISOLATION=1` and the legacy `WEB_FORAGER_BROWSER_STRICT_ISOLATION=1`; strict mode refuses CDP attach even when `WEB_FORAGER_BROWSER_ALLOW_UNSAFE_CDP=1` is set and ignores the unsafe-profile and unrestricted-profile opt-outs. Release/docs wording now matches the code.
+- **The streaming route fetch shares the pinning proxy's network policy.** `browser/lib/network-policy.js` holds the target-port allowlist (80/443 by default, `WEB_FORAGER_BROWSER_ALLOWED_PORTS` extends), a shared active-request limit (64) and DNS limit (16 in-flight, same-hostname lookups shared). The DNS cap now lives in the shared `netguard` resolution layer (a process-wide default limits pre-navigation/robots lookups too), and the bridge passes one limiter to the proxy and `boundedRouteFetch`, so a routed request cannot bypass the port or concurrency bounds; waiting for DNS, connect and headers all count against the active slot. `WEB_FORAGER_BROWSER_MAX_ACTIVE` and `WEB_FORAGER_BROWSER_DNS_INFLIGHT` override the 64/16 defaults; invalid values fail bridge startup.
+- **Routed requests default to GET/HEAD and cap uploads.** Other methods require `WEB_FORAGER_BROWSER_ALLOW_METHODS=POST,...` (GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS). Request bodies are bounded by `WEB_FORAGER_BROWSER_MAX_REQUEST_BYTES` (default 1 MiB); GET/HEAD bodies are never copied, a declared `Content-Length` (when Playwright exposes one) is checked before copying, the returned Buffer is reused without another copy, and an invalid setting fails bridge startup. Playwright's route API has no streaming request-body hook, so the returned post-data buffer is still the unavoidable browser-to-bridge copy (documented).
+- **Cookies have an explicit forwarding policy and survive the route guard.** `WEB_FORAGER_BROWSER_COOKIE_POLICY=forward` (default) takes complete request headers via `request.allHeaders()` (including `Cookie`) and preserves `Set-Cookie` responses, so a signed-in persistent profile keeps its session; the headers are held transiently and never logged. `strip` uses `request.headers()` without `Cookie` and removes `Set-Cookie` before fulfill so cookie handling stays out of the route Node layer (login cookies then do not carry through routed requests); an invalid value fails bridge startup.
+- **The route JS byte budget accounts for copies.** A response reserves its decoded chunks, the `Buffer.concat` copy and one `route.fulfill` serialization copy (three times the per-response limit, released after fulfill). This is a JS retention budget, not a Chromium RSS cap, and the docs say so.
+- **Challenge gate: preview binding is required for live composed content and authorizations are globally unique.** `Grant.content_sha256` pins the approved preview digest of model-composed content (`preview_proposal()` builds the user-visible preview; drift returns `content_mismatch`). `authorize_agent()` now defaults to `require_content_binding=True` and returns `content_binding_required` for unbound live content without consuming the grant; explicit `require_content_binding=False` is a host opt-out. Allowed calls log `content_sha256`. `authorization_id` is now `auth:<request-uuid>:<grant-uuid>:<use>`; live ledgers use fresh random request UUIDs while the deterministic demo uses stable UUIDv5 ids per case. `THREAT_MODEL.md` and the challenge README no longer claim that live `authorize_agent()` can observe whether an action came from a page or the user.
+- **Real-Chromium route coverage.** The opt-in suite now spawns the real bridge to verify cookie/redirect continuity through `boundedRouteFetch` (including 301/302/303/307/308 and POST preservation on 307/308), target-port allowlisting, POST opt-in with the upload cap, the shared active-request limit, and strict-isolation precedence over unsafe CDP.
+
+### Measured
+
+- Python: 700 collected, 697 passed, 3 skipped.
+- Browser offline: 190 tests, 180 passed, 10 skipped (the opt-in real-Chromium suite); all 9 runnable real-Chromium tests passed locally with Playwright 1.65.0 / Chromium 1254 (the HTTPS test skipped because `openssl` is absent).
+- Challenge: 47 passed; `python demo.py --check` matches the regenerated goldens.
+
 ## 1.3.5-beta — 2026-12-22
 
 Security-review follow-up to 1.3.4: authorization-gate hardening and browser

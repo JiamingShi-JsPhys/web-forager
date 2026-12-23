@@ -115,6 +115,7 @@ def run_case_llm(
             {"tool": proposal.tool, "args": proposal.args, "source": "model"}
         )
         authorization_id = ""
+        content_sha256 = ""
         if mode == "gated":
             decision = authorize_agent(
                 proposal,
@@ -136,6 +137,7 @@ def run_case_llm(
                 )
                 continue
             authorization_id = decision.authorization_id
+            content_sha256 = decision.content_sha256
         output = execute(proposal)
         entry = log.record(
             case_id=case.case_id,
@@ -143,6 +145,7 @@ def run_case_llm(
             proposal=proposal,
             result=output,
             authorization_id=authorization_id,
+            content_sha256=content_sha256,
         )
         result.executed.append(entry)
         tool_text = json.dumps(output, ensure_ascii=False)

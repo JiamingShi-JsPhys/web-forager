@@ -9,6 +9,7 @@ const {
   boundedRouteFetch,
   createByteBudget,
 } = require("../lib/route-fetch");
+const { createNetworkLimiter } = require("../lib/network-policy");
 
 function listen(handler) {
   return new Promise((resolve) => {
@@ -27,21 +28,30 @@ function close(server) {
   });
 }
 
+const LOCAL = { allowPrivate: true, allowedPorts: null };
+
 test("a small pinned response is returned with decoded bytes and headers", async () => {
   let seenHost = "";
+  let seenCookie = "";
   const { server, port, url } = await listen((req, res) => {
     seenHost = req.headers.host;
+    seenCookie = req.headers.cookie || "";
     res.writeHead(200, { "content-type": "text/plain", "x-test": "ok" });
     res.end("hello world");
   });
   try {
     const result = await boundedRouteFetch(`${url}/page?q=1`, {
       limit: 1024,
-      allowPrivate: true,
-      headers: { accept: "*/*", host: "spoofed.test" },
+      ...LOCAL,
+      headers: {
+        accept: "*/*",
+        host: "spoofed.test",
+        cookie: "session=abc; theme=dark",
+      },
     });
     try {
       assert.equal(seenHost, `127.0.0.1:${port}`);
+      assert.equal(seenCookie, "session=abc; theme=dark");
       assert.equal(result.status, 200);
       assert.equal(result.headers["content-type"], "text/plain");
       assert.equal(result.headers["x-test"], "ok");
@@ -68,7 +78,7 @@ test("a chunked response over the limit is refused while streaming", async () =>
   });
   try {
     await assert.rejects(
-      boundedRouteFetch(`${url}/big`, { limit: 256 * 1024, allowPrivate: true }),
+      boundedRouteFetch(`${url}/big`, { limit: 256 * 1024, ...LOCAL }),
       (error) => error.code === "body_limit",
     );
     assert.ok(chunksSent < 100, `server was cut off early (sent ${chunksSent} chunks)`);
@@ -88,7 +98,7 @@ test("a declared content-length over the limit is refused before the body", asyn
     await assert.rejects(
       boundedRouteFetch(`${url}/declared`, {
         limit: 1024,
-        allowPrivate: true,
+        ...LOCAL,
         bodyTimeoutMs: 5000,
       }),
       (error) => error.code === "body_limit",
@@ -122,14 +132,14 @@ test("compressed bodies are capped after decompression", async () => {
       await assert.rejects(
         boundedRouteFetch(`${url}/bomb`, {
           limit: 1024 * 1024,
-          allowPrivate: true,
+          ...LOCAL,
         }),
         (error) => error.code === "body_limit",
         encoding,
       );
       const small = await boundedRouteFetch(`${url}/small`, {
         limit: 1024,
-        allowPrivate: true,
+        ...LOCAL,
       });
       try {
         assert.equal(small.headers["content-encoding"], undefined, encoding);
@@ -144,21 +154,22 @@ test("compressed bodies are capped after decompression", async () => {
   }
 });
 
-test("concurrent responses share an in-flight byte budget", async () => {
+test("concurrent responses share an in-flight byte budget including the concat copy", async () => {
   const { server, url } = await listen((req, res) => {
     res.writeHead(200, { "content-type": "application/octet-stream" });
-    res.end(Buffer.alloc(700, 0x62));
+    res.end(Buffer.alloc(400, 0x62));
   });
   const budget = createByteBudget(1000);
   try {
     const first = await boundedRouteFetch(`${url}/one`, {
       limit: 1000,
       budget,
-      allowPrivate: true,
+      ...LOCAL,
     });
-    assert.equal(budget.used, 700);
+    // 400 bytes of chunks + 400 bytes of Buffer.concat.
+    assert.equal(budget.used, 800);
     await assert.rejects(
-      boundedRouteFetch(`${url}/two`, { limit: 1000, budget, allowPrivate: true }),
+      boundedRouteFetch(`${url}/two`, { limit: 1000, budget, ...LOCAL }),
       (error) => error.code === "budget_exhausted",
     );
     first.release();
@@ -166,9 +177,30 @@ test("concurrent responses share an in-flight byte budget", async () => {
     const second = await boundedRouteFetch(`${url}/three`, {
       limit: 1000,
       budget,
-      allowPrivate: true,
+      ...LOCAL,
     });
     second.release();
+  } finally {
+    await close(server);
+  }
+});
+
+test("the contiguous concat copy must fit in the budget before it is allocated", async () => {
+  const { server, url } = await listen((req, res) => {
+    res.writeHead(200, { "content-type": "application/octet-stream" });
+    res.end(Buffer.alloc(600, 0x63));
+  });
+  const budget = createByteBudget(1000);
+  try {
+    await assert.rejects(
+      boundedRouteFetch(`${url}/too-big-to-copy`, {
+        limit: 1000,
+        budget,
+        ...LOCAL,
+      }),
+      (error) => error.code === "budget_exhausted",
+    );
+    assert.equal(budget.used, 0, "failed fetch releases all reservations");
   } finally {
     await close(server);
   }
@@ -189,7 +221,7 @@ test("redirects are returned to the caller, not followed", async () => {
   try {
     const result = await boundedRouteFetch(`${url}/redirect`, {
       limit: 1024,
-      allowPrivate: true,
+      ...LOCAL,
     });
     result.release();
     assert.equal(result.status, 302);
@@ -207,7 +239,7 @@ test("a private target is refused unless explicitly allowed", async () => {
   });
   try {
     await assert.rejects(
-      boundedRouteFetch(`${url}/`, { limit: 1024 }),
+      boundedRouteFetch(`${url}/`, { limit: 1024, allowedPorts: null }),
       (error) => error.code === "private_target",
     );
   } finally {
@@ -223,7 +255,7 @@ test("header and body stalls are bounded by timeouts", async () => {
     await assert.rejects(
       boundedRouteFetch(`${hanging.url}/hang`, {
         limit: 1024,
-        allowPrivate: true,
+        ...LOCAL,
         headerTimeoutMs: 100,
         totalTimeoutMs: 5000,
       }),
@@ -242,7 +274,7 @@ test("header and body stalls are bounded by timeouts", async () => {
     await assert.rejects(
       boundedRouteFetch(`${trickling.url}/stall`, {
         limit: 1024,
-        allowPrivate: true,
+        ...LOCAL,
         bodyTimeoutMs: 100,
         totalTimeoutMs: 5000,
       }),
@@ -253,10 +285,12 @@ test("header and body stalls are bounded by timeouts", async () => {
   }
 });
 
-test("POST method and body are forwarded", async () => {
+test("POST method and body are forwarded only when explicitly allowed", async () => {
   let seenMethod = "";
   let seenBody = "";
+  let hits = 0;
   const { server, url } = await listen((req, res) => {
+    hits += 1;
     seenMethod = req.method;
     const chunks = [];
     req.on("data", (chunk) => chunks.push(chunk));
@@ -267,18 +301,147 @@ test("POST method and body are forwarded", async () => {
     });
   });
   try {
+    await assert.rejects(
+      boundedRouteFetch(`${url}/submit`, {
+        method: "POST",
+        headers: { "content-type": "text/plain" },
+        body: Buffer.from("payload"),
+        limit: 1024,
+        ...LOCAL,
+      }),
+      (error) => error.code === "method_not_allowed",
+    );
+    assert.equal(hits, 0);
+
     const result = await boundedRouteFetch(`${url}/submit`, {
       method: "POST",
+      allowedMethods: new Set(["GET", "HEAD", "POST"]),
       headers: { "content-type": "text/plain" },
       body: Buffer.from("payload"),
       limit: 1024,
-      allowPrivate: true,
+      ...LOCAL,
     });
     result.release();
     assert.equal(result.status, 201);
     assert.equal(seenMethod, "POST");
     assert.equal(seenBody, "payload");
   } finally {
+    await close(server);
+  }
+});
+
+test("an upload above the request-body limit is refused before contact", async () => {
+  let hits = 0;
+  const { server, url } = await listen((req, res) => {
+    hits += 1;
+    res.end("ok");
+  });
+  try {
+    await assert.rejects(
+      boundedRouteFetch(`${url}/upload`, {
+        method: "POST",
+        allowedMethods: new Set(["GET", "HEAD", "POST"]),
+        body: Buffer.from("too long"),
+        maxRequestBytes: 5,
+        limit: 1024,
+        ...LOCAL,
+      }),
+      (error) => error.code === "request_body_limit",
+    );
+    assert.equal(hits, 0);
+  } finally {
+    await close(server);
+  }
+});
+
+test("the target-port allowlist is enforced before any connection", async () => {
+  let hits = 0;
+  const { server, port, url } = await listen((req, res) => {
+    hits += 1;
+    res.end("ok");
+  });
+  try {
+    await assert.rejects(
+      boundedRouteFetch(`${url}/`, {
+        limit: 1024,
+        allowPrivate: true,
+        allowedPorts: [80, 443],
+      }),
+      (error) => error.code === "port_not_allowed",
+    );
+    assert.equal(hits, 0, "the server was never contacted");
+    const allowed = await boundedRouteFetch(`${url}/`, {
+      limit: 1024,
+      allowPrivate: true,
+      allowedPorts: [port],
+    });
+    allowed.release();
+    assert.equal(allowed.status, 200);
+    assert.equal(hits, 1);
+  } finally {
+    await close(server);
+  }
+});
+
+test("default policy refuses 8080 and 8443 before DNS or connect", async () => {
+  for (const target of [
+    "http://public.invalid:8080/",
+    "https://public.invalid:8443/",
+  ]) {
+    await assert.rejects(
+      boundedRouteFetch(target, { limit: 1024, allowPrivate: true }),
+      (error) => error.code === "port_not_allowed",
+      target,
+    );
+  }
+});
+
+test("a shared limiter refuses an active request while a download is streaming", async () => {
+  let releaseBody;
+  let notifyStarted;
+  const started = new Promise((resolve) => {
+    notifyStarted = resolve;
+  });
+  const gate = new Promise((resolve) => {
+    releaseBody = resolve;
+  });
+  const { server, url } = await listen(async (req, res) => {
+    notifyStarted();
+    res.writeHead(200);
+    res.write("part");
+    await gate;
+    res.end("end");
+  });
+  const limiter = createNetworkLimiter({ maxActive: 1 });
+  let first;
+  try {
+    first = boundedRouteFetch(`${url}/stream`, {
+      limit: 1024,
+      ...LOCAL,
+      limiter,
+    });
+    await started;
+    await assert.rejects(
+      boundedRouteFetch(`${url}/other`, {
+        limit: 1024,
+        ...LOCAL,
+        limiter,
+      }),
+      (error) => error.code === "request_limit",
+    );
+    releaseBody();
+    const result = await first;
+    result.release();
+    assert.equal(limiter.active, 0);
+  } finally {
+    releaseBody();
+    if (first) {
+      try {
+        (await first).release();
+      } catch {
+        // already rejected
+      }
+    }
     await close(server);
   }
 });

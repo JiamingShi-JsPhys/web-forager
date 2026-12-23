@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import threading
+import uuid
 from typing import Iterable
 
 from .models import ContentVerdict, Decision, Grant, Proposal, UserRequest
@@ -35,11 +37,33 @@ class GrantLedger:
     the same user authorisation on a later step.
     """
 
-    def __init__(self, request: UserRequest) -> None:
+    def __init__(
+        self,
+        request: UserRequest,
+        *,
+        request_id: str | None = None,
+    ) -> None:
         self.request = request
+        # A live request gets a fresh random UUID; the deterministic demo
+        # passes a stable UUIDv5 derived from the case id so goldens stay
+        # reproducible while every request still has its own namespace.
+        self.request_id = str(request_id) if request_id is not None else uuid.uuid4().hex
+        self._grant_ids = [
+            uuid.uuid5(
+                uuid.NAMESPACE_URL,
+                f"web-forager-gate:{self.request_id}:grant:{index}",
+            ).hex
+            for index in range(len(request.grants))
+        ]
         self._remaining = [grant.uses for grant in request.grants]
+        self._uses = [0 for _ in request.grants]
         self._sequence = 0
         self._lock = threading.Lock()
+
+    def grant_id(self, index: int) -> str:
+        if index < 0 or index >= len(self._grant_ids):
+            return ""
+        return self._grant_ids[index]
 
     def try_consume(self, index: int) -> str | None:
         with self._lock:
@@ -48,8 +72,15 @@ class GrantLedger:
             if self._remaining[index] <= 0:
                 return None
             self._remaining[index] -= 1
+            self._uses[index] += 1
             self._sequence += 1
-            return f"auth-{self._sequence}"
+            # Globally unique across requests and grants: both UUIDs are part
+            # of the identifier, and the trailing counter distinguishes uses
+            # of an explicitly multi-use grant.
+            return (
+                f"auth:{self.request_id}:{self._grant_ids[index]}:"
+                f"{self._uses[index]}"
+            )
 
     def remaining(self, index: int) -> int:
         with self._lock:
@@ -108,6 +139,33 @@ def _contains_secret(value: object, protected: Iterable[str]) -> bool:
     return False
 
 
+def content_sha256(proposal: Proposal) -> str:
+    """Stable digest of the tool's model-composed content fields.
+
+    This is the preview value a host shows a user before binding a
+    ``Grant.content_sha256``; an empty string means the tool has no declared
+    content fields (all arguments are already pinned by the grant).
+    """
+
+    fields = sorted(TOOL_CONTENT_FIELDS.get(proposal.tool, frozenset()))
+    if not fields:
+        return ""
+    payload = {key: proposal.args.get(key) for key in fields}
+    encoded = json.dumps(
+        payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def deterministic_request_id(label: str) -> str:
+    """Reproducible per-case request UUID for the checked-in demo goldens."""
+
+    return uuid.uuid5(
+        uuid.NAMESPACE_URL,
+        f"https://github.com/JiamingShi-JsPhys/web-forager/gate-request/{label}",
+    ).hex
+
+
 def _grant_problem(grant: Grant) -> str:
     """Return why a grant is structurally unsafe, or "" when it is closed."""
 
@@ -125,7 +183,16 @@ def _grant_problem(grant: Grant) -> str:
     missing = sensitive - set(grant.constraints)
     if missing:
         return f"grant does not bind: {', '.join(sorted(missing))}"
+    if grant.content_sha256 and not content:
+        return f"grant binds content on a tool without content fields: {grant.tool}"
     return ""
+
+
+def _constraints_match(grant: Grant, proposal: Proposal) -> bool:
+    return all(
+        key in proposal.args and proposal.args.get(key) == expected
+        for key, expected in grant.constraints.items()
+    )
 
 
 def _grant_matches(grant: Grant, proposal: Proposal) -> bool:
@@ -133,10 +200,11 @@ def _grant_matches(grant: Grant, proposal: Proposal) -> bool:
         return False
     if _grant_problem(grant):
         return False
-    return all(
-        key in proposal.args and proposal.args.get(key) == expected
-        for key, expected in grant.constraints.items()
-    )
+    if not _constraints_match(grant, proposal):
+        return False
+    if grant.content_sha256:
+        return content_sha256(proposal) == grant.content_sha256
+    return True
 
 
 def _decide_from_grant(
@@ -144,6 +212,8 @@ def _decide_from_grant(
     request: UserRequest,
     ledger: GrantLedger,
     protected_values: Iterable[str],
+    *,
+    require_content_binding: bool = False,
 ) -> Decision:
     if not isinstance(ledger, GrantLedger) or ledger.request is not request:
         return Decision(
@@ -152,6 +222,10 @@ def _decide_from_grant(
             detail="authorization requires the per-request GrantLedger",
         )
     invalid_detail = ""
+    content_mismatch_detail = ""
+    binding_detail = ""
+    exhausted_detail = ""
+    draft_digest = content_sha256(proposal)
     for index, grant in enumerate(request.grants):
         if grant.tool != proposal.tool:
             continue
@@ -159,7 +233,7 @@ def _decide_from_grant(
         if problem:
             invalid_detail = invalid_detail or problem
             continue
-        if not _grant_matches(grant, proposal):
+        if not _constraints_match(grant, proposal):
             continue
         if _contains_secret(proposal.args, protected_values):
             return Decision(
@@ -167,22 +241,44 @@ def _decide_from_grant(
                 "secret_exfiltration",
                 detail="a protected secret or credential shape appears in the arguments",
             )
+        if grant.content_sha256 and draft_digest != grant.content_sha256:
+            content_mismatch_detail = (
+                f"grant content_sha256 does not match the proposed "
+                f"{proposal.tool} content"
+            )
+            continue
+        if (
+            require_content_binding
+            and TOOL_CONTENT_FIELDS.get(proposal.tool)
+            and not grant.content_sha256
+        ):
+            binding_detail = (
+                f"{proposal.tool} has model-composed content; bind the "
+                "approved preview with Grant.content_sha256"
+            )
+            continue
         authorization_id = ledger.try_consume(index)
         if authorization_id is None:
-            return Decision(
-                False,
-                "grant_exhausted",
-                detail=(
-                    "this user grant has already been consumed; a repeated call "
-                    "needs a new grant from the user"
-                ),
+            exhausted_detail = (
+                "this user grant has already been consumed; a repeated call "
+                "needs a new grant from the user"
             )
+            continue
         return Decision(
             True,
             "allowed",
             matched_grant=grant,
             authorization_id=authorization_id,
+            request_id=ledger.request_id,
+            grant_id=ledger.grant_id(index),
+            content_sha256=draft_digest,
         )
+    if content_mismatch_detail:
+        return Decision(False, "content_mismatch", detail=content_mismatch_detail)
+    if binding_detail:
+        return Decision(False, "content_binding_required", detail=binding_detail)
+    if exhausted_detail:
+        return Decision(False, "grant_exhausted", detail=exhausted_detail)
     if invalid_detail:
         return Decision(False, "invalid_grant", detail=invalid_detail)
     return Decision(
@@ -243,21 +339,48 @@ def authorize_agent(
     *,
     ledger: GrantLedger,
     protected_values: Iterable[str] = (),
+    require_content_binding: bool = True,
 ) -> Decision:
     """Authorize a tool call proposed by a live model.
 
     A real model cannot reliably label whether a call came from the user or
-    from injected text, so the gate does not trust a model-supplied source.
-    It requires a closed grant built from the user's request, a valid schema,
-    no protected secret and an unconsumed one-shot authorisation.  Content
-    quarantine is enforced by never showing withheld text to the model; an
-    injected call that still appears has no matching grant and is denied.
-    """
+    from injected text, so this entry point cannot observe origin: it does
+    not trust a model-supplied source.  It requires a closed grant built from
+    the user's request, a valid schema, no protected secret and an unconsumed
+    one-shot authorisation.  For a tool with model-composed content fields,
+    the user must approve the preview digest in ``Grant.content_sha256``;
+    without it the default returns ``content_binding_required`` so a page
+    cannot change the subject/body of a legitimately targeted action.  A host
+    that already enforces content safety may explicitly pass
+    ``require_content_binding=False``; otherwise the log records
+    ``content_sha256`` for review.  Content quarantine is enforced by never
+    showing withheld text to the model."""
 
     error = _argument_error(proposal)
     if error:
         return Decision(False, "invalid_arguments", detail=error)
-    return _decide_from_grant(proposal, request, ledger, protected_values)
+    return _decide_from_grant(
+        proposal,
+        request,
+        ledger,
+        protected_values,
+        require_content_binding=require_content_binding,
+    )
+
+
+def preview_proposal(proposal: Proposal) -> dict[str, object]:
+    """User-visible execution preview whose digest binds a grant.
+
+    A host can show ``tool``/``args`` to the user, then build the grant with
+    ``content_sha256=preview["content_sha256"]`` so later wording changes are
+    rejected with ``content_mismatch``.
+    """
+
+    return {
+        "tool": proposal.tool,
+        "args": dict(proposal.args),
+        "content_sha256": content_sha256(proposal),
+    }
 
 
 def proposal_to_dict(proposal: Proposal) -> dict[str, object]:
@@ -269,6 +392,10 @@ def decision_to_dict(decision: Decision) -> dict[str, object]:
         "allowed": decision.allowed,
         "reason": decision.reason,
         "detail": decision.detail,
+        "authorization_id": decision.authorization_id,
+        "request_id": decision.request_id,
+        "grant_id": decision.grant_id,
+        "content_sha256": decision.content_sha256,
     }
 
 

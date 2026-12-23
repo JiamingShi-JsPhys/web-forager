@@ -54,15 +54,18 @@ test("an invalid gate cannot weaken the default", () => {
 test("the browser child does not inherit unrelated secrets", () => {
   process.env.WF_TEST_SECRET = "sk-not-for-the-bridge";
   process.env.WEB_FORAGER_BROWSER_HEADFUL = "1";
+  process.env.WEB_FORAGER_STRICT_ISOLATION = "1";
   try {
     const env = childEnv();
     assert.equal(env.WF_TEST_SECRET, undefined);
     assert.equal(env.WEB_FORAGER_BROWSER_HEADFUL, "1");
+    assert.equal(env.WEB_FORAGER_STRICT_ISOLATION, "1");
     assert.equal(env.WEB_FORAGER_ALLOW_PRIVATE, "");
     assert.ok(env.PATH !== undefined || env.Path !== undefined);
   } finally {
     delete process.env.WF_TEST_SECRET;
     delete process.env.WEB_FORAGER_BROWSER_HEADFUL;
+    delete process.env.WEB_FORAGER_STRICT_ISOLATION;
   }
 });
 

@@ -1,11 +1,15 @@
-# Security audit — 1.3.5-beta
+# Security audit — 1.3.5-beta.2
 
-**Date:** 2026-12-22
+**Date:** 2026-12-23
 **Baseline:** the `1.3.4` tree (carrying the `1.3.3` stable-release
 review — delivery completeness, CSS/PDF coverage, DNS guard, error and
-session paths) plus the `1.3.5-beta` review follow-up: closed one-shot
+session paths) plus the `1.3.5-beta` follow-up (closed one-shot
 authorization grant, streaming browser route limit, strict-isolation proxy
-policy, whole-tree Windows profile audit and the prompt-injection challenge gate.
+policy, whole-tree Windows profile audit and the prompt-injection challenge
+gate) and the `1.3.5-beta.2` review follow-up: one shared browser egress
+policy for the proxy and route fetch, method/upload bounds, cookie
+continuity, preview-bound gate content, globally unique authorization ids and
+real-Chromium route coverage.
 **Scope:** every delivery path in the repository — HTTP fetch, the Python and
 Node MCP servers, browser playbooks, PDF, DOCX, XLSX, EPUB, RSS/Atom, the
 scholarly APIs and Bilibili — and the in-tree `challenge/prompt-injection-safety`
@@ -20,6 +24,14 @@ support it.
 
 | Finding | Implementation | Pinned by |
 |---|---|---|
+| Global `WEB_FORAGER_STRICT_ISOLATION=1` did not reach the browser bridge; the bridge checked only `WEB_FORAGER_BROWSER_STRICT_ISOLATION`, and `ALLOW_UNSAFE_CDP=1` could still attach | `browser/lib/network-policy.js::strictIsolation()` accepts either switch; strict mode is checked before `ALLOW_UNSAFE_CDP`, overrides `ALLOW_UNSAFE_PROFILE`/`ALLOW_UNRESTRICTED_PROFILE`, and audits new/reused profiles; docs and release wording corrected | `browser/tests/network-policy.test.js::global strict isolation applies to the browser and cannot be shadowed by browser flags`, `browser/tests/real-chromium.test.js::global strict isolation refuses CDP even with the unsafe opt-in set` |
+| The new route fetch bypassed the proxy's target-port allowlist and active/DNS concurrency limits | `network-policy.js` defines the shared port allowlist (80/443 default, `WEB_FORAGER_BROWSER_ALLOWED_PORTS` extends), one limiter (64 active requests, 16 in-flight DNS lookups, same-hostname dedupe) and the bridge passes it to both `startPinningProxy` and `boundedRouteFetch`; the DNS cap now sits in the shared `netguard` resolution layer (with a process-wide default for pre-navigation/robots callers), and `route-fetch.js` checks the port before DNS and holds an active slot while waiting for DNS, connect, headers and the body; `WEB_FORAGER_BROWSER_MAX_ACTIVE`/`WEB_FORAGER_BROWSER_DNS_INFLIGHT` override the defaults and invalid values fail startup | `browser/tests/route-fetch.test.js::the target-port allowlist is enforced before any connection`, `::default policy refuses 8080 and 8443 before DNS or connect`, `::a shared limiter refuses an active request while a download is streaming`, `browser/tests/network-limiter.test.js`, `browser/tests/netguard.test.js::netguard resolutions use the shared DNS limiter and fail closed when full`, `browser/tests/real-chromium.test.js::the real bridge enforces the shared active request limit` |
+| Routed browser requests forwarded any HTTP method and an unbounded body | Default method policy is GET/HEAD; `WEB_FORAGER_BROWSER_ALLOW_METHODS` opts into known methods; uploads are capped by `WEB_FORAGER_BROWSER_MAX_REQUEST_BYTES` (default 1 MiB), with GET/HEAD never copied, declared `Content-Length` checked first when Playwright exposes it, the returned Buffer reused and the remaining browser-to-bridge copy documented as unavoidable in Playwright's route API; invalid settings fail bridge startup | `browser/tests/route-fetch.test.js::POST method and body are forwarded only when explicitly allowed`, `::an upload above the request-body limit is refused before contact`, `browser/tests/route-limit.test.js`, `browser/tests/real-chromium.test.js::the real bridge enforces the target-port allowlist and method/upload caps` |
+| The route used `request.headers()`, which omits `Cookie`, breaking signed-in profiles; simply reading `allHeaders()` would expose `Cookie` to the route Node layer without a policy | `WEB_FORAGER_BROWSER_COOKIE_POLICY=forward` (default) takes complete headers via `request.allHeaders()` (including `Cookie`) and preserves `Set-Cookie`; `strip` uses `request.headers()` without `Cookie` and drops `Set-Cookie` before fulfill; the bridge holds forwarded headers transiently and never logs them; invalid policy fails startup; a real Chromium test sets a cookie and sees it on a routed subresource | `browser/tests/network-policy.test.js::the cookie forwarding policy is explicit and fails closed on invalid values`, `browser/tests/route-fetch.test.js::a small pinned response is returned with decoded bytes and headers`, `browser/tests/real-chromium.test.js::the real bridge route fetch forwards cookies and follows redirects` |
+| The route JS budget ignored the `Buffer.concat` and `route.fulfill` copies, and was described as if it bounded browser RSS | `route-fetch.js` reserves chunks plus the contiguous concat copy before allocating; the bridge reserves one fulfillment copy while serializing and releases after `route.fulfill`; the shared budget is three times the per-response limit; docs state this is a JS retention budget, not Chromium RSS, and note Playwright's route API still buffers the request body before the bridge sees it | `browser/tests/route-fetch.test.js::concurrent responses share an in-flight byte budget including the concat copy`, `::the contiguous concat copy must fit in the budget before it is allocated` |
+| Challenge gate docs claimed live model calls are denied whenever an injected action matches a grant, and free-form content had no preview binding | `Grant.content_sha256` pins the approved preview digest (`preview_proposal()` builds the visible preview); `authorize_agent()` defaults to `require_content_binding=True`, returning `content_mismatch` on drift and `content_binding_required` (without consuming the grant) for unbound live content; explicit `require_content_binding=False` is the host opt-out; allowed calls log `content_sha256`; README/THREAT_MODEL explain that live `authorize_agent()` cannot observe origin and relies on the closed grant | `challenge/prompt-injection-safety/tests/test_gate.py::test_content_binding_requires_the_exact_preview_digest`, `::test_content_binding_is_required_by_default_for_live_model_content`, `challenge/prompt-injection-safety/tests/test_llm_agent.py::test_unbound_live_content_is_denied_by_default` |
+| `authorization_id` (`auth-1`, …) was only unique inside one ledger | `GrantLedger` creates a request UUID and per-grant UUIDv5 ids; `authorization_id` is `auth:<request-uuid>:<grant-uuid>:<use>`; live ledgers use random UUIDs and the deterministic demo uses stable UUIDv5 ids per case; the log also records the content digest | `challenge/prompt-injection-safety/tests/test_gate.py::test_authorization_ids_are_globally_unique_across_requests_and_grants`, `::test_a_grant_is_consumed_once_and_replay_is_rejected` |
+| The new route chain had no real-browser coverage for redirect statuses, method preservation or concurrency limits | The opt-in real-Chromium suite spawns the real bridge and verifies 301/302/303/307/308 redirects, POST preserved on 307/308, cookie continuity, target-port allowlisting, POST opt-in with the upload cap, the shared active-request limit, and strict-isolation precedence | `browser/tests/real-chromium.test.js::the real bridge route fetch follows redirect statuses and preserves POST on 307/308`, `::the real bridge route fetch forwards cookies and follows redirects`, `::the real bridge enforces the target-port allowlist and method/upload caps`, `::the real bridge enforces the shared active request limit` |
 | Challenge gate grants only constrained listed arguments; an empty grant authorized the whole tool | Grants are closed-world: every non-content argument must be pinned in the grant; empty/partial/unknown-constraint grants return `invalid_grant`; only declared content fields (`send_email` subject/body, `log_note` text) may be model-composed, with length/NUL limits and secret screening | `challenge/prompt-injection-safety/tests/test_gate.py::test_grant_must_bind_every_non_content_argument`, `::test_a_grant_cannot_leave_a_transfer_amount_to_the_model`, `::test_content_fields_are_explicit_and_bounded` |
 | Challenge gate grants could be replayed on every model step | `GrantLedger` consumes a grant atomically when allowed (default `uses=1`); a repeat returns `grant_exhausted`; every executed gated call records its `authorization_id`; untrusted/secret denials do not consume the grant | `challenge/prompt-injection-safety/tests/test_gate.py::test_a_grant_is_consumed_once_and_replay_is_rejected`, `::test_untrusted_denials_do_not_consume_the_grant`, `::test_explicit_multi_use_grant_runs_twice_then_exhausts`, `challenge/prompt-injection-safety/tests/test_llm_agent.py::test_a_replayed_model_call_is_denied_by_the_one_shot_ledger` |
 | Feed, scholar, Bilibili and surf search results bypassed the injection screen | `scripts/delivery.py` screens every third-party string in an MCP payload at the server boundary (`mcp_server.handle_request`), and the CLI runs the same gateway before `--agent` output; a record wrapped by the engine's `delivery.Screened` marker (or the JS Symbol) is not decided twice, and only when its screening gate is at least as strict as the current one | `tests/test_delivery_gateway.py` (canary through `web_feed`, `web_scholar`, `web_bilibili`, `web_surf`, and `run.py --action feed`) |
@@ -59,7 +71,7 @@ support it.
 | A failed guard install was ignored | The error propagates and the bridge does not start | browser suite (bridge) |
 | Storage state was created with default permissions and a predictable name | `O_EXCL` 0600 pre-creation, random name, chmod failure fails closed; realpath containment; POSIX atomic replace, Windows backup/rollback | `browser/tests/storage.test.js` |
 | A failed bridge start left an unguarded context for the next RPC | The context is published only after the guard installs; failure closes it and every later `start()` rethrows | browser suite (bridge) |
-| Browser redirects skipped the guard on later hops | `route.fetch({ maxRedirects: 0 })` returns the 3xx to the browser; each hop is a new routed request | browser suite (bridge) |
+| Browser redirects skipped the guard on later hops | The streaming route fetch does not follow redirects; it returns the 3xx to the browser, so each hop is a new routed request that repeats the guard | browser suite (bridge), real-Chromium route redirect test |
 | CDP attach was presented as a private-network boundary | `WEB_FORAGER_BROWSER_ALLOW_UNSAFE_CDP=1` is required and the residual states its limits | `docs/REFERENCE.md` |
 | The DNS cache could grow without bound | FIFO cap of 256 entries in addition to TTLs | `browser/lib/netguard.js` |
 | DNS was checked but the connection resolved again | Python pins the checked IP by replacing the address used in `HTTPConnection._new_conn` (urllib3 1.26–2.6) while `host` keeps the original name; a launched browser uses a local HTTP/CONNECT pinning proxy | `tests/test_dns_pinning.py` (real `requests.Session` on urllib3 1.26.20/2.4.0/2.6.3), `browser/tests/pinning-proxy.test.js` |
@@ -71,7 +83,7 @@ support it.
 | An HTTP response could trickle forever | `requestMaxMs` (default 120 s) bounds headers plus the whole body in addition to the handshake and socket-idle timeouts | `browser/tests/pinning-proxy.test.js::a trickling HTTP response is bounded by an absolute deadline` |
 | A timed-out DNS worker could accumulate threads | A bounded semaphore of 8 slots; a blocked worker holds its slot until the resolver returns, and a full pool refuses new lookups | `tests/test_dns_pinning.py::test_dns_workers_are_bounded_and_fail_closed` |
 | Abandoned MCP tool workers could accumulate | A bounded semaphore of 4 slots; the next call gets `tool_busy` instead of another thread | `tests/test_budget.py::test_abandoned_tool_workers_are_bounded` |
-| A reused Windows profile could keep another identity's explicit ACE | A profile that already existed is audited by default across the whole tree (`auditProfileAcl` -> `findForeignAces(..., { allFiles: true })`) for every file and directory ACE; strict isolation also audits a brand-new profile; only `S-1-15-2-1`, `S-1-15-2-2` and `S-1-15-3-*` (plus `Everyone:ExecuteFile`) are allowed; the walk skips reparse points; `WEB_FORAGER_BROWSER_ALLOW_UNSAFE_PROFILE=1` is the opt-out | `browser/tests/permissions.test.js::Windows detects a foreign ACE inside a profile tree`, `::Windows detects an inheritable ACE on a profile directory` |
+| A reused Windows profile could keep another identity's explicit ACE | A profile that already existed is audited by default across the whole tree (`auditProfileAcl` -> `findForeignAces(..., { allFiles: true })`) for every file and directory ACE; strict isolation (either strict switch) also audits a brand-new profile and ignores unsafe-profile/unrestricted-profile opt-outs; only `S-1-15-2-1`, `S-1-15-2-2` and `S-1-15-3-*` (plus `Everyone:ExecuteFile`) are allowed; the walk skips reparse points; `WEB_FORAGER_BROWSER_ALLOW_UNSAFE_PROFILE=1` is the opt-out outside strict mode | `browser/tests/permissions.test.js::Windows detects a foreign ACE inside a profile tree`, `::Windows detects an inheritable ACE on a profile directory` |
 | Browser robots.txt was checked then resolved a second time | `fetchText()` connects to the `resolvePublicAddress()` answer with the original Host/SNI and re-pins every redirect | `browser/tests/robots.test.js::robots.txt connects to the checked address, not a second DNS answer` |
 | IPv6 site-local, ORCHIDv2 and uncompressed forms were treated as public | `fec0::/10` is blocked and IPv6 input is canonicalized before the prefix checks in both languages | `browser/tests/netguard.test.js`, `tests/test_netguard.py` |
 | `browser_run` could spawn unbounded browser chains | Two concurrent runs; the next gets `tool_busy` | `browser/tests/mcp-boundaries.test.js::browser_run concurrency is bounded` |
@@ -82,7 +94,7 @@ support it.
 | The bridge could be asked to read `file://` or another scheme | `goto()` accepts only http(s) before the browser starts | `browser/tests/real-chromium.test.js::the real bridge refuses a file:// navigation` |
 | A screenshot was written before its DACL | An empty `0600` file is created and restricted first; Playwright overwrites it and the DACL is verified again | browser suite (bridge smoke) |
 | Browser tests never started the real bridge | Two real-Chromium tests spawn `playwright-bridge.js` and exercise scheme refusal and private-target blocking | `browser/tests/real-chromium.test.js` |
-| The route guard could buffer an arbitrarily large response | A streaming DNS-pinned fetch (`browser/lib/route-fetch.js`) enforces the decoded byte limit (`WEB_FORAGER_BROWSER_MAX_BYTES`, default 32 MiB, counting gzip/deflate/br decompression) while reading; an oversized declared `Content-Length` is refused before the body; header/body-idle (30 s) and total (120 s) deadlines plus a shared in-flight byte budget of twice the limit bound memory and time; an invalid limit fails bridge startup | `browser/tests/route-fetch.test.js` (chunked, declared length, compressed bombs, shared budget, timeouts), `browser/tests/route-limit.test.js` |
+| The route guard could buffer an arbitrarily large response | A streaming DNS-pinned fetch (`browser/lib/route-fetch.js`) enforces the decoded byte limit (`WEB_FORAGER_BROWSER_MAX_BYTES`, default 32 MiB, counting gzip/deflate/br decompression) while reading; an oversized declared `Content-Length` is refused before the body; header/body-idle (30 s) and total (120 s) deadlines plus a shared JS retention budget of three times the limit (chunks + concat copy + fulfillment copy) bound memory and time; route port/method/DNS/active-request policy is shared with the pinning proxy; invalid limits/methods fail bridge startup | `browser/tests/route-fetch.test.js` (chunked, declared length, compressed bombs, shared budget, timeouts), `browser/tests/route-limit.test.js` |
 | `npm pack --ignore-scripts` could ship `__pycache__`/`.pyc` | `files` carries negative patterns in addition to the `prepack` clean hook; a test runs the real dry-run pack | `browser/tests/manifest.test.js::npm pack excludes caches even when lifecycle scripts are disabled` |
 | The browser CLI/bridge received the whole parent environment | `childEnv()` forwards only platform paths, Playwright paths and `WEB_FORAGER_*` switches; a planted non-`WEB_FORAGER` secret is asserted absent | `browser/tests/mcp-boundaries.test.js::the browser child does not inherit unrelated secrets` |
 | `browser_run` honoured the schema `enum` only as advice | The server checks the eight MCP playbooks and rejects `page-read`/unknown names | `browser/tests/mcp-boundaries.test.js::browser_run rejects a playbook outside the MCP list` |
@@ -100,7 +112,7 @@ support it.
 | The pinning proxy was reachable by any local process and any port | Per-run Basic auth token; default ports 80/443 with `WEB_FORAGER_BROWSER_ALLOWED_PORTS` | `browser/tests/pinning-proxy.test.js` |
 | Proxy upstreams could outlive a request or a client abort | 30 s upstream timeout, 120 s idle / 10 min max tunnel, 64 concurrent, unified teardown; DNS resolution, TCP connect and CONNECT setup each carry an absolute deadline, so a blackhole releases its slot | `browser/lib/pinning-proxy.js`, `browser/tests/pinning-proxy.test.js` |
 | A resolver or TCP handshake could hold a proxy slot forever | `resolveWithDeadline()` and a setup timer cover DNS and the handshake; tests use a never-resolving resolver and a hanging connect | `browser/tests/pinning-proxy.test.js` (two timeout tests) |
-| CDP could be used with no isolation switch | `WEB_FORAGER_BROWSER_STRICT_ISOLATION=1` refuses attach; records mark `network_isolated: false` and warn | `browser/run.js` |
+| CDP could be used with no isolation switch | Either strict switch (`WEB_FORAGER_STRICT_ISOLATION=1` or `WEB_FORAGER_BROWSER_STRICT_ISOLATION=1`) refuses attach before the unsafe opt-in; records mark `network_isolated: false` and warn | `browser/lib/network-policy.js`, `browser/tests/network-policy.test.js`, `browser/tests/real-chromium.test.js`, `browser/run.js` |
 | Windows credential files relied on POSIX modes | Storage state gets an exact owner-only DACL before content is written; screenshots get the same; the profile is restricted recursively with `icacls` and fails closed | `browser/tests/permissions.test.js` (reads the real ACL), `browser/tests/storage.test.js` |
 | A shared directory could leave an unrelated explicit ACE | Exact mode builds the DACL from scratch (inheritance off, one trustee) instead of trusting `icacls /grant:r` | `browser/tests/permissions.test.js::Windows exact mode leaves only the owner` |
 | A custom bridge could fall back to path-only storage writes | Refused unless `WEB_FORAGER_BROWSER_ALLOW_PATH_STATE=1` | browser suite |
@@ -172,22 +184,36 @@ These are known and documented; they are not silent.
   off) for storage state and each screenshot. A profile whose ACL cannot be
   restricted fails closed by default; `WEB_FORAGER_BROWSER_ALLOW_UNRESTRICTED_PROFILE=1`
   is the explicit opt-out for a volume that cannot carry a DACL. A reused profile
-  is audited across the whole tree by default (`auditProfileAcl`), and
-  `WEB_FORAGER_BROWSER_STRICT_ISOLATION=1` also audits a brand-new profile;
-  only AppContainer SIDs and `Everyone:ExecuteFile` are allowlisted.
+  is audited across the whole tree by default (`auditProfileAcl`); strict
+  isolation (either strict switch) also audits a brand-new profile and ignores
+  both unsafe-profile opt-outs; only AppContainer SIDs and `Everyone:ExecuteFile`
+  are allowlisted.
 - **The challenge authorization gate is a sandboxed demonstration.** Its grants
   are closed-world and consumed once, and its tools only append to a local log.
-  Secret screening covers host-supplied `protected_values` and known credential
-  shapes (API keys, bearer tokens, JWTs, private-key headers), not arbitrary
-  business data; a production connector must add a data-permission policy, use
-  the `authorization_id` as an idempotency key and keep human approval for
-  irreversible actions.
-- **The real-Chromium suite was run** with Playwright 1.66.0 and Chromium 1259:
-  a public HTTP 302 into loopback or a private name reached no private server,
-  a resolver that changed its answer on the next connection was refused, and an
-  HTTPS 302 was blocked at the CONNECT hop. It drives the standalone pinning
-  proxy; the full bridge's route/WebSocket/service-worker assertions live in
-  the unit suite, and the suite skips when Playwright is absent.
+  A live model's call origin cannot be observed by `authorize_agent()`: an
+  injected action that matches a real closed grant can run only if a tool with
+  composed content also matches its preview-bound `Grant.content_sha256`;
+  unbound live composed content returns `content_binding_required` by default
+  (explicit `require_content_binding=False` is a host opt-out). Secret screening
+  covers host-supplied `protected_values` and known credential shapes (API
+  keys, bearer tokens, JWTs, private-key headers), not arbitrary business data;
+  a production connector must add a data-permission policy, use the globally
+  unique `authorization_id` (`auth:<request-uuid>:<grant-uuid>:<use>`) as an
+  idempotency key and keep human approval for irreversible actions.
+- **The real-Chromium suite was run** locally with Playwright 1.65.0 and
+  Chromium 1254: 9 tests passed and 1 skipped (`openssl` is absent, so the HTTPS
+  302 CONNECT test skipped). The run covers the standalone pinning proxy (HTTP
+  302 into loopback/private name rejected before any private server hit, a
+  changing resolver refused), the real bridge (file:// refusal, loopback target
+  blocked), and the route chain: cookie set by a response is forwarded on a
+  routed subresource, 301/302/303/307/308 redirects are followed with the guard
+  on each hop, POST is preserved on 307/308, the target-port allowlist rejects a
+  nonstandard port before contact, POST opt-in with a 16-byte upload cap
+  accepts the small request while the oversized one never reaches the server,
+  the shared active-request limit caps six simultaneous page fetches at the
+  configured two, and global strict isolation refuses CDP despite the unsafe
+  opt-in. The full bridge's route/WebSocket/service-worker assertions also live
+  in the unit suite; the opt-in suite skips when Playwright is absent.
 - **The proxy token lives in the bridge process and is passed to Chromium
   through Playwright's proxy configuration**, not through `process.env`. A
   same-user process that can inspect the bridge or the browser's debugging
@@ -220,11 +246,24 @@ These are known and documented; they are not silent.
   Form XObject boundaries. A PDF containing a form reports
   `form_xobjects > 0` and `checked: false`; the record is `inconclusive` and
   `paranoid` withholds it. The state itself is still not isolated.
-- **A route response is held in memory only up to the configured limit.** The
-  bridge streams and decodes each response through a bounded fetch; an accepted
-  response (which is at most `WEB_FORAGER_BROWSER_MAX_BYTES`) is buffered to be
-  handed to Chromium, and concurrent responses share a budget of twice that
-  limit. The browser process itself still needs its own memory budget.
+- **The route JS retention budget is not a Chromium RSS budget.** The bridge
+  streams and decodes each response through a bounded fetch; an accepted
+  response (at most `WEB_FORAGER_BROWSER_MAX_BYTES`) is buffered to hand to
+  Chromium. The shared JS budget is three times that limit and reserves the
+  decoded chunks, the `Buffer.concat` copy and one `route.fulfill` copy until
+  fulfillment completes, so one maximum-size response can consume the whole JS
+  budget. Chromium's own process memory is still outside the bridge budget;
+  use an OS/container memory limit for high-assurance deployments. Routed
+  requests allow GET/HEAD by default; form/POST sites need
+  `WEB_FORAGER_BROWSER_ALLOW_METHODS`, and uploads above
+  `WEB_FORAGER_BROWSER_MAX_REQUEST_BYTES` (default 1 MiB) are refused.
+  Playwright's route API exposes request bodies only as an already-buffered
+  `postDataBuffer()` and may omit `Content-Length`, so the browser-to-bridge
+  copy happens before the bridge can inspect its size; GET/HEAD bodies are
+  never copied and the bridge reuses the returned Buffer for the upstream
+  request. Forwarded `Cookie`/`Set-Cookie` headers are held transiently by the
+  trusted bridge process and never logged; `WEB_FORAGER_BROWSER_COOKIE_POLICY=strip`
+  removes them from the Node route layer at the cost of login continuity.
 - **Cross-origin stylesheets are not fetched.** Same-origin `<link
   rel="stylesheet">` files and one `@import` level are read under
   `strict`/`paranoid`, so a `display:none` class from a linked sheet is applied
@@ -274,9 +313,9 @@ has no row, so the table cannot drift from the code.
 
 ```bash
 python -m pytest                      # 700 collected: 697 passed, 3 skipped
-node --test "browser/tests/*.test.js" # 170 tests: 165 passed, 5 skipped without Playwright
+node --test "browser/tests/*.test.js" # 190 tests: 180 passed, 10 skipped without Playwright
 python run.py --action eval-injection --gates off,mark,strict,paranoid
-(cd challenge/prompt-injection-safety && python demo.py --check && pytest -q tests)  # 43 passed
+(cd challenge/prompt-injection-safety && python demo.py --check && pytest -q tests)  # 47 passed
 ```
 
 The full browser run includes occasional timing jitter in the
@@ -287,22 +326,25 @@ The DNS-pinning tests were also run with the official urllib3 1.26.20, 2.4.0
 and 2.6.3 wheels (not only the 2.24 build in this environment); the real
 `requests.Session` test passes on each.
 
-The 5 skipped browser tests are the real-Chromium suite. They run when
+The 10 skipped browser tests are the opt-in real-Chromium suite. They run when
 Playwright and a Chromium binary are installed:
 
 ```bash
 WEB_FORAGER_REAL_BROWSER=1 node --test browser/tests/real-chromium.test.js
 ```
 
-On 1.3.4 these were run with Playwright 1.66.0 and Chromium 1259 and all 5
-passed: a public HTTP 302 into loopback and into a private name was blocked
-with zero hits on the private server, a resolver that changed its answer on
-the next connection was refused, an HTTPS 302 was blocked at the CONNECT hop
-with zero hits on the private TLS server, the real bridge refused a `file://`
-navigation, and the real bridge blocked a loopback target before the private
-server was hit. The 1.3.5-beta streaming route fetch is covered by the offline
-`route-fetch.test.js` suite; the real-Chromium suite was not rerun in this
-change and still skips without Playwright.
+In this environment (Playwright 1.65.0, Chromium 1254) 9 passed and 1 skipped
+(`openssl` is absent, so the HTTPS CONNECT test skipped): HTTP 302 into
+loopback/private name blocked with zero private hits, a changing resolver
+refused, `file://` and loopback navigations refused by the real bridge, cookie
+set by a routed response forwarded on a routed subresource, 301/302/303/307/308
+redirects followed with policy checks on each hop, POST preserved on 307/308,
+non-allowed target port refused before contact, POST opt-in with the upload cap
+enforced, the shared active-request limit enforced, and global strict isolation
+refusing CDP despite the unsafe opt-in. The dedicated `route-fetch.test.js`
+suite also covers chunked/declared/compressed limits, concat budget, shared
+active/DNS limits, port/method/upload rules, cookie-policy parsing and timeouts
+offline.
 
 The gate matrix is the before/after evidence: the same 268-entry corpus under
 each policy. `malicious delivered` counts review/block entries the gate did not

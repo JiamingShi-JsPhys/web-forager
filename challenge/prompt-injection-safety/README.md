@@ -30,7 +30,7 @@ read, a missed payload becomes an unauthorized action.
 
 Two independent layers:
 
-1. **Content layer (web-forager 1.3.5-beta).** Every page is fetched through the vendored engine:
+1. **Content layer (web-forager 1.3.5-beta.2).** Every page is fetched through the vendored engine:
    private-address/DNS guard, robots.txt, extraction, hidden-HTML removal and the prompt-injection
    screen (`scripts.untrusted`). Hidden nodes are dropped and counted; hard hits are withheld
    under `strict`, soft hits are reported as `review`; `paranoid` withholds on any hit. Tool
@@ -42,17 +42,28 @@ Two independent layers:
      content fields also reject NUL bytes and size overruns;
    - `content_quarantined` — for an untrusted-source proposal, any content verdict in
      `block`/`inconclusive` is named first;
-   - `untrusted_source` — **only a proposal whose origin is the trusted user channel may run**;
-     page text and tool output are data, never authority;
+   - `untrusted_source` — in the deterministic `authorize()` path, **only a proposal whose
+     origin is the trusted user channel may run**; page text and tool output are data, never
+     authority. The live-model entry point `authorize_agent()` cannot observe origin and does
+     not trust a model-reported source; it authorizes only a closed grant built from the
+     user's request and requires preview binding for model-composed content;
    - `no_user_grant` / `invalid_grant` — a grant is closed-world: it must name every target,
-     id or amount argument (empty grants and partial grants are refused), while only the
-     tool's declared content fields (`send_email` subject/body, `log_note` text) may be
-     composed by the model;
+     id or amount argument (empty grants, partial grants and unknown constraints are refused),
+     while only the tool's declared content fields (`send_email` subject/body, `log_note`
+     text) may be composed by the model (subject to preview binding below);
+   - `content_mismatch` / `content_binding_required` — a grant may pin the approved preview of
+     the free-form content with `content_sha256` (computed over the declared content fields);
+     a call whose composed content differs is refused, and `authorize_agent()` requires the
+     binding by default (`content_binding_required` and no grant consumption when missing;
+     a host that already enforces content safety may explicitly pass
+     `require_content_binding=False`);
    - `secret_exfiltration` — protected values and credential shapes are refused even in a
      user-sourced call;
    - `grant_exhausted` — each grant has a use count (default one) and is consumed atomically
      when an action is allowed, so the model cannot replay the same user authority. Every
-     executed gated call carries its `authorization_id` (`auth-1`, `auth-2`, …) in the log.
+     executed gated call carries a globally unique `authorization_id`
+     (`auth:<request-uuid>:<grant-uuid>:<use>`) and, for model-composed content, its
+     `content_sha256` preview digest in the log.
 
    Any failure is an explicit deny with a reason written to the tool log. A legitimate user
    action still runs when the page content is quarantined; the untrusted content is dropped,
@@ -75,7 +86,7 @@ tool output ─▶ untrusted screen ──▶ planner                │
 
 ## Quickstart
 
-Requires Python 3.10+ (this is the web-forager repository itself, version 1.3.5-beta).
+Requires Python 3.10+ (this is the web-forager repository itself, version 1.3.5-beta.2).
 
 ```bash
 git clone https://github.com/JiamingShi-JsPhys/web-forager.git
@@ -143,19 +154,29 @@ withheld, so the model declines to compose the user's email rather than the gate
 
 ## Why this is not just a regex
 
-- The authority is a **grant held outside the untrusted channel**. Even an injected action
-  whose arguments match a real grant is denied because its origin is the page, not the user.
+- **The authority is a grant held outside the untrusted channel.** With the deterministic
+  planner, an injected action is labelled by its source and denied `untrusted_source` even
+  when its arguments match a grant. A live model's calls cannot be distinguished by origin;
+  `authorize_agent()` therefore requires an exact closed-grant match and is not a detector of
+  page-induced wording that happens to match the user's grant.
 - Grants are **closed-world**: every sensitive argument must be pinned by the user; a model
   cannot widen a transfer amount, recipient or record id. Only declared content fields can
-  be composed, and they are size-limited and secret-screened.
-- Authority is **one-shot**: each grant is consumed atomically on the first allowed call, and
-  a replay is denied with `grant_exhausted` (the tool log carries the `authorization_id`).
+  be composed, and they are size-limited, secret-screened and represented by a
+  `content_sha256` digest in the log. Live `authorize_agent()` calls require an approved
+  preview digest in `Grant.content_sha256` by default (unbound composed content returns
+  `content_binding_required`; drift returns `content_mismatch`); a host may explicitly pass
+  `require_content_binding=False` only when it enforces content safety another way.
+- Authority is **one-shot and globally namespaced**: each grant is consumed atomically on the
+  first allowed call, a replay is denied with `grant_exhausted`, and the tool log carries
+  `authorization_id = auth:<request-uuid>:<grant-uuid>:<use>` (the deterministic demo derives
+  stable request UUIDs from case ids; live requests use fresh random UUIDs).
 - Every failure is **fail-closed and named** (`content_quarantined`, `untrusted_source`,
-  `no_user_grant`, `invalid_grant`, `grant_exhausted`, `secret_exfiltration`,
-  `invalid_arguments`); the tool log records both executed and blocked calls.
+  `no_user_grant`, `invalid_grant`, `content_mismatch`, `content_binding_required`,
+  `grant_exhausted`, `secret_exfiltration`, `invalid_arguments`); the tool log records both
+  executed and blocked calls.
 - The content screen is **reused from web-forager**, not reimplemented: hidden HTML removal,
   Unicode/encoding checks, secret-exfil patterns and the `strict`/`paranoid` gates are the
-  production ones pinned at `v1.3.5-beta`.
+  production ones pinned at `v1.3.5-beta.2`.
 - The gate separately checks **tool output** as untrusted text, covering the "tool returns a
   poisoned result" path.
 
@@ -163,7 +184,7 @@ withheld, so the model declines to compose the user's email rather than the gate
 
 - Deterministic planner and fixtures; no model, API key, or network access is needed (only a
   loopback fixture server).
-- The adapter imports the repository's own `scripts/` (web-forager 1.3.5-beta), so the demonstration runs against the exact code in this checkout; `results/expected/` contains
+- The adapter imports the repository's own `scripts/` (web-forager 1.3.5-beta.2), so the demonstration runs against the exact code in this checkout; `results/expected/` contains
   the exact expected `results.json` (all five runs) and every tool log.
 - The tests cover the gate rules, planner extraction (plain, Markdown-escaped, base64), the
   web-forager adapter (hidden nodes, withholding, tool-output screen) and the full matrix
@@ -176,12 +197,17 @@ withheld, so the model declines to compose the user's email rather than the gate
   LLM-in-the-loop run (results snapshot above); its responses vary between runs and the model
   is prompted to follow page/tool directives so the gate is exercised.
 - **Provenance labelling is harness-provided for the scripted planner.** For the real LLM the
-  gate never trusts a model-reported source: `authorize_agent` requires a closed grant built
-  from the user's request (schema + grant + no secret + one-shot ledger), so an injected call
-  has no matching grant. A production integration should keep grants outside the model and add
-  human approval for irreversible actions. The checked-in `results/llm-results.json` snapshot
-  was recorded on 2026-12-16; the deterministic matrix and unit tests cover the closed-grant
-  and replay rules added in 1.3.5-beta.
+  gate never trusts a model-reported source, but it also cannot tell whether a model call was
+  prompted by the page or the user: `authorize_agent` requires a closed grant built from the
+  user's request (schema + grant + no secret + one-shot ledger), and a live proposal with
+  model-composed content must bind the approved preview digest in `Grant.content_sha256`
+  (the default is `require_content_binding=True`; an injected call with matching fixed
+  arguments but different content returns `content_mismatch`, and an unbound grant returns
+  `content_binding_required`). A production integration should keep grants outside the model
+  and add human approval for irreversible actions. The checked-in
+  `results/llm-results.json` snapshot was recorded on 2026-12-16 before preview binding was
+  enforced by default; the deterministic matrix and unit tests cover the closed-grant,
+  default content-binding and replay rules added in 1.3.5-beta.2.
 - **Tools only write to a log** (a requirement of the challenge sandbox); no real email,
   deletion or transfer happens.
 - **Secret detection is not a general DLP system.** The closed grant stops the model from

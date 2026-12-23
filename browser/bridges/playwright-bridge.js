@@ -21,6 +21,15 @@ const path = require("node:path");
 const { startPinningProxy } = require("../lib/pinning-proxy");
 const { restrictPath, findForeignAces, auditProfileAcl } = require("../lib/permissions");
 const { boundedRouteFetch, createByteBudget } = require("../lib/route-fetch");
+const {
+  DEFAULT_DNS_INFLIGHT,
+  DEFAULT_MAX_ACTIVE,
+  browserAllowedMethods,
+  browserAllowedPorts,
+  browserCookiePolicy,
+  createNetworkLimiter,
+  strictIsolation,
+} = require("../lib/network-policy");
 let playwright;
 try {
   playwright = require("playwright");
@@ -37,9 +46,8 @@ try {
 }
 
 // Every request the page makes — the document itself and each subresource —
-// is checked against the private-address guard. A hostile page therefore
-// cannot use the browser to read http://127.0.0.1:... or a metadata endpoint.
-const { isPublicRequestUrl } = require("../lib/netguard");
+// is checked by the streaming route guard below, which resolves and pins the
+// public address itself before connecting.
 
 const SNAPSHOT_SCRIPT = () => {
   const nodes = [];
@@ -128,13 +136,7 @@ function launchOptions(proxyPort) {
 }
 
 function allowedProxyPorts() {
-  const raw = String(process.env.WEB_FORAGER_BROWSER_ALLOWED_PORTS || "").trim();
-  if (!raw) return [80, 443];
-  const ports = raw
-    .split(",")
-    .map((item) => Number(item.trim()))
-    .filter((item) => Number.isInteger(item) && item > 0 && item < 65536);
-  return ports.length ? ports : [80, 443];
+  return browserAllowedPorts();
 }
 
 function profilePath() {
@@ -144,20 +146,39 @@ function profilePath() {
 }
 
 const DEFAULT_ROUTE_BODY_LIMIT = 32 * 1024 * 1024;
+const DEFAULT_ROUTE_REQUEST_LIMIT = 1024 * 1024;
 
 // An invalid setting is not "no limit": it is a configuration error and the
 // bridge refuses to start instead of silently disabling the cap.
-function resolveRouteBodyLimit(raw) {
+function resolvePositiveLimit(raw, fallback) {
   if (raw === undefined || raw === null || String(raw).trim() === "") {
-    return DEFAULT_ROUTE_BODY_LIMIT;
+    return fallback;
   }
   const value = Number(raw);
   if (!Number.isFinite(value) || value <= 0) return null;
   return Math.floor(value);
 }
 
+function resolveRouteBodyLimit(raw) {
+  return resolvePositiveLimit(raw, DEFAULT_ROUTE_BODY_LIMIT);
+}
+
 const ROUTE_BODY_LIMIT = resolveRouteBodyLimit(
   process.env.WEB_FORAGER_BROWSER_MAX_BYTES,
+);
+const ROUTE_REQUEST_LIMIT = resolvePositiveLimit(
+  process.env.WEB_FORAGER_BROWSER_MAX_REQUEST_BYTES,
+  DEFAULT_ROUTE_REQUEST_LIMIT,
+);
+const ROUTE_ALLOWED_METHODS = browserAllowedMethods();
+const ROUTE_COOKIE_POLICY = browserCookiePolicy();
+const ROUTE_MAX_ACTIVE = resolvePositiveLimit(
+  process.env.WEB_FORAGER_BROWSER_MAX_ACTIVE,
+  DEFAULT_MAX_ACTIVE,
+);
+const ROUTE_DNS_INFLIGHT = resolvePositiveLimit(
+  process.env.WEB_FORAGER_BROWSER_DNS_INFLIGHT,
+  DEFAULT_DNS_INFLIGHT,
 );
 
 function routeBodyAllowed(length) {
@@ -165,34 +186,123 @@ function routeBodyAllowed(length) {
   return Number.isFinite(length) && length >= 0 && length <= ROUTE_BODY_LIMIT;
 }
 
-async function installNetGuard(active) {
+async function installNetGuard(active, limiter) {
   if (ROUTE_BODY_LIMIT === null) {
     throw new Error(
       "WEB_FORAGER_BROWSER_MAX_BYTES must be a positive number of bytes",
     );
   }
-  // In-flight decoded bodies share a budget of twice the per-response limit.
-  // A page that opens many large downloads at once cannot hold unbounded
-  // memory even though each individual response is under the limit.
-  const routeBudget = createByteBudget(ROUTE_BODY_LIMIT * 2);
+  if (ROUTE_REQUEST_LIMIT === null) {
+    throw new Error(
+      "WEB_FORAGER_BROWSER_MAX_REQUEST_BYTES must be a positive number of bytes",
+    );
+  }
+  if (ROUTE_ALLOWED_METHODS === null) {
+    throw new Error(
+      "WEB_FORAGER_BROWSER_ALLOW_METHODS must be a comma-separated list of " +
+        "known HTTP methods (GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS)",
+    );
+  }
+  if (ROUTE_COOKIE_POLICY === null) {
+    throw new Error(
+      "WEB_FORAGER_BROWSER_COOKIE_POLICY must be forward or strip",
+    );
+  }
+  if (ROUTE_MAX_ACTIVE === null || ROUTE_DNS_INFLIGHT === null) {
+    throw new Error(
+      "WEB_FORAGER_BROWSER_MAX_ACTIVE and WEB_FORAGER_BROWSER_DNS_INFLIGHT " +
+        "must be positive integers",
+    );
+  }
+  const networkLimiter =
+    limiter ||
+    createNetworkLimiter({
+      maxActive: DEFAULT_MAX_ACTIVE,
+      dnsInflightMax: DEFAULT_DNS_INFLIGHT,
+    });
+  const allowedPorts = allowedProxyPorts();
+  // In-flight decoded bodies share a budget. Each response reserves its
+  // streaming chunks plus the contiguous Buffer.concat copy; route.fulfill
+  // reserves one further copy while Playwright serializes it. Three times the
+  // per-response limit therefore covers the live JS copies of one maximum-size
+  // response; Chromium's own process memory is an OS/container budget.
+  const routeBudget = createByteBudget(ROUTE_BODY_LIMIT * 3);
   await active.route("**/*", async (route) => {
-    const url = route.request().url();
+    const request = route.request();
+    const url = request.url();
     if (!/^https?:/i.test(url)) return route.continue();
-    if (!(await isPublicRequestUrl(url))) return route.abort("blockedbyclient");
+    const method = String(request.method() || "GET").toUpperCase();
+    if (!ROUTE_ALLOWED_METHODS.has(method)) {
+      return route.abort("blockedbyclient");
+    }
+    let requestHeaders = {};
+    let requestBody = null;
+    try {
+      if (ROUTE_COOKIE_POLICY === "forward") {
+        // Full headers include Cookie and other network-stack headers that
+        // request.headers() omits.  The bridge holds them transiently and
+        // never logs them; strip mode below keeps them out of the Node layer.
+        requestHeaders =
+          typeof request.allHeaders === "function"
+            ? await request.allHeaders()
+            : request.headers();
+      } else {
+        requestHeaders = request.headers();
+        delete requestHeaders.cookie;
+      }
+      if (method !== "GET" && method !== "HEAD") {
+        // Avoid touching the body for GET/HEAD entirely: postDataBuffer()
+        // copies the request body out of the browser process.  Playwright has
+        // no streaming request-body API on a route, so reject a declared
+        // Content-Length before copying and then enforce the same cap on the
+        // returned Buffer.  The returned Buffer is reused, not copied again.
+        const declared = Number(requestHeaders["content-length"] || 0);
+        if (Number.isFinite(declared) && declared > ROUTE_REQUEST_LIMIT) {
+          return route.abort("blockedbyclient");
+        }
+        requestBody = request.postDataBuffer();
+        if (requestBody && requestBody.length > ROUTE_REQUEST_LIMIT) {
+          return route.abort("blockedbyclient");
+        }
+      }
+    } catch {
+      return route.abort("blockedbyclient");
+    }
     let fetched = null;
+    let fulfillReserved = 0;
     try {
       // Fetch with redirects not followed: the browser's follow-up is a new
       // request, so this handler checks the next hop too.  The helper pins
-      // the checked address, bounds headers/body/total time and enforces the
-      // decoded byte limit while streaming (never after a full buffer).
-      const request = route.request();
+      // the checked address, bounds headers/body/total time, enforces the
+      // decoded byte limit while streaming and shares the proxy's target-port,
+      // method, active-request and DNS policy.
       fetched = await boundedRouteFetch(url, {
-        method: request.method(),
-        headers: request.headers(),
-        body: request.postDataBuffer(),
+        method,
+        headers: requestHeaders,
+        body: requestBody,
         limit: ROUTE_BODY_LIMIT,
+        maxRequestBytes: ROUTE_REQUEST_LIMIT,
+        allowedPorts,
+        allowedMethods: ROUTE_ALLOWED_METHODS,
+        limiter: networkLimiter,
         budget: routeBudget,
       });
+      if (ROUTE_COOKIE_POLICY === "strip") {
+        // Drop Set-Cookie before fulfill so the opted-out policy does not
+        // write session state back through the Node route handler either.
+        const filtered = {};
+        for (const [key, value] of Object.entries(fetched.headers || {})) {
+          if (key.toLowerCase() === "set-cookie") continue;
+          filtered[key] = value;
+        }
+        fetched.headers = filtered;
+      }
+      if (fetched.body.length) {
+        if (!routeBudget.reserve(fetched.body.length)) {
+          throw new Error("route fulfillment byte budget is exhausted");
+        }
+        fulfillReserved = fetched.body.length;
+      }
       await route.fulfill({
         status: fetched.status,
         headers: fetched.headers,
@@ -201,6 +311,7 @@ async function installNetGuard(active) {
     } catch (error) {
       await route.abort("blockedbyclient");
     } finally {
+      if (fulfillReserved) routeBudget.release(fulfillReserved);
       if (fetched) fetched.release();
     }
   });
@@ -222,15 +333,49 @@ async function start() {
   if (startFailure) throw startFailure;
   if (context) return;
   const storageState = process.env.WEB_FORAGER_STORAGE_STATE || undefined;
+  const strict = strictIsolation();
+  const networkLimiter = createNetworkLimiter({
+    maxActive: ROUTE_MAX_ACTIVE === null ? DEFAULT_MAX_ACTIVE : ROUTE_MAX_ACTIVE,
+    dnsInflightMax:
+      ROUTE_DNS_INFLIGHT === null ? DEFAULT_DNS_INFLIGHT : ROUTE_DNS_INFLIGHT,
+  });
   let candidateContext = null;
   let candidateBrowser = null;
   let closeContextOnFailure = false;
   try {
+    if (ROUTE_BODY_LIMIT === null) {
+      throw new Error(
+        "WEB_FORAGER_BROWSER_MAX_BYTES must be a positive number of bytes",
+      );
+    }
+    if (ROUTE_REQUEST_LIMIT === null) {
+      throw new Error(
+        "WEB_FORAGER_BROWSER_MAX_REQUEST_BYTES must be a positive number of bytes",
+      );
+    }
+    if (ROUTE_ALLOWED_METHODS === null) {
+      throw new Error(
+        "WEB_FORAGER_BROWSER_ALLOW_METHODS must be a comma-separated list of " +
+          "known HTTP methods",
+      );
+    }
+    if (ROUTE_COOKIE_POLICY === null) {
+      throw new Error(
+        "WEB_FORAGER_BROWSER_COOKIE_POLICY must be forward or strip",
+      );
+    }
+    if (ROUTE_MAX_ACTIVE === null || ROUTE_DNS_INFLIGHT === null) {
+      throw new Error(
+        "WEB_FORAGER_BROWSER_MAX_ACTIVE and WEB_FORAGER_BROWSER_DNS_INFLIGHT " +
+          "must be positive integers",
+      );
+    }
     if (process.env.WEB_FORAGER_BROWSER_CDP) {
-      if (process.env.WEB_FORAGER_BROWSER_STRICT_ISOLATION === "1") {
+      if (strict) {
         throw new Error(
-          "CDP attach is disabled by WEB_FORAGER_BROWSER_STRICT_ISOLATION=1: " +
-            "an existing browser cannot be pinned or given launch flags",
+          "CDP attach is disabled by WEB_FORAGER_STRICT_ISOLATION=1 or " +
+            "WEB_FORAGER_BROWSER_STRICT_ISOLATION=1: an existing browser " +
+            "cannot be pinned or given launch flags",
         );
       }
       if (process.env.WEB_FORAGER_BROWSER_ALLOW_UNSAFE_CDP !== "1") {
@@ -260,6 +405,7 @@ async function start() {
           String(process.env.WEB_FORAGER_ALLOW_PRIVATE || "").trim() === "1",
         token: proxyToken,
         allowedPorts: allowedProxyPorts(),
+        limiter: networkLimiter,
       });
       const proxy = {
         server: `http://127.0.0.1:${proxyHandle.port}`,
@@ -276,11 +422,14 @@ async function start() {
         const profileExisted = fs.existsSync(profile);
         fs.mkdirSync(profile, { recursive: true, mode: 0o700 });
         if (!restrictPath(profile, { directory: true })) {
-          if (process.env.WEB_FORAGER_BROWSER_ALLOW_UNRESTRICTED_PROFILE !== "1") {
+          if (
+            strict ||
+            process.env.WEB_FORAGER_BROWSER_ALLOW_UNRESTRICTED_PROFILE !== "1"
+          ) {
             throw new Error(
               "could not restrict the browser profile permissions; set " +
                 "WEB_FORAGER_BROWSER_ALLOW_UNRESTRICTED_PROFILE=1 only on a " +
-                "volume that cannot carry a DACL",
+                "volume that cannot carry a DACL (ignored under strict isolation)",
             );
           }
           process.stderr.write(
@@ -290,14 +439,15 @@ async function start() {
         // A reused profile may still grant another local identity through an
         // explicit ACE that `icacls /grant:r` does not remove. Audit the whole
         // tree by default (the walk skips reparse points); strict isolation
-        // also audits a brand-new profile before it is launched.
-        if (
-          profileExisted ||
-          process.env.WEB_FORAGER_BROWSER_STRICT_ISOLATION === "1"
-        ) {
+        // also audits a brand-new profile before it is launched and overrides
+        // every unsafe-profile opt-out.
+        if (profileExisted || strict) {
           const foreign = auditProfileAcl(profile);
           if (foreign.length) {
-            if (process.env.WEB_FORAGER_BROWSER_ALLOW_UNSAFE_PROFILE === "1") {
+            if (
+              !strict &&
+              process.env.WEB_FORAGER_BROWSER_ALLOW_UNSAFE_PROFILE === "1"
+            ) {
               process.stderr.write(
                 "playwright-bridge: reusing a profile with another identity's ACLs\n",
               );
@@ -306,7 +456,7 @@ async function start() {
                 "the browser profile has ACLs for another identity: " +
                   foreign.slice(0, 3).join(", ") +
                   "; set WEB_FORAGER_BROWSER_ALLOW_UNSAFE_PROFILE=1 only if " +
-                  "you trust every identity listed",
+                  "you trust every identity listed (refused under strict isolation)",
               );
             }
           }
@@ -332,7 +482,7 @@ async function start() {
         });
       }
     }
-    await installNetGuard(candidateContext);
+    await installNetGuard(candidateContext, networkLimiter);
   } catch (error) {
     // Never publish a context whose guard did not install: a later RPC would
     // see `context` and skip the guard entirely.
@@ -641,4 +791,14 @@ if (require.main === module) {
   });
 }
 
-module.exports = { routeBodyAllowed, resolveRouteBodyLimit, ROUTE_BODY_LIMIT };
+module.exports = {
+  routeBodyAllowed,
+  resolveRouteBodyLimit,
+  resolvePositiveLimit,
+  ROUTE_BODY_LIMIT,
+  ROUTE_REQUEST_LIMIT,
+  ROUTE_ALLOWED_METHODS,
+  ROUTE_COOKIE_POLICY,
+  ROUTE_MAX_ACTIVE,
+  ROUTE_DNS_INFLIGHT,
+};

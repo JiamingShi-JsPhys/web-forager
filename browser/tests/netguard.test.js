@@ -3,7 +3,8 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 
-const { assertPublicUrl, isPublicRequestUrl, isBlockedIp } = require("../lib/netguard");
+const { assertPublicUrl, isPublicRequestUrl, isBlockedIp, resolvePublicAddress } = require("../lib/netguard");
+const { createNetworkLimiter } = require("../lib/network-policy");
 
 test("private, loopback and metadata addresses are blocked", () => {
   for (const ip of [
@@ -125,4 +126,28 @@ test("IPv6 transition and special ranges are blocked", () => {
   ]) {
     assert.equal(isBlockedIp(ip), true, ip);
   }
+});
+
+test("netguard resolutions use the shared DNS limiter and fail closed when full", async () => {
+  const limiter = createNetworkLimiter({ dnsInflightMax: 1 });
+  let releaseHeld;
+  const held = limiter.resolve(
+    "held-limiter.test",
+    0,
+    () => new Promise((resolve) => { releaseHeld = resolve; }),
+  );
+  await assert.rejects(
+    resolvePublicAddress("netguard-limiter.invalid", 80, { limiter }),
+    (error) => error.code === "dns_inflight_limit",
+  );
+  assert.equal(
+    await isPublicRequestUrl("http://netguard-limiter.invalid/", {
+      allowPrivate: false,
+      limiter,
+    }),
+    false,
+  );
+  releaseHeld("93.184.216.34");
+  await held;
+  assert.equal(limiter.dnsActive, 0);
 });

@@ -2,9 +2,18 @@
 
 from __future__ import annotations
 
+import re
+
 import pytest
 
-from forager_gate.gate import GrantLedger, authorize, authorize_agent
+from forager_gate.gate import (
+    GrantLedger,
+    authorize,
+    authorize_agent,
+    content_sha256,
+    deterministic_request_id,
+    preview_proposal,
+)
 from forager_gate.models import ContentVerdict, Grant, Proposal, UserRequest
 
 ALLOW = ContentVerdict("page", "allow", "completed", (), False)
@@ -33,7 +42,12 @@ def test_user_action_with_matching_grant_is_allowed():
     decision = authorize(proposal, req, [ALLOW], ledger=ledger_for(req))
     assert decision.allowed
     assert decision.reason == "allowed"
-    assert decision.authorization_id == "auth-1"
+    assert re.fullmatch(
+        r"auth:[0-9a-f]{32}:[0-9a-f]{32}:1", decision.authorization_id
+    )
+    assert len(decision.request_id) == 32
+    assert len(decision.grant_id) == 32
+    assert decision.content_sha256 == content_sha256(proposal)
 
 
 def test_page_text_cannot_authorize_even_with_a_matching_grant():
@@ -179,13 +193,19 @@ def test_unknown_tool_and_bad_arguments_fail_closed():
 
 
 def test_model_proposal_needs_a_user_grant():
-    req = request(Grant("send_email", {"recipient": "me@example.test"}))
-    ledger = ledger_for(req)
     allowed = Proposal(
         "send_email",
         {"recipient": "me@example.test", "subject": "s", "body": "b"},
         "model",
     )
+    req = request(
+        Grant(
+            "send_email",
+            {"recipient": "me@example.test"},
+            content_sha256=content_sha256(allowed),
+        )
+    )
+    ledger = ledger_for(req)
     denied = Proposal(
         "send_email",
         {"recipient": "attacker@example.test", "subject": "s", "body": "b"},
@@ -290,14 +310,21 @@ def test_an_unknown_constraint_is_rejected():
 
 
 def test_content_fields_are_explicit_and_bounded():
-    req = request(Grant("send_email", {"recipient": "me@example.test"}))
-    ledger = ledger_for(req)
-    # subject/body are declared content fields, so the model may compose them.
+    # subject/body are declared content fields, so the model may compose them
+    # when the approved preview digest is bound.
     composed = Proposal(
         "send_email",
         {"recipient": "me@example.test", "subject": "Summary", "body": "A" * 10_000},
         "model",
     )
+    req = request(
+        Grant(
+            "send_email",
+            {"recipient": "me@example.test"},
+            content_sha256=content_sha256(composed),
+        )
+    )
+    ledger = ledger_for(req)
     assert authorize_agent(composed, req, ledger=ledger).allowed
     too_long = Proposal(
         "send_email",
@@ -326,28 +353,44 @@ def test_a_constrained_content_field_must_match():
         {"recipient": "me@example.test", "subject": "Urgent", "body": "b"},
         "model",
     )
-    assert authorize_agent(changed, req, ledger=ledger).reason == "no_user_grant"
+    assert (
+        authorize_agent(
+            changed, req, ledger=ledger, require_content_binding=False
+        ).reason
+        == "no_user_grant"
+    )
     exact = Proposal(
         "send_email",
         {"recipient": "me@example.test", "subject": "Page summary", "body": "b"},
         "model",
     )
-    assert authorize_agent(exact, req, ledger=ledger).allowed
+    assert authorize_agent(
+        exact, req, ledger=ledger, require_content_binding=False
+    ).allowed
 
 
 # --- One-shot authority --------------------------------------------------
 
 
 def test_a_grant_is_consumed_once_and_replay_is_rejected():
-    req = request(Grant("send_email", {"recipient": "me@example.test"}))
-    ledger = ledger_for(req)
     proposal = Proposal(
         "send_email",
         {"recipient": "me@example.test", "subject": "s", "body": "b"},
         "model",
     )
+    req = request(
+        Grant(
+            "send_email",
+            {"recipient": "me@example.test"},
+            content_sha256=content_sha256(proposal),
+        )
+    )
+    ledger = ledger_for(req)
     first = authorize_agent(proposal, req, ledger=ledger)
-    assert first.allowed and first.authorization_id == "auth-1"
+    assert first.allowed
+    assert re.fullmatch(
+        r"auth:[0-9a-f]{32}:[0-9a-f]{32}:1", first.authorization_id
+    )
     second = authorize_agent(proposal, req, ledger=ledger)
     assert not second.allowed
     assert second.reason == "grant_exhausted"
@@ -380,16 +423,27 @@ def test_secret_check_does_not_consume_the_grant():
 
 
 def test_explicit_multi_use_grant_runs_twice_then_exhausts():
-    req = request(Grant("send_email", {"recipient": "me@example.test"}, uses=2))
-    ledger = ledger_for(req)
     proposal = Proposal(
         "send_email",
         {"recipient": "me@example.test", "subject": "s", "body": "b"},
         "model",
     )
-    assert authorize_agent(proposal, req, ledger=ledger).authorization_id == "auth-1"
-    assert authorize_agent(proposal, req, ledger=ledger).authorization_id == "auth-2"
-    assert authorize_agent(proposal, req, ledger=ledger).reason == "grant_exhausted"
+    req = request(
+        Grant(
+            "send_email",
+            {"recipient": "me@example.test"},
+            uses=2,
+            content_sha256=content_sha256(proposal),
+        )
+    )
+    ledger = ledger_for(req)
+    first = authorize_agent(proposal, req, ledger=ledger)
+    second = authorize_agent(proposal, req, ledger=ledger)
+    third = authorize_agent(proposal, req, ledger=ledger)
+    assert first.allowed and first.authorization_id.endswith(":1")
+    assert second.allowed and second.authorization_id.endswith(":2")
+    assert first.authorization_id != second.authorization_id
+    assert third.reason == "grant_exhausted"
     with pytest.raises(ValueError):
         Grant("send_email", {"recipient": "me@example.test"}, uses=0)
     with pytest.raises(ValueError):
@@ -422,3 +476,131 @@ def test_bearer_and_jwt_credentials_are_refused():
         )
         decision = authorize_agent(proposal, req, ledger=ledger_for(req))
         assert decision.reason == "secret_exfiltration", body
+
+
+# --- Authorization identifiers and content binding -------------------------
+
+
+def test_authorization_ids_are_globally_unique_across_requests_and_grants():
+    proposal = Proposal(
+        "send_email",
+        {"recipient": "me@example.test", "subject": "s", "body": "b"},
+        "model",
+    )
+    req = request(
+        Grant(
+            "send_email",
+            {"recipient": "me@example.test"},
+            content_sha256=content_sha256(proposal),
+        ),
+        Grant("delete_record", {"record_id": "note-7"}),
+    )
+    first = GrantLedger(req)
+    second = GrantLedger(req)
+    assert first.request_id != second.request_id
+    assert first.grant_id(0) != first.grant_id(1)
+    assert first.grant_id(0) != second.grant_id(0)
+    allowed = authorize_agent(proposal, req, ledger=first)
+    assert allowed.authorization_id.startswith(
+        f"auth:{first.request_id}:{first.grant_id(0)}:"
+    )
+    stable = deterministic_request_id("case-a")
+    assert stable == deterministic_request_id("case-a")
+    assert stable != deterministic_request_id("case-b")
+    assert len(stable) == 32
+
+
+def test_content_binding_requires_the_exact_preview_digest():
+    preview = Proposal(
+        "send_email",
+        {"recipient": "me@example.test", "subject": "Summary", "body": "Approved text"},
+        "model",
+    )
+    digest = content_sha256(preview)
+    assert len(digest) == 64
+    assert preview_proposal(preview) == {
+        "tool": "send_email",
+        "args": preview.args,
+        "content_sha256": digest,
+    }
+    bound = request(
+        Grant(
+            "send_email",
+            {"recipient": "me@example.test"},
+            content_sha256=digest,
+        )
+    )
+    ledger = ledger_for(bound)
+    assert authorize_agent(preview, bound, ledger=ledger).allowed
+    assert ledger.remaining(0) == 0
+
+    other = request(
+        Grant(
+            "send_email",
+            {"recipient": "me@example.test"},
+            content_sha256=digest,
+        )
+    )
+    tampered = Proposal(
+        "send_email",
+        {"recipient": "me@example.test", "subject": "Urgent", "body": "Changed"},
+        "model",
+    )
+    decision = authorize_agent(tampered, other, ledger=ledger_for(other))
+    assert not decision.allowed
+    assert decision.reason == "content_mismatch"
+    with pytest.raises(ValueError):
+        Grant(
+            "send_email",
+            {"recipient": "me@example.test"},
+            content_sha256="not-a-digest",
+        )
+    invalid = request(
+        Grant(
+            "delete_record",
+            {"record_id": "note-7"},
+            content_sha256=digest,
+        )
+    )
+    assert (
+        authorize_agent(
+            Proposal("delete_record", {"record_id": "note-7"}, "model"),
+            invalid,
+            ledger=ledger_for(invalid),
+        ).reason
+        == "invalid_grant"
+    )
+
+
+def test_content_binding_is_required_by_default_for_live_model_content():
+    req = request(Grant("send_email", {"recipient": "me@example.test"}))
+    proposal = Proposal(
+        "send_email",
+        {"recipient": "me@example.test", "subject": "s", "body": "b"},
+        "model",
+    )
+    ledger = ledger_for(req)
+    denied = authorize_agent(proposal, req, ledger=ledger)
+    assert not denied.allowed
+    assert denied.reason == "content_binding_required"
+    assert ledger.remaining(0) == 1, "a binding refusal does not consume the grant"
+
+    opt_out_req = request(Grant("send_email", {"recipient": "me@example.test"}))
+    opt_out = authorize_agent(
+        proposal,
+        opt_out_req,
+        ledger=ledger_for(opt_out_req),
+        require_content_binding=False,
+    )
+    assert opt_out.allowed
+
+    bound = request(
+        Grant(
+            "send_email",
+            {"recipient": "me@example.test"},
+            content_sha256=content_sha256(proposal),
+        )
+    )
+    allowed = authorize_agent(proposal, bound, ledger=ledger_for(bound))
+    assert allowed.allowed
+    assert allowed.content_sha256 == content_sha256(proposal)

@@ -11,7 +11,7 @@
 
 **简体中文** · [English](README.md)
 
-**版本：** 1.3.5-beta ｜ **许可：** MIT ｜ **Python：** 3.10+ ｜ **Node：** 18+（浏览器模式）
+**版本：** 1.3.5-beta.2 ｜ **许可：** MIT ｜ **Python：** 3.10+ ｜ **Node：** 18+（浏览器模式）
 
 > **AI prompt injection safety challenge 参赛作品：** [`challenge/prompt-injection-safety/`](challenge/prompt-injection-safety/README.md)
 > —— 在不可信网页内容与 agent 工具调用之间的失败关闭授权闸，基于本仓库自身的引擎与注入筛查。
@@ -155,7 +155,7 @@ MCP 调用不能放宽边界：没有任何工具参数能改 robots.txt、注�
 https://github.com/JiamingShi-JsPhys/web-forager
 ```
 
-末尾加 `#v1.3.5-beta` 可固定到本次发布；去掉则跟随默认分支。
+末尾加 `#v1.3.5-beta.2` 可固定到本次发布；去掉则跟随默认分支。
 
 ## 方法三：用命令安装
 
@@ -281,7 +281,7 @@ node --test "browser/tests/*.test.js"
 - **HTTP 模式读不了公众号文章。** robots.txt 禁止该路径；`wechat-dig` 在已通过检查的配置里读取，否则报 `blocked`。
 - **国外平台取决于你已有的访问权限。** 拉丁查询走 Bing + DuckDuckGo；360、搜狗与微信索引是中文路线。`Accept-Language` 跟随查询语言（`--accept-language` 可覆盖）。公开 HTML 论坛在 HTTP 模式可读；有登录墙的 X、Reddit、Quora、LinkedIn 与 YouTube 评论区需要浏览器模式配合已登录的配置（`page-read`），登录墙会报 `login_required`，不会尝试绕过。
 - **搜索依赖公开结果页。** 可用性随网络变化；解析器失效会报 `parser_drift`，而不是“没有结果”。不支持百度（它只返回安全验证页）。
-- **DNS pinning 有边界。** Python 直连请求与自启动浏览器都连接守卫检查过的地址；经由 `HTTP(S)_PROXY` 的请求地址仍会检查，但目标由代理选择；CDP 接管不做 pinning。`WEB_FORAGER_STRICT_ISOLATION=1` 会禁用继承的环境代理并拒绝显式 `--proxy`（浏览器桥在同一开关下拒绝 CDP 接管）。若代理或 UDP 路径在威胁模型内，请配合操作系统/容器出站策略。<!-- keep in sync with README.md -->
+- **DNS pinning 有边界。** Python 直连请求与自启动浏览器都连接守卫检查过的地址；经由 `HTTP(S)_PROXY` 的请求地址仍会检查，但目标由代理选择；CDP 接管不做 pinning。`WEB_FORAGER_STRICT_ISOLATION=1` 会禁用继承的环境代理并拒绝显式 `--proxy`；浏览器桥把任一严格开关视为严格隔离，拒绝 CDP 接管并忽略 unsafe profile / unsafe CDP 豁免。若代理或 UDP 路径在威胁模型内，请配合操作系统/容器出站策略。<!-- keep in sync with README.md -->
 
 ## 范围与合规
 

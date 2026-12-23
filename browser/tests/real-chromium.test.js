@@ -355,3 +355,335 @@ test(
     }
   },
 );
+
+function waitFor(predicate, timeoutMs = 8000) {
+  const deadline = Date.now() + timeoutMs;
+  return new Promise((resolve, reject) => {
+    const tick = () => {
+      try {
+        if (predicate()) {
+          resolve();
+          return;
+        }
+      } catch (error) {
+        reject(error);
+        return;
+      }
+      if (Date.now() >= deadline) {
+        reject(new Error("condition was not met before the deadline"));
+        return;
+      }
+      setTimeout(tick, 50);
+    };
+    tick();
+  });
+}
+
+test(
+  "the real bridge route fetch forwards cookies and follows redirects",
+  { skip: enabled ? false : "set WEB_FORAGER_REAL_BROWSER=1 and install Playwright" },
+  async () => {
+    let seenCookie = "";
+    let finalHits = 0;
+    const server = http.createServer((req, res) => {
+      if (req.url.startsWith("/login")) {
+        res.writeHead(200, {
+          "Content-Type": "text/html",
+          "Set-Cookie": "sid=route-cookie; Path=/; HttpOnly",
+        });
+        res.end('<html><body>login<img src="/cookie-check"></body></html>');
+        return;
+      }
+      if (req.url.startsWith("/cookie-check")) {
+        seenCookie = req.headers.cookie || "";
+        res.writeHead(200, { "Content-Type": "text/plain" });
+        res.end("ok");
+        return;
+      }
+      if (req.url.startsWith("/redirect")) {
+        res.writeHead(302, { Location: "/final" });
+        res.end();
+        return;
+      }
+      if (req.url.startsWith("/final")) {
+        finalHits += 1;
+        res.writeHead(200, { "Content-Type": "text/html" });
+        res.end("<html><body>final destination page</body></html>");
+        return;
+      }
+      res.writeHead(404);
+      res.end("missing");
+    });
+    const port = await listen(server);
+    const bridge = startBridge({
+      WEB_FORAGER_ALLOW_PRIVATE: "1",
+      WEB_FORAGER_BROWSER_ALLOWED_PORTS: String(port),
+    });
+    try {
+      const login = await bridge.request(
+        "goto",
+        { url: `http://127.0.0.1:${port}/login` },
+        60000,
+      );
+      assert.ok(login.result, JSON.stringify(login.error));
+      await waitFor(() => seenCookie.includes("sid=route-cookie"));
+      assert.match(seenCookie, /sid=route-cookie/);
+
+      const redirected = await bridge.request(
+        "goto",
+        { url: `http://127.0.0.1:${port}/redirect` },
+        60000,
+      );
+      assert.ok(redirected.result, JSON.stringify(redirected.error));
+      assert.match(redirected.result.url, /\/final$/);
+      assert.equal(finalHits, 1);
+    } finally {
+      await bridge.close();
+      server.close();
+    }
+  },
+);
+
+test(
+  "the real bridge enforces the target-port allowlist and method/upload caps",
+  { skip: enabled ? false : "set WEB_FORAGER_REAL_BROWSER=1 and install Playwright" },
+  async () => {
+    const received = [];
+    const server = http.createServer((req, res) => {
+      if (req.url.startsWith("/page")) {
+        res.writeHead(200, { "Content-Type": "text/html" });
+        res.end(
+          '<html><body><script>' +
+            "fetch('/api', { method: 'POST', body: 'small' }).catch(() => {});" +
+            "fetch('/api', { method: 'POST', body: 'x'.repeat(64) }).catch(() => {});" +
+            "</script></body></html>",
+        );
+        return;
+      }
+      if (req.url.startsWith("/api")) {
+        const chunks = [];
+        req.on("data", (chunk) => chunks.push(chunk));
+        req.on("end", () => {
+          received.push(Buffer.concat(chunks).toString());
+          res.writeHead(200, { "Content-Type": "text/plain" });
+          res.end("accepted");
+        });
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "text/html" });
+      res.end("<html><body>ok</body></html>");
+    });
+    const port = await listen(server);
+
+    const blocked = startBridge({
+      WEB_FORAGER_ALLOW_PRIVATE: "1",
+    });
+    try {
+      const refused = await blocked.request(
+        "goto",
+        { url: `http://127.0.0.1:${port}/page` },
+        60000,
+      );
+      assert.ok(refused.error || !refused.result, "non-allowed port is refused");
+      assert.equal(received.length, 0, "the non-allowed port was not contacted");
+    } finally {
+      await blocked.close();
+    }
+
+    const bridge = startBridge({
+      WEB_FORAGER_ALLOW_PRIVATE: "1",
+      WEB_FORAGER_BROWSER_ALLOWED_PORTS: String(port),
+      WEB_FORAGER_BROWSER_ALLOW_METHODS: "POST",
+      WEB_FORAGER_BROWSER_MAX_REQUEST_BYTES: "16",
+    });
+    try {
+      const page = await bridge.request(
+        "goto",
+        { url: `http://127.0.0.1:${port}/page` },
+        60000,
+      );
+      assert.ok(page.result, JSON.stringify(page.error));
+      await waitFor(() => received.length >= 1);
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      assert.deepEqual(received, ["small"], "small POST passes; oversized POST is refused");
+    } finally {
+      await bridge.close();
+      server.close();
+    }
+  },
+);
+
+test(
+  "global strict isolation refuses CDP even with the unsafe opt-in set",
+  { skip: enabled ? false : "set WEB_FORAGER_REAL_BROWSER=1 and install Playwright" },
+  async () => {
+    const bridge = startBridge({
+      WEB_FORAGER_STRICT_ISOLATION: "1",
+      WEB_FORAGER_BROWSER_ALLOW_UNSAFE_CDP: "1",
+      WEB_FORAGER_BROWSER_CDP: "http://127.0.0.1:9",
+    });
+    try {
+      const response = await bridge.request(
+        "goto",
+        { url: "https://example.org/" },
+        60000,
+      );
+      assert.ok(response.error, "strict isolation must refuse the start");
+      assert.match(String(response.error.message), /strict|CDP attach is disabled/i);
+    } finally {
+      await bridge.close();
+    }
+  },
+);
+
+test(
+  "the real bridge enforces the shared active request limit",
+  { skip: enabled ? false : "set WEB_FORAGER_REAL_BROWSER=1 and install Playwright" },
+  async () => {
+    let active = 0;
+    let maxActive = 0;
+    let hits = 0;
+    let releaseGate;
+    let notifyStarted;
+    const started = new Promise((resolve) => {
+      notifyStarted = resolve;
+    });
+    const gate = new Promise((resolve) => {
+      releaseGate = resolve;
+    });
+    const server = http.createServer(async (req, res) => {
+      if (req.url.startsWith("/page")) {
+        res.writeHead(200, { "Content-Type": "text/html" });
+        res.end(
+          "<html><body><script>" +
+            "Promise.all(Array.from({ length: 6 }, () => " +
+            "fetch('/slow').catch(() => null))).then(() => { document.title = 'done'; });" +
+            "</script></body></html>",
+        );
+        return;
+      }
+      if (req.url.startsWith("/slow")) {
+        hits += 1;
+        active += 1;
+        maxActive = Math.max(maxActive, active);
+        if (active >= 2) notifyStarted();
+        res.writeHead(200, { "Content-Type": "text/plain" });
+        res.write("x");
+        await gate;
+        active -= 1;
+        res.end("done");
+        return;
+      }
+      res.writeHead(404);
+      res.end("missing");
+    });
+    const port = await listen(server);
+    const bridge = startBridge({
+      WEB_FORAGER_ALLOW_PRIVATE: "1",
+      WEB_FORAGER_BROWSER_ALLOWED_PORTS: String(port),
+      WEB_FORAGER_BROWSER_MAX_ACTIVE: "2",
+    });
+    try {
+      const page = await bridge.request(
+        "goto",
+        { url: `http://127.0.0.1:${port}/page` },
+        60000,
+      );
+      assert.ok(page.result, JSON.stringify(page.error));
+      await started;
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      assert.ok(maxActive <= 2, `max concurrent ${maxActive}`);
+      assert.equal(hits, 2, "excess concurrent requests are refused");
+      releaseGate();
+      await bridge.request("snapshot", {}, 30000);
+    } finally {
+      releaseGate();
+      await bridge.close();
+      server.close();
+    }
+  },
+);
+
+test(
+  "the real bridge route fetch follows redirect statuses and preserves POST on 307/308",
+  { skip: enabled ? false : "set WEB_FORAGER_REAL_BROWSER=1 and install Playwright" },
+  async () => {
+    const postArrivals = [];
+    const server = http.createServer((req, res) => {
+      const redirect = req.url.match(/^\/r(301|302|303|307|308)$/);
+      if (redirect) {
+        res.writeHead(Number(redirect[1]), { Location: `/final-${redirect[1]}` });
+        res.end();
+        return;
+      }
+      if (/^\/final-/.test(req.url)) {
+        res.writeHead(200, { "Content-Type": "text/html" });
+        res.end(`<html><body>arrived ${req.url}</body></html>`);
+        return;
+      }
+      if (req.url === "/post307" || req.url === "/post308") {
+        res.writeHead(req.url === "/post307" ? 307 : 308, {
+          Location: "/submit-final",
+        });
+        res.end();
+        return;
+      }
+      if (req.url === "/post-page") {
+        res.writeHead(200, { "Content-Type": "text/html" });
+        res.end(
+          "<html><body><script>" +
+            "fetch('/post307', { method: 'POST', body: 'payload-307' }).catch(() => {});" +
+            "fetch('/post308', { method: 'POST', body: 'payload-308' }).catch(() => {});" +
+            "</script></body></html>",
+        );
+        return;
+      }
+      if (req.url.startsWith("/submit-final")) {
+        const chunks = [];
+        req.on("data", (chunk) => chunks.push(chunk));
+        req.on("end", () => {
+          postArrivals.push({
+            method: req.method,
+            body: Buffer.concat(chunks).toString(),
+          });
+          res.writeHead(200, { "Content-Type": "text/plain" });
+          res.end("ok");
+        });
+        return;
+      }
+      res.writeHead(404);
+      res.end("missing");
+    });
+    const port = await listen(server);
+    const bridge = startBridge({
+      WEB_FORAGER_ALLOW_PRIVATE: "1",
+      WEB_FORAGER_BROWSER_ALLOWED_PORTS: String(port),
+      WEB_FORAGER_BROWSER_ALLOW_METHODS: "POST",
+    });
+    try {
+      for (const status of ["301", "302", "303", "307", "308"]) {
+        const response = await bridge.request(
+          "goto",
+          { url: `http://127.0.0.1:${port}/r${status}` },
+          60000,
+        );
+        assert.ok(response.result, `${status}: ${JSON.stringify(response.error)}`);
+        assert.match(response.result.url, new RegExp(`/final-${status}$`));
+      }
+      const postPage = await bridge.request(
+        "goto",
+        { url: `http://127.0.0.1:${port}/post-page` },
+        60000,
+      );
+      assert.ok(postPage.result, JSON.stringify(postPage.error));
+      await waitFor(() => postArrivals.length >= 2);
+      assert.deepEqual(
+        postArrivals.map((item) => `${item.method}:${item.body}`).sort(),
+        ["POST:payload-307", "POST:payload-308"],
+      );
+    } finally {
+      await bridge.close();
+      server.close();
+    }
+  },
+);

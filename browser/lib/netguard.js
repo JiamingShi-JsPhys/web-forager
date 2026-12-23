@@ -12,6 +12,20 @@ const dns = require("node:dns").promises;
 const net = require("node:net");
 
 const { ActorError } = require("./errors");
+const {
+  DEFAULT_DNS_INFLIGHT,
+  DEFAULT_DNS_TIMEOUT_MS,
+  createNetworkLimiter,
+} = require("./network-policy");
+
+// Every netguard resolution shares this process-wide in-flight cap, even when
+// a caller does not pass the bridge's limiter (pre-navigation checks, robots).
+// Callers in the browser bridge pass the same limiter used by the pinning
+// proxy and route fetch so the DNS budget is unified across all paths.
+const DEFAULT_DNS_LIMITER = createNetworkLimiter({
+  dnsInflightMax: DEFAULT_DNS_INFLIGHT,
+  dnsTimeoutMs: DEFAULT_DNS_TIMEOUT_MS,
+});
 
 const V4_RANGES = [
   "0.0.0.0/8",
@@ -122,25 +136,34 @@ function isLocalName(host) {
   );
 }
 
-async function resolveHost(host) {
+async function resolveHost(host, options = {}) {
   const now = Date.now();
   const hit = dnsCache.get(host);
   if (hit && hit.until > now) return hit.addresses;
-  const addresses = [];
-  try {
-    for (const entry of await dns.lookup(host, { all: true })) addresses.push(entry.address);
-  } catch (error) {
-    // Fail closed and remember the failure briefly: a hostile page must not be
-    // able to force a fresh lookup for every request.
-    rememberDns(host, { addresses: null, until: now + DNS_NEGATIVE_TTL_MS });
-    return null;
-  }
-  if (!addresses.length) {
-    rememberDns(host, { addresses: null, until: now + DNS_NEGATIVE_TTL_MS });
-    return null;
-  }
-  rememberDns(host, { addresses, until: now + DNS_TTL_MS });
-  return addresses;
+  const lookup = async () => {
+    const addresses = [];
+    try {
+      for (const entry of await dns.lookup(host, { all: true })) {
+        addresses.push(entry.address);
+      }
+    } catch (error) {
+      // Fail closed and remember the failure briefly: a hostile page must not
+      // be able to force a fresh lookup for every request.
+      rememberDns(host, { addresses: null, until: Date.now() + DNS_NEGATIVE_TTL_MS });
+      return null;
+    }
+    if (!addresses.length) {
+      rememberDns(host, { addresses: null, until: Date.now() + DNS_NEGATIVE_TTL_MS });
+      return null;
+    }
+    rememberDns(host, { addresses, until: Date.now() + DNS_TTL_MS });
+    return addresses;
+  };
+  const limiter = options.limiter || DEFAULT_DNS_LIMITER;
+  return await limiter.resolve(host, 0, lookup, {
+    timeoutMs: options.timeoutMs || DEFAULT_DNS_TIMEOUT_MS,
+    isClosed: options.isClosed,
+  });
 }
 
 function allowPrivate() {
@@ -164,7 +187,15 @@ async function isPublicRequestUrl(rawUrl, options = {}) {
   if (!host) return false;
   if (isLocalName(host)) return false;
   if (net.isIP(host)) return !isBlockedIp(host);
-  const addresses = await resolveHost(host);
+  let addresses;
+  try {
+    addresses = await resolveHost(host, {
+      limiter: options.limiter,
+      timeoutMs: options.timeoutMs,
+    });
+  } catch (error) {
+    return false;
+  }
   if (!addresses) return false;
   return !addresses.some((address) => isBlockedIp(address));
 }
@@ -184,7 +215,11 @@ async function resolvePublicAddress(host, port = 443, options = {}) {
   if (allow) return name;
   if (isLocalName(name)) return null;
   if (net.isIP(name)) return isBlockedIp(name) ? null : name;
-  const addresses = await resolveHost(name);
+  const addresses = await resolveHost(name, {
+    limiter: options.limiter,
+    timeoutMs: options.timeoutMs,
+    isClosed: options.isClosed,
+  });
   if (!addresses) return null;
   for (const address of addresses) {
     if (isBlockedIp(address)) return null;
@@ -208,7 +243,13 @@ async function assertPublicUrl(rawUrl, options = {}) {  let parsed;
   }
   const allow = options.allowPrivate === undefined ? allowPrivate() : Boolean(options.allowPrivate);
   if (allow) return;
-  if (!(await isPublicRequestUrl(rawUrl, { allowPrivate: false }))) {
+  if (
+    !(await isPublicRequestUrl(rawUrl, {
+      allowPrivate: false,
+      limiter: options.limiter,
+      timeoutMs: options.timeoutMs,
+    }))
+  ) {
     throw new ActorError(
       "unsafe_url",
       `refusing ${parsed.hostname}: loopback, private, link-local and metadata addresses are blocked`,

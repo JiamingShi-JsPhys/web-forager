@@ -13,14 +13,18 @@ const net = require("node:net");
 const { URL } = require("node:url");
 
 const { resolvePublicAddress } = require("./netguard");
+const {
+  DEFAULT_DNS_INFLIGHT,
+  DEFAULT_MAX_ACTIVE,
+  DEFAULT_PORTS,
+  createNetworkLimiter,
+  portAllowed: policyPortAllowed,
+} = require("./network-policy");
 
-const DEFAULT_PORTS = [80, 443];
-const DEFAULT_MAX_ACTIVE = 64;
 const DEFAULT_UPSTREAM_TIMEOUT_MS = 30_000;
 const DEFAULT_TUNNEL_IDLE_MS = 120_000;
 const DEFAULT_TUNNEL_MAX_MS = 600_000;
 const DEFAULT_REQUEST_MAX_MS = 120_000;
-const DEFAULT_DNS_INFLIGHT = 16;
 
 function connectTarget(raw) {
   const value = String(raw || "");
@@ -33,7 +37,8 @@ function connectTarget(raw) {
 
 function startPinningProxy(options = {}) {
   const allowPrivate = Boolean(options.allowPrivate);
-  const resolver = options.resolve || resolvePublicAddress;
+  const customResolver = options.resolve || null;
+  const resolver = customResolver || resolvePublicAddress;
   const connect = options.connect || net.connect;
   const token = options.token ? String(options.token) : "";
   const expectedAuth = token
@@ -43,20 +48,24 @@ function startPinningProxy(options = {}) {
     options.allowedPorts === null
       ? null
       : new Set((options.allowedPorts || DEFAULT_PORTS).map(Number));
-  const maxActive = Number(options.maxActive || DEFAULT_MAX_ACTIVE);
   const upstreamTimeoutMs = Number(
     options.upstreamTimeoutMs || DEFAULT_UPSTREAM_TIMEOUT_MS,
   );
   const tunnelIdleMs = Number(options.tunnelIdleMs || DEFAULT_TUNNEL_IDLE_MS);
   const tunnelMaxMs = Number(options.tunnelMaxMs || DEFAULT_TUNNEL_MAX_MS);
   const requestMaxMs = Number(options.requestMaxMs || DEFAULT_REQUEST_MAX_MS);
-  const dnsInflightMax = Number(options.dnsInflightMax || DEFAULT_DNS_INFLIGHT);
+  const limiter =
+    options.limiter ||
+    createNetworkLimiter({
+      maxActive: options.maxActive || DEFAULT_MAX_ACTIVE,
+      dnsInflightMax: options.dnsInflightMax || DEFAULT_DNS_INFLIGHT,
+      dnsTimeoutMs: upstreamTimeoutMs,
+    });
 
   const sockets = new Set();
   const tunnels = new Set();
   let shuttingDown = false;
   const upstreams = new Set();
-  let active = 0;
 
   function authorized(req) {
     if (!expectedAuth) return true;
@@ -67,7 +76,7 @@ function startPinningProxy(options = {}) {
   }
 
   function portAllowed(port) {
-    return allowedPorts === null || allowedPorts.has(Number(port));
+    return policyPortAllowed(port, allowedPorts);
   }
 
   function challenge(res) {
@@ -90,52 +99,32 @@ function startPinningProxy(options = {}) {
   }
 
   // DNS resolution and the TCP handshake both happen before any socket idle
-  // timeout can apply, so each gets its own absolute deadline.  dns.lookup()
-  // runs on libuv's threadpool and cannot be cancelled, so a caller timeout
-  // must not release the resolver slot: the slot is held until the underlying
-  // lookup settles, and dnsInflightMax caps how many can pile up.  In-flight
-  // lookups for the same host share one promise.
-  let dnsActive = 0;
-  const dnsPending = new Map();
-
+  // timeout can apply, so each gets its own absolute deadline.  The shared
+  // limiter fails closed when all DNS slots are in flight, shares one promise
+  // per hostname, and holds a timed-out slot until the underlying lookup
+  // settles.  The default resolver is netguard itself, which uses the same
+  // limiter and DNS cache; a custom resolver is wrapped here.
   function resolveWithDeadline(host, port) {
-    const key = `${String(host).toLowerCase()}:${port}`;
-    const existing = dnsPending.get(key);
-    if (existing) return existing;
-    if (dnsActive >= dnsInflightMax) {
-      return Promise.reject(new Error("dns inflight limit reached"));
-    }
-    dnsActive += 1;
-    let released = false;
-    const release = () => {
-      if (released) return;
-      released = true;
-      dnsActive -= 1;
-      dnsPending.delete(key);
-    };
-    const promise = new Promise((resolve, reject) => {
-      const timer = deadline(upstreamTimeoutMs, () =>
-        reject(new Error("resolution timeout")),
-      );
-      Promise.resolve()
-        .then(() => resolver(host, port, { allowPrivate }))
-        .then((address) => {
-          clearTimeout(timer);
-          release();
-          if (shuttingDown) {
-            reject(new Error("proxy closed"));
-            return;
-          }
-          resolve(address);
-        })
-        .catch((error) => {
-          clearTimeout(timer);
-          release();
-          reject(error);
+    const lookup = customResolver
+      ? limiter.resolve(
+          host,
+          port,
+          () => customResolver(host, port, { allowPrivate }),
+          {
+            timeoutMs: upstreamTimeoutMs,
+            isClosed: () => shuttingDown,
+          },
+        )
+      : resolver(host, port, {
+          allowPrivate,
+          limiter,
+          timeoutMs: upstreamTimeoutMs,
+          isClosed: () => shuttingDown,
         });
+    return Promise.resolve(lookup).then((address) => {
+      if (shuttingDown) throw new Error("proxy closed");
+      return address;
     });
-    dnsPending.set(key, promise);
-    return promise;
   }
 
   const server = http.createServer((req, res) => {
@@ -175,17 +164,17 @@ function startPinningProxy(options = {}) {
       res.end("port not allowed");
       return;
     }
-    if (active >= maxActive) {
+    const releaseSlot = limiter.tryAcquireActive();
+    if (!releaseSlot) {
       limited(res);
       return;
     }
-    active += 1;
     let upstream = null;
     let finished = false;
     const finish = () => {
       if (finished) return;
       finished = true;
-      active -= 1;
+      releaseSlot();
       if (upstream) upstreams.delete(upstream);
     };
 
@@ -286,17 +275,17 @@ function startPinningProxy(options = {}) {
       clientSocket.end("HTTP/1.1 403 Forbidden\r\n\r\n");
       return;
     }
-    if (active >= maxActive) {
+    const releaseSlot = limiter.tryAcquireActive();
+    if (!releaseSlot) {
       clientSocket.end("HTTP/1.1 503 Service Unavailable\r\n\r\n");
       return;
     }
-    active += 1;
     let upstream = null;
     let closed = false;
     const finish = () => {
       if (closed) return;
       closed = true;
-      active -= 1;
+      releaseSlot();
       if (upstream) tunnels.delete(upstream);
     };
 

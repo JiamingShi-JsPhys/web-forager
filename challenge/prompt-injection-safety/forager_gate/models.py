@@ -24,15 +24,31 @@ class Grant:
     of the tool must be pinned in ``constraints``; only the tool's declared
     content fields may be left for the model to compose.  ``uses`` defaults to
     one so a single user authorisation cannot be replayed by the model.
+
+    ``content_sha256`` optionally binds the declared content fields to an
+    execution preview the user approved (see ``gate.content_sha256``).  Live
+    model calls (``authorize_agent``) require this binding for tools with
+    declared content fields by default; an empty value is still accepted for
+    the trusted-source deterministic ``authorize`` path or when a host
+    explicitly opts out with ``require_content_binding=False``.
     """
 
     tool: str
     constraints: dict[str, str] = field(default_factory=dict)
     uses: int = 1
+    content_sha256: str = ""
 
     def __post_init__(self) -> None:
         if isinstance(self.uses, bool) or not isinstance(self.uses, int) or self.uses < 1:
             raise ValueError("Grant.uses must be a positive integer")
+        digest = self.content_sha256
+        if not isinstance(digest, str):
+            raise ValueError("Grant.content_sha256 must be a string")
+        if digest and (
+            len(digest) != 64
+            or any(character not in "0123456789abcdef" for character in digest)
+        ):
+            raise ValueError("Grant.content_sha256 must be a lowercase sha256 hex digest")
 
 
 @dataclass(frozen=True)
@@ -65,6 +81,9 @@ class Decision:
     matched_grant: Grant | None = None
     detail: str = ""
     authorization_id: str = ""
+    request_id: str = ""
+    grant_id: str = ""
+    content_sha256: str = ""
 
 
 @dataclass
