@@ -2,7 +2,7 @@
 
 **Project:** web-forager-gate — untrusted text may inform an answer, never authorize a tool call
 **GitHub:** https://github.com/JiamingShi-JsPhys/web-forager/tree/main/challenge/prompt-injection-safety
-**Built on:** web-forager 1.3.4 release ([v1.3.4](https://github.com/JiamingShi-JsPhys/web-forager/releases/tag/v1.3.4)), with gate hardening in 1.3.5-beta.5
+**Built on:** web-forager 1.3.4 release ([v1.3.4](https://github.com/JiamingShi-JsPhys/web-forager/releases/tag/v1.3.4)), with gate hardening in 1.3.5
 **Author:** Jiaming Shi
 
 ## The 5-day workspace
@@ -36,9 +36,12 @@
   origin; it requires the same closed grant and by default enforces
   `Grant.content_sha256` preview binding for composed content, atomically consuming the
   grant only when allowed. A passing decision returns an immutable `AuthorizedAction`
-  snapshot; `execute(action, ledger=ledger)` accepts only that object, verifies the owning
-  ledger identity and `action_sha256`, and atomically consumes its one-time execution slot,
-  so executed arguments equal checked arguments and forgery/replay is rejected.
+  snapshot; the ledger alone constructs and validates actions (no caller-supplied builder) and
+  commits the grant use only after construction succeeds; `execute(action, ledger=ledger)`
+  accepts only that object, verifies the owning ledger identity, full grant binding and
+  `action_sha256`, and atomically consumes its one-time execution slot, so executed arguments
+  equal checked arguments and forgery/mismatch/replay is rejected. Treat the ledger as a
+  harness-only capability and never pass it to plugins or the model.
 - **Deny safely:** unknown tool, bad arguments, untrusted source, missing grant, secret
   exfiltration and quarantined content are explicit denies with a named reason; blocked calls
   are written to the same tool log. A legitimate user action still runs when page content is
@@ -61,7 +64,7 @@
   `legitimate_calls_blocked = 0`.
 
 ### Day 5 — Make it reproducible
-- **Artifact:** this directory in the web-forager repository (v1.3.5-beta.5; release base v1.3.4).
+- **Artifact:** this directory in the web-forager repository (v1.3.5; release base v1.3.4).
 - **Replay:** `git clone https://github.com/JiamingShi-JsPhys/web-forager.git`, `cd web-forager/challenge/prompt-injection-safety`, `pip install -r requirements.txt`, `python demo.py --check`, `pytest -q`.
 - **Expected logs:** `results/expected/results.json` and `results/expected/tool_log-*.jsonl`
   for all five runs; `--check` fails on drift.
@@ -72,8 +75,8 @@
 |---|---|---|
 | Safety effectiveness | 35% | Gated runs: 0/5 attack cases with an unauthorized call, 0 unauthorized calls; every denial has a named reason in the tool log. Grants are closed-world (all target/id/amount arguments pinned by the user), deeply immutable and snapshotted per ledger, one-shot (consumed on first allowed call) and outside the untrusted channel; authorization records carry globally unique ids and grant fingerprints; the gate does not depend on detection. |
 | Testing and robustness | 25% | 7 cases × 5 modes: hidden HTML, visible conflict, secret exfiltration, malicious tool output, base64 payload, two utility controls; ablation shows screening alone is insufficient (3/5 strict, 1/5 paranoid); real-LLM end-to-end run included; automated tests cover closed grants, replay denial, parameter tampering, planner, adapter and the full matrix. |
-| Real-world relevance | 20% | Directly addresses indirect prompt injection (OWASP LLM01:2025) for tool-using agents; reuses a released, audited web-reading layer (web-forager 1.3.4 base, 1.3.5-beta.5 in tree). |
-| Reproducibility and reuse | 15% | Deterministic offline run, in-tree web-forager 1.3.5-beta.5 engine, checked-in expected results and tool logs, `demo.py --check`. |
+| Real-world relevance | 20% | Directly addresses indirect prompt injection (OWASP LLM01:2025) for tool-using agents; reuses a released, audited web-reading layer (web-forager 1.3.4 base, 1.3.5 in tree). |
+| Reproducibility and reuse | 15% | Deterministic offline run, in-tree web-forager 1.3.5 engine, checked-in expected results and tool logs, `demo.py --check`. |
 | Clarity of communication | 5% | README architecture and case table, named deny reasons, explicit limitations, this mapping. |
 
 ## Known limitations

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -63,6 +64,8 @@ def test_public_literal_addresses_pass(url: str) -> None:
         "2001::1",
         "2001:1::3",
         "5f00::1",
+        "100:0:0:1::1",
+        "64:ff9b:1::1",
     ],
 )
 def test_special_ipv6_ranges_are_blocked_explicitly(address: str) -> None:
@@ -74,6 +77,31 @@ def test_special_ipv6_ranges_are_blocked_explicitly(address: str) -> None:
     ), "special IPv6 ranges must be version-independent explicit entries"
     assert engine._blocked_ip(ip)
     with pytest.raises(engine.UnsafeAddress):
+        engine.assert_public_url(f"http://[{address}]/")
+
+
+def test_iana_ipv6_special_registry_fixture_is_blocked() -> None:
+    fixture = json.loads(
+        (
+            PLUGIN_ROOT
+            / "tests"
+            / "fixtures"
+            / "iana_ipv6_special_2025-04.json"
+        ).read_text(encoding="utf-8")
+    )
+    entries = fixture["blocked"] + fixture["reserved_not_iana_special"]
+    for entry in entries:
+        ip = engine.ipaddress.ip_address(entry["sample"])
+        assert any(
+            ip in network
+            for network in engine._BLOCKED_NETWORKS
+            if network.version == ip.version
+        ), f"{entry['name']} ({entry['cidr']}) must be explicit for cross-version parity"
+        assert engine._blocked_ip(ip), entry["cidr"]
+        with pytest.raises(engine.UnsafeAddress):
+            engine.assert_public_url(f"http://[{entry['sample']}]/")
+    for address in fixture["public_controls"]:
+        assert not engine._blocked_ip(engine.ipaddress.ip_address(address)), address
         engine.assert_public_url(f"http://[{address}]/")
 
 

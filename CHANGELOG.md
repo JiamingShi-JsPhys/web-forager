@@ -1,5 +1,55 @@
 # Changelog
 
+## 1.3.5 — 2026-12-24
+
+Stable release of the 1.3.5 line. The beta notes below record every step; this
+is the summary of what 1.3.5 delivers.
+
+### Network isolation and rendering
+
+- **Strict isolation is fail-closed across both runtimes.** `WEB_FORAGER_STRICT_ISOLATION=1` conflicts with `allow_private`/`WEB_FORAGER_ALLOW_PRIVATE` are rejected instead of disabling DNS pinning, including the render proxy, bridge and CLIs. Browser and Python explicit IPv6 special-range tables now agree across Python 3.10.14, 3.10.15 and 3.12: `2001::/23`, `2002::/16`, `3fff::/20`, `4000::/3`, NAT64, `100::/64` and IANA Dummy IPv6 Prefix `100:0:0:1::/64`; Browser compares 128-bit prefixes numerically.
+- **One shared browser egress policy.** The pinning proxy and route-fetch share port allowlisting (80/443 default), active-request and DNS in-flight limits, fail-closed invalid-port handling and DNS diagnostics. Python rendering and the proxy also enforce GET/HEAD by default plus `WEB_FORAGER_BROWSER_ALLOW_METHODS` / `WEB_FORAGER_BROWSER_MAX_REQUEST_BYTES` (1 MiB default, declared and streaming checks); Playwright's pre-bridge buffering and Chromium native memory remain documented OS/container boundaries.
+- **Python and Browser DNS pinning remain checked end to end.** Python direct HTTP pins every checked address per hop through urllib3 1.26–2.6; launched Chromium and Python Playwright rendering use the authenticated local pinning proxy. External proxies, unsafe CDP and WebRTC UDP are documented non-isolated boundaries requiring OS/container egress policy.
+
+### Authorization gate and content boundary
+
+- **The prompt-injection challenge gate is execution-bound.** Grants are closed-world, deeply immutable and snapshotted per `GrantLedger`; `Proposal.args` and `AuthorizedAction` are frozen; the ledger alone constructs and validates actions (private issuance, no caller-supplied builder) and commits grant uses transactionally after construction/validation. `execute(action, ledger=ledger)` verifies ledger identity, full grant binding, `action_sha256` and one-time execution, rejecting forgery, mismatch and replay. Live model content is preview-bound (`Grant.content_sha256`) by default with explicit `require_content_binding=False` host opt-out.
+- **The content screen remains fail-closed by policy.** The 268-entry corpus scores 268/268; `paranoid` delivers no malicious body (0/220) and is the MCP default; CLI defaults to `mark` for a human reader. Secret exfiltration and protected values are screened in the gate, and hidden/visual boundaries are documented in `SECURITY_AUDIT.md`.
+
+### Measured
+
+- Python: 729 collected, 726 passed, 3 skipped (CI covers 3.10.14, 3.10.15 and 3.12).
+- Browser offline: 202 tests, 190 passed, 12 skipped; real Chromium (Playwright 1.65.0 / Chromium 1254): 11 passed, 1 skipped (`openssl` absent).
+- Challenge: 53 passed; `python demo.py --check` matches regenerated expected results and tool logs.
+- `npm pack --dry-run`: 97 files; unpacked tarball binary scan had no local paths or credential patterns.
+
+### Residual
+
+- Chromium native/renderer/IPC memory and Playwright request-body buffering are outside the bridge's JS budget; high-assurance deployments need OS/container memory limits.
+- External proxies choose the target IP, and unsafe CDP / WebRTC UDP need independent OS/container egress policy.
+- DNS worker pools are hard-bounded but non-cancellable; saturated pools fail closed until the resolver settles.
+- CSS `color: var()`, cross-origin CSS, images without OCR, PDF Form XObjects, screenshots and novel paraphrases remain text-screen boundaries.
+- The challenge gate is a sandboxed demonstration; production connectors need their own data-permission, approval and idempotency policies.
+
+## 1.3.5-beta.6 — 2026-12-24
+
+Strict-audit follow-up to 1.3.5-beta.5: Browser `100:0:0:1::/64` (IANA Dummy
+IPv6 Prefix) coverage, ledger-controlled action issuance, and transactional
+grant consumption.
+
+### Fixed
+
+- **Browser IPv6 guard now blocks IANA `100:0:0:1::/64` (Dummy IPv6 Prefix).** Python's explicit block list also adds `100:0:0:1::/64`, `64:ff9b:1::/48` and `::/128` so classification does not depend on Python patch-version `is_reserved` behaviour. A versioned fixture (`tests/fixtures/iana_ipv6_special_2025-04.json`) drives both Python and Browser tests: every listed special/reserved sample is refused by `isBlockedIp`/`resolvePublicAddress`/`isPublicRequestUrl`/`assertPublicUrl` (Python: explicit membership, `_blocked_ip` and `assert_public_url`), with public IPv6 controls still allowed.
+- **`GrantLedger` is the only action issuance boundary.** Removed the public `issue_action(index, build_callback)` and `try_consume()`. The private `_issue_action()` accepts no builder: under the ledger lock it re-checks the immutable grant, schema, constraints, content binding and digests, constructs `AuthorizedAction` itself and validates the exact action against the grant before registering it. `consume_execution()` / `execute()` additionally re-validate the registered action's complete grant binding, rejecting mismatch as well as forged identity and replay. Ledger objects remain harness-only capabilities and must not be exposed to plugins or models.
+- **Grant consumption is transactional.** The grant counters are decremented and the action registered only after construction and validation succeed under the lock; a construction/validation failure leaves the grant use untouched, and concurrent callers cannot both consume the last use. This corrects the beta.5 release note: beta.5 decremented before calling its builder.
+- **Docs and tests:** challenge README/THREAT_MODEL/SUBMISSION, `SECURITY_AUDIT.md` and version metadata updated; challenge expected results/tool logs regenerated.
+
+### Measured
+
+- Python: 729 collected, 726 passed, 3 skipped.
+- Browser offline: 202 tests, 190 passed, 12 skipped; real Chromium (Playwright 1.65.0 / Chromium 1254): 11 passed, 1 skipped (`openssl` absent).
+- Challenge: 53 passed; `python demo.py --check` matches the regenerated expected results and tool logs.
+
 ## 1.3.5-beta.5 — 2026-12-24
 
 ECC-review follow-up to 1.3.5-beta.4: execution-bound authorized actions,
@@ -7,7 +57,7 @@ complete IPv6 special-range parity, and Python render method/upload policy.
 
 ### Fixed
 
-- **`AuthorizedAction` execution is bound to its issuing `GrantLedger`.** `execute(action, ledger=ledger)` requires the exact action object registered by the ledger and consumes its execution slot atomically, rejecting recomputed-digest forgery and replay. `execute_unchecked` is now the private baseline-only `_execute_unchecked` helper used by naive/screened ablations. The gate snapshots `Proposal.args` once at the start of authorization and builds the action before consuming the grant, closing the concurrent attribute-rebind race.
+- **`AuthorizedAction` execution is bound to its issuing `GrantLedger`.** `execute(action, ledger=ledger)` requires the exact action object registered by the ledger and consumes its execution slot atomically, rejecting recomputed-digest forgery and replay. `execute_unchecked` is now the private baseline-only `_execute_unchecked` helper used by naive/screened ablations. The gate snapshots `Proposal.args` once at the start of authorization, closing the concurrent attribute-rebind race (beta.5 still decremented the grant before calling its builder; corrected in 1.3.5-beta.6).
 - **Python/Browser IPv6 special-range parity.** Added explicit `2001::/23`, `3fff::/20` and `4000::/3` to Python's block list; Browser netguard now compares 128-bit IPv6 prefixes instead of textual regexes so canonical compression (e.g. `2001::1`) cannot bypass `2001::/23`, and blocks `3fff::/20` and `4000::/3` as well. Added cross-path tests; Python 3.10.14/3.10.15 CI remains green.
 - **Python render path applies the browser method/upload policy.** The render route guard now defaults to GET/HEAD and caps uploads via `WEB_FORAGER_BROWSER_MAX_REQUEST_BYTES` (1 MiB default), rejecting disallowed methods and oversized declared/actual bodies; `pinning-proxy.js` HTTP forwarding enforces the same allowlist/cap as defense in depth (405/413 before upstream completion). Invalid method/limit configuration fails closed.
 - **Serialization boundaries documented and tested.** Frozen `MappingProxyType`/tuple values are converted by `proposal_to_dict()`, `decision_to_dict()`, `preview_proposal()` and tool-log helpers; tests assert those outputs are JSON-serialisable.

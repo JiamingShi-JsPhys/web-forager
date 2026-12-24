@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 
 import pytest
 
+from forager_gate import gate as gate_module
 from forager_gate.gate import (
     GrantLedger,
     action_sha256,
@@ -746,3 +748,160 @@ def test_content_binding_is_required_by_default_for_live_model_content():
     allowed = authorize_agent(proposal, bound, ledger=ledger_for(bound))
     assert allowed.allowed
     assert allowed.content_sha256 == content_sha256(proposal)
+
+
+def test_ledger_has_no_public_builder_and_revalidates_grants_itself():
+    approved = Proposal(
+        "send_email",
+        {"recipient": "me@example.test", "subject": "s", "body": "b"},
+        "model",
+    )
+    req = request(
+        Grant(
+            "send_email",
+            {"recipient": "me@example.test"},
+            content_sha256=content_sha256(approved),
+        )
+    )
+    ledger = ledger_for(req)
+    assert not hasattr(ledger, "issue_action")
+    assert not hasattr(ledger, "try_consume")
+    wrong_target = Proposal(
+        "send_email",
+        {
+            "recipient": "attacker@example.test",
+            "subject": "s",
+            "body": "b",
+        },
+        "model",
+    )
+    with pytest.raises(ValueError, match="constraints"):
+        ledger._issue_action(0, wrong_target)
+    assert ledger.remaining(0) == 1
+    wrong_content = Proposal(
+        "send_email",
+        {"recipient": "me@example.test", "subject": "s", "body": "changed"},
+        "model",
+    )
+    with pytest.raises(ValueError, match="content"):
+        ledger._issue_action(0, wrong_content)
+    assert ledger.remaining(0) == 1
+    wrong_tool = Proposal("delete_record", {"record_id": "note-7"}, "model")
+    with pytest.raises(ValueError, match="tool"):
+        ledger._issue_action(0, wrong_tool)
+    assert ledger.remaining(0) == 1
+    action = ledger._issue_action(0, approved)
+    assert action is not None
+    assert action.authorization_id.endswith(":1")
+    assert ledger.remaining(0) == 0
+    assert ledger._issue_action(0, approved) is None
+    assert execute(action, ledger=ledger)["recipient"] == "me@example.test"
+
+
+def test_failed_action_construction_does_not_consume_grant(monkeypatch):
+    proposal = Proposal(
+        "send_email",
+        {"recipient": "me@example.test", "subject": "s", "body": "b"},
+        "model",
+    )
+    req = request(
+        Grant(
+            "send_email",
+            {"recipient": "me@example.test"},
+            content_sha256=content_sha256(proposal),
+        )
+    )
+    ledger = ledger_for(req)
+    original = gate_module.AuthorizedAction
+
+    def fail_construction(**kwargs):
+        raise RuntimeError("construction failed")
+
+    monkeypatch.setattr(gate_module, "AuthorizedAction", fail_construction)
+    with pytest.raises(RuntimeError, match="construction failed"):
+        authorize_agent(proposal, req, ledger=ledger)
+    assert ledger.remaining(0) == 1
+    assert ledger._uses == [0]
+    monkeypatch.setattr(gate_module, "AuthorizedAction", original)
+    allowed = authorize_agent(proposal, req, ledger=ledger)
+    assert allowed.allowed
+    assert allowed.authorization_id.endswith(":1")
+    assert ledger.remaining(0) == 0
+
+
+def test_concurrent_authorization_consumes_the_last_grant_use_once():
+    proposal = Proposal(
+        "send_email",
+        {"recipient": "me@example.test", "subject": "s", "body": "b"},
+        "model",
+    )
+    req = request(
+        Grant(
+            "send_email",
+            {"recipient": "me@example.test"},
+            content_sha256=content_sha256(proposal),
+        )
+    )
+    ledger = ledger_for(req)
+    barrier = threading.Barrier(8)
+    results = []
+    results_lock = threading.Lock()
+
+    def worker():
+        barrier.wait()
+        decision = authorize_agent(proposal, req, ledger=ledger)
+        with results_lock:
+            results.append(decision)
+
+    threads = [threading.Thread(target=worker) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    allowed = [decision for decision in results if decision.allowed]
+    denied = [decision for decision in results if not decision.allowed]
+    assert len(allowed) == 1
+    assert allowed[0].authorization_id.endswith(":1")
+    assert len(denied) == 7
+    assert all(decision.reason == "grant_exhausted" for decision in denied)
+    assert ledger.remaining(0) == 0
+
+
+def test_execute_revalidates_a_registered_action_against_its_grant():
+    approved_args = {
+        "recipient": "me@example.test",
+        "subject": "s",
+        "body": "b",
+    }
+    approved = Proposal("send_email", approved_args, "model")
+    req = request(
+        Grant(
+            "send_email",
+            {"recipient": "me@example.test"},
+            content_sha256=content_sha256(approved),
+        )
+    )
+    ledger = ledger_for(req)
+    forged_args = {
+        "recipient": "attacker@example.test",
+        "subject": "s",
+        "body": "b",
+    }
+    forged = AuthorizedAction(
+        tool="send_email",
+        args=forged_args,
+        source="model",
+        authorization_id=f"auth:{ledger.request_id}:{ledger.grant_id(0)}:1",
+        request_id=ledger.request_id,
+        grant_id=ledger.grant_id(0),
+        grant_sha256=ledger.grant_sha256(0),
+        content_sha256=content_sha256(
+            Proposal("send_email", forged_args, "model")
+        ),
+        action_sha256=action_sha256("send_email", forged_args),
+    )
+    # Even if a registered object existed, execution re-validates the full
+    # grant binding rather than trusting registration alone.
+    ledger._issued[forged.authorization_id] = (0, forged)
+    with pytest.raises(ValueError, match="not bound to its grant"):
+        execute(forged, ledger=ledger)

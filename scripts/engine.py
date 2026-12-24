@@ -58,7 +58,7 @@ from bs4.element import NavigableString, Tag
 
 from . import delivery, untrusted
 
-__version__ = "1.3.5-beta.5"
+__version__ = "1.3.5"
 
 DEFAULT_USER_AGENT = (
     f"WebForager/{__version__} (Information Gathering; "
@@ -522,9 +522,12 @@ _BLOCKED_NETWORKS = tuple(
         "203.0.113.0/24",
         "240.0.0.0/4",
         "255.255.255.255/32",
+        "::/128",
         "::1/128",
         "64:ff9b::/96",
+        "64:ff9b:1::/48",
         "100::/64",
+        "100:0:0:1::/64",
         "2001::/23",
         "2001:20::/28",
         "2001:db8::/32",

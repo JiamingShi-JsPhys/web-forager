@@ -2,6 +2,8 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
 
 const {
   assertPublicUrl,
@@ -136,12 +138,45 @@ test("IPv6 transition and special ranges are blocked", () => {
     "3fff::1", // documentation (3fff::/20)
     "5f00::1", // reserved 4000::/3
     "100::1", // discard-only
+    "100:0:0:1::1", // dummy IPv6 prefix 100:0:0:1::/64
     "64:ff9b::7f00:1", // NAT64
+    "64:ff9b:1::1", // local-use NAT64
   ]) {
     assert.equal(isBlockedIp(ip), true, ip);
   }
   for (const ip of ["2001:4860:4860::8888", "2606:4700:4700::1111"]) {
     assert.equal(isBlockedIp(ip), false, ip);
+  }
+});
+
+test("IANA IPv6 special registry fixture is blocked on every Browser path", async () => {
+  const fixture = JSON.parse(
+    fs.readFileSync(
+      path.join(__dirname, "..", "..", "tests", "fixtures", "iana_ipv6_special_2025-04.json"),
+      "utf8",
+    ),
+  );
+  const entries = [...fixture.blocked, ...fixture.reserved_not_iana_special];
+  for (const entry of entries) {
+    assert.equal(isBlockedIp(entry.sample), true, `${entry.cidr} ${entry.name}`);
+    assert.equal(
+      await resolvePublicAddress(entry.sample, 443, { allowPrivate: false }),
+      null,
+      entry.cidr,
+    );
+    assert.equal(
+      await isPublicRequestUrl(`http://[${entry.sample}]/`, { allowPrivate: false }),
+      false,
+      entry.cidr,
+    );
+    await assert.rejects(
+      () => assertPublicUrl(`http://[${entry.sample}]/`, { allowPrivate: false }),
+      (error) => error.code === "unsafe_url",
+      entry.cidr,
+    );
+  }
+  for (const address of fixture.public_controls) {
+    assert.equal(isBlockedIp(address), false, address);
   }
 });
 

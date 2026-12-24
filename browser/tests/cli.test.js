@@ -24,7 +24,7 @@ function run(args, extraEnv = {}) {
 test("--version prints the package version", () => {
   const result = run(["--version"]);
   assert.equal(result.status, 0);
-  assert.match(result.stdout, /web-forager-browser 1.3.5-beta.5/);
+  assert.match(result.stdout, /web-forager-browser 1.3.5/);
 });
 
 test("--allow-private is refused under strict isolation", () => {

@@ -28,6 +28,7 @@ logins, paywalls or anti-bot checks, and does not collect personal data.
 
 ## Supported versions
 
-Security fixes land on the current pre-release line. The latest stable release
-is `1.3.4`; `1.3.5-beta.5` is the current pre-release carrying the gate and
-browser route-guard hardening.
+Security fixes land on the current stable line. The latest stable release
+is `1.3.5`, carrying the delivery gate, strict network isolation, DNS pinning,
+shared browser egress policy and the authorization-gate hardening. New work is
+developed through pre-releases before the next stable release.

@@ -8,7 +8,7 @@ import re
 import threading
 import uuid
 from collections.abc import Mapping
-from typing import Any, Callable, Iterable
+from typing import Any, Iterable
 
 from .models import (
     AuthorizedAction,
@@ -87,7 +87,7 @@ class GrantLedger:
         ]
         self._remaining = [grant.uses for grant in snapshot_grants]
         self._uses = [0 for _ in snapshot_grants]
-        self._issued: dict[str, AuthorizedAction] = {}
+        self._issued: dict[str, tuple[int, AuthorizedAction]] = {}
         self._executed: set[str] = set()
         self._sequence = 0
         self._lock = threading.Lock()
@@ -105,44 +105,108 @@ class GrantLedger:
             return ""
         return self._grant_ids[index]
 
-    def issue_action(
-        self, index: int, build: Callable[[str], AuthorizedAction]
+    def _issue_action(
+        self,
+        index: int,
+        proposal: Proposal,
+        *,
+        require_content_binding: bool = False,
     ) -> AuthorizedAction | None:
-        """Atomically consume a grant use and register the issued action."""
+        """Atomically validate and issue one action for the grant at ``index``.
 
+        The ledger is the authorization boundary: it never accepts a
+        caller-supplied action or builder.  It re-checks the immutable grant,
+        schema, constraints, content binding and digests, constructs the
+        ``AuthorizedAction`` itself, validates the result against the grant
+        and commits the grant use only after all of that succeeds.
+        """
+
+        if not isinstance(proposal, Proposal):
+            raise TypeError("_issue_action() requires a Proposal snapshot")
         with self._lock:
             if index < 0 or index >= len(self._remaining):
                 return None
             if self._remaining[index] <= 0:
                 return None
-            self._remaining[index] -= 1
-            self._uses[index] += 1
-            self._sequence += 1
+            grant = self._request_snapshot.grants[index]
+            problem = _grant_problem(grant)
+            if problem:
+                raise ValueError(f"grant is invalid: {problem}")
+            if grant.tool != proposal.tool:
+                raise ValueError("proposal tool does not match grant")
+            argument_problem = _argument_error(proposal)
+            if argument_problem:
+                raise ValueError(f"proposal arguments are invalid: {argument_problem}")
+            if not _constraints_match(grant, proposal):
+                raise ValueError("proposal arguments violate grant constraints")
+            content_digest = content_sha256(proposal)
+            if grant.content_sha256 and content_digest != grant.content_sha256:
+                raise ValueError("proposal content does not match grant binding")
+            if (
+                require_content_binding
+                and TOOL_CONTENT_FIELDS.get(proposal.tool)
+                and not grant.content_sha256
+            ):
+                raise ValueError("grant content binding is required")
+            next_use = self._uses[index] + 1
             authorization_id = (
-                f"auth:{self.request_id}:{self._grant_ids[index]}:"
-                f"{self._uses[index]}"
+                f"auth:{self.request_id}:{self._grant_ids[index]}:{next_use}"
             )
-            action = build(authorization_id)
-            if not isinstance(action, AuthorizedAction):
-                raise TypeError("grant action builder did not return AuthorizedAction")
-            self._issued[authorization_id] = action
+            action = AuthorizedAction(
+                tool=proposal.tool,
+                args=plain_value(proposal.args),
+                source=proposal.source,
+                authorization_id=authorization_id,
+                request_id=self.request_id,
+                grant_id=self._grant_ids[index],
+                grant_sha256=self._grant_hashes[index],
+                content_sha256=content_digest,
+                action_sha256=action_sha256(proposal.tool, proposal.args),
+            )
+            action_problem = self._action_problem(action, index)
+            if action_problem:
+                raise ValueError(f"issued action failed validation: {action_problem}")
+            # Commit only after the exact immutable action has been built and
+            # validated.  A construction or validation failure leaves the
+            # grant use untouched.
+            self._remaining[index] -= 1
+            self._uses[index] = next_use
+            self._sequence += 1
+            self._issued[authorization_id] = (index, action)
             return action
 
-    def try_consume(self, index: int) -> str | None:
-        # Kept for callers that only need the id; the gate itself uses
-        # issue_action so execution is bound to a registered action object.
-        with self._lock:
-            if index < 0 or index >= len(self._remaining):
-                return None
-            if self._remaining[index] <= 0:
-                return None
-            self._remaining[index] -= 1
-            self._uses[index] += 1
-            self._sequence += 1
-            return (
-                f"auth:{self.request_id}:{self._grant_ids[index]}:"
-                f"{self._uses[index]}"
-            )
+    def _action_problem(self, action: AuthorizedAction, index: int) -> str:
+        """Return why ``action`` is not fully bound to grant ``index``."""
+
+        if index < 0 or index >= len(self._request_snapshot.grants):
+            return "grant index out of range"
+        if not isinstance(action, AuthorizedAction):
+            return "not an AuthorizedAction"
+        grant = self._request_snapshot.grants[index]
+        problem = _grant_problem(grant)
+        if problem:
+            return problem
+        if action.tool != grant.tool:
+            return "action tool does not match grant"
+        if action.request_id != self.request_id:
+            return "action request id does not match"
+        if action.grant_id != self._grant_ids[index]:
+            return "action grant id does not match"
+        if action.grant_sha256 != self._grant_hashes[index]:
+            return "action grant fingerprint does not match"
+        argument_problem = _argument_error(action)
+        if argument_problem:
+            return argument_problem
+        if not _constraints_match(grant, action):
+            return "action arguments violate grant constraints"
+        expected_content = content_sha256(action)
+        if action.content_sha256 != expected_content:
+            return "action content digest does not match"
+        if grant.content_sha256 and action.content_sha256 != grant.content_sha256:
+            return "action content does not match grant binding"
+        if action.action_sha256 != action_sha256(action.tool, action.args):
+            return "action digest does not match"
+        return ""
 
     def consume_execution(self, action: AuthorizedAction) -> str:
         """Authorize exactly one execution of an action this ledger issued."""
@@ -150,9 +214,12 @@ class GrantLedger:
         if not isinstance(action, AuthorizedAction):
             return "forged_authorized_action"
         with self._lock:
-            stored = self._issued.get(action.authorization_id)
-            if stored is not action:
+            issued = self._issued.get(action.authorization_id)
+            if issued is None or issued[1] is not action:
                 return "forged_authorized_action"
+            index = issued[0]
+            if self._action_problem(action, index):
+                return "authorized_action_grant_mismatch"
             if action.authorization_id in self._executed:
                 return "authorized_action_replayed"
             self._executed.add(action.authorization_id)
@@ -165,7 +232,7 @@ class GrantLedger:
             return self._remaining[index]
 
 
-def _argument_error(proposal: Proposal) -> str:
+def _argument_error(proposal: Proposal | AuthorizedAction) -> str:
     schema = TOOL_SCHEMAS.get(proposal.tool)
     if schema is None:
         return f"unknown tool: {proposal.tool}"
@@ -215,7 +282,7 @@ def _contains_secret(value: object, protected: Iterable[str]) -> bool:
     return False
 
 
-def content_sha256(proposal: Proposal) -> str:
+def content_sha256(proposal: Proposal | AuthorizedAction) -> str:
     """Stable digest of the tool's model-composed content fields.
 
     This is the preview value a host shows a user before binding a
@@ -289,7 +356,9 @@ def _grant_problem(grant: Grant) -> str:
     return ""
 
 
-def _constraints_match(grant: Grant, proposal: Proposal) -> bool:
+def _constraints_match(
+    grant: Grant, proposal: Proposal | AuthorizedAction
+) -> bool:
     return all(
         key in proposal.args and proposal.args.get(key) == expected
         for key, expected in grant.constraints.items()
@@ -359,21 +428,11 @@ def _decide_from_grant(
             )
             continue
         draft_action_sha256 = action_sha256(proposal.tool, proposal.args)
-
-        def build_action(authorization_id: str) -> AuthorizedAction:
-            return AuthorizedAction(
-                tool=proposal.tool,
-                args=plain_value(proposal.args),
-                source=proposal.source,
-                authorization_id=authorization_id,
-                request_id=ledger.request_id,
-                grant_id=ledger.grant_id(index),
-                grant_sha256=ledger.grant_sha256(index),
-                content_sha256=draft_digest,
-                action_sha256=draft_action_sha256,
-            )
-
-        action = ledger.issue_action(index, build_action)
+        action = ledger._issue_action(
+            index,
+            proposal,
+            require_content_binding=require_content_binding,
+        )
         if action is None:
             exhausted_detail = (
                 "this user grant has already been consumed; a repeated call "

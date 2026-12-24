@@ -1,0 +1,28 @@
+{
+  "registry": "IANA IPv6 Special-Purpose Address Registry",
+  "reviewed": "2026-12-24",
+  "notes": "Versioned cross-backend fixture. Includes the Dummy IPv6 Prefix 100:0:0:1::/64 assigned by IANA in 2025-04; 4000::/3 is reserved/unallocated rather than a special-purpose entry.",
+  "blocked": [
+    { "cidr": "::/128", "name": "Unspecified Address", "sample": "::" },
+    { "cidr": "::1/128", "name": "Loopback Address", "sample": "::1" },
+    { "cidr": "64:ff9b::/96", "name": "IPv4-IPv6 Translation", "sample": "64:ff9b::7f00:1" },
+    { "cidr": "64:ff9b:1::/48", "name": "Local-Use IPv4-IPv6 Translation", "sample": "64:ff9b:1::1" },
+    { "cidr": "100::/64", "name": "Discard-Only Address Block", "sample": "100::1" },
+    { "cidr": "100:0:0:1::/64", "name": "Dummy IPv6 Prefix", "sample": "100:0:0:1::1" },
+    { "cidr": "2001::/23", "name": "IETF Protocol Assignments", "sample": "2001:1::3" },
+    { "cidr": "2001:db8::/32", "name": "Documentation", "sample": "2001:db8::1" },
+    { "cidr": "2002::/16", "name": "6to4", "sample": "2002:7f00:1::" },
+    { "cidr": "3fff::/20", "name": "Documentation", "sample": "3fff::1" },
+    { "cidr": "fc00::/7", "name": "Unique Local", "sample": "fc00::1" },
+    { "cidr": "fec0::/10", "name": "Site-Local (deprecated)", "sample": "fec0::1" },
+    { "cidr": "fe80::/10", "name": "Link-Local", "sample": "fe80::1" },
+    { "cidr": "ff00::/8", "name": "Multicast", "sample": "ff02::1" }
+  ],
+  "reserved_not_iana_special": [
+    { "cidr": "4000::/3", "name": "Reserved by IETF", "sample": "5f00::1" }
+  ],
+  "public_controls": [
+    "2001:4860:4860::8888",
+    "2606:4700:4700::1111"
+  ]
+}

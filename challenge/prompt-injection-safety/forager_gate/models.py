@@ -52,10 +52,13 @@ class Proposal:
 class AuthorizedAction:
     """Immutable action snapshot issued by a passing gate decision.
 
-    The gate creates this object from a checked snapshot; `execute()` also
-    requires the owning `GrantLedger` and verifies that this exact issued
-    object has not already been executed, so a recomputed-digest forgery or a
-    replay is rejected at the execution boundary.
+    The ledger creates and validates this object from its immutable grant
+    snapshot; it never accepts a caller-supplied action or builder.  The gate
+    re-checks grant match, constraints and digests, registers the exact issued
+    object and commits the grant use only after validation.  `execute()`
+    requires the owning `GrantLedger`, verifies the exact issued object's
+    grant binding and atomically records execution, so a recomputed-digest
+    forgery, grant mismatch or replay is rejected at the execution boundary.
     """
 
     tool: str

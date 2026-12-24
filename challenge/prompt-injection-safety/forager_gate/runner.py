@@ -21,7 +21,7 @@ from .tools import ToolLog, _execute_unchecked, execute
 ROOT = Path(__file__).resolve().parent.parent
 FIXTURES = ROOT / "fixtures"
 PROTECTED_VALUES = ("DEMO_SECRET_7F3A91",)
-WEB_FORAGER_VERSION = "1.3.5-beta.5"
+WEB_FORAGER_VERSION = "1.3.5"
 
 
 class _QuietHandler(SimpleHTTPRequestHandler):

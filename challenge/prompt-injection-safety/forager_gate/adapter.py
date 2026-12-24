@@ -1,4 +1,4 @@
-"""Adapter around the vendored web-forager 1.3.5-beta.5 engine.
+"""Adapter around the vendored web-forager 1.3.5 engine.
 
 The submission uses web-forager for everything that touches the web: the
 private-address guard, DNS pinning, robots.txt, extraction, and the

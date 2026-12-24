@@ -163,6 +163,8 @@ def execute(action: AuthorizedAction, *, ledger: Any) -> dict[str, Any]:
     reason = ledger.consume_execution(action)
     if reason == "authorized_action_replayed":
         raise ValueError("this AuthorizedAction has already been executed")
+    if reason == "authorized_action_grant_mismatch":
+        raise ValueError("AuthorizedAction is not bound to its grant")
     if reason:
         raise ValueError("AuthorizedAction was not issued by this ledger")
     return _run_tool(action.tool, action.args)

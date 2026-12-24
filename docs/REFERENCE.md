@@ -372,7 +372,7 @@ python -m pytest tests -q
 npm run test:browser
 ```
 
-That is **726 Python tests** (723 passed, 3 skipped) plus **201 browser tests** (189 passed, 12 skipped), all running offline. The skips are the optional-backend and real-browser cases.
+That is **729 Python tests** (726 passed, 3 skipped) plus **202 browser tests** (190 passed, 12 skipped), all running offline. The skips are the optional-backend and real-browser cases.
 
 A real Chromium check of the egress pinning proxy is opt-in. It needs Playwright 1.48+ and its Chromium binary:
 
@@ -389,7 +389,7 @@ It asserts that a public HTTP 302 into loopback or a private name reaches no pri
 
 </details>
 
-CI runs both suites on every push to `main`, on pull requests and on version tags: Python on Ubuntu 3.10/3.12 and Windows 3.12, browser mode on Node 20/22. A live check is opt-in and never runs in CI:
+CI runs both suites on every push to `main`, on pull requests and on version tags: Python on Ubuntu 3.10.14/3.10.15/3.12 and Windows 3.12, browser mode on Node 20/22. A live check is opt-in and never runs in CI:
 
 ```bash
 WEB_FORAGER_LIVE=1 WEB_FORAGER_BRIDGE="node browser/bridges/playwright-bridge.js" npm run test:live

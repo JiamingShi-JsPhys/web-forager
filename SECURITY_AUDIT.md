@@ -1,7 +1,7 @@
-# Security audit — 1.3.5-beta.5
+# Security audit — 1.3.5
 
 **Date:** 2026-12-24
-**Baseline:** the `1.3.4` tree (carrying the `1.3.3` stable-release
+**Baseline:** the `1.3.5` tree (carrying the `1.3.4` stable-release
 review — delivery completeness, CSS/PDF coverage, DNS guard, error and
 session paths), the `1.3.5-beta` follow-up (closed one-shot authorization
 grant, streaming browser route limit, strict-isolation proxy policy,
@@ -17,7 +17,9 @@ Proposal/AuthorizedAction execution snapshots and DNS pool diagnostics, and
 the `1.3.5-beta.5` ECC follow-up: ledger-bound AuthorizedAction execution
 (forgery/replay rejection), one-shot proposal snapshotting, 128-bit IPv6
 special-range parity (including `2001::/23`, `3fff::/20`, `4000::/3`) and
-Python-render/proxy method/upload enforcement.
+Python-render/proxy method/upload enforcement, and the `1.3.5-beta.6`
+strict-audit follow-up: Browser `100:0:0:1::/64` Dummy IPv6 Prefix parity,
+private ledger-controlled action issuance and transactional grant consumption.
 **Scope:** every delivery path in the repository — HTTP fetch, the Python and
 Node MCP servers, browser playbooks, PDF, DOCX, XLSX, EPUB, RSS/Atom, the
 scholarly APIs and Bilibili — and the in-tree `challenge/prompt-injection-safety`
@@ -32,7 +34,10 @@ support it.
 
 | Finding | Implementation | Pinned by |
 |---|---|---|
-| `AuthorizedAction` could be forged with a self-consistent recomputed digest, replayed after one-shot authorization, and the public `execute_unchecked()` bypassed the gate; validation/snapshot race could rebind `proposal.args` | `GrantLedger.issue_action()` registers the exact issued action; `execute(action, ledger=ledger)` verifies the owning ledger identity and atomically records execution, rejecting forged/replayed actions; `execute_unchecked` is now baseline-only `_execute_unchecked`; `authorize*` snapshots `Proposal.args` once before validation and action construction consumes the grant only after building the snapshot | `challenge/prompt-injection-safety/tests/test_gate.py::test_authorization_ids_are_globally_unique_across_requests_and_grants`, `::test_content_binding_requires_the_exact_preview_digest`, `challenge/prompt-injection-safety/tests/test_llm_agent.py::test_a_replayed_model_call_is_denied_by_the_one_shot_ledger` |
+| IANA `100:0:0:1::/64` (Dummy IPv6 Prefix, assigned 2025-04) was blocked on Python via `is_reserved` but not by Browser `netguard`; Python/Browser explicit tables had other version-dependent gaps (`64:ff9b:1::/48`, `::/128`) | Browser adds `inIpv6Prefix(ip, "100:0:0:1::", 64)`; Python `_BLOCKED_NETWORKS` adds `100:0:0:1::/64`, `64:ff9b:1::/48` and `::/128`; a versioned IANA fixture drives Python and Browser tests across `isBlockedIp`/`resolvePublicAddress`/`isPublicRequestUrl`/`assertPublicUrl` with public controls | `tests/test_netguard.py::test_iana_ipv6_special_registry_fixture_is_blocked`, `browser/tests/netguard.test.js::IANA IPv6 special registry fixture is blocked on every Browser path` |
+| `GrantLedger.issue_action()` was a public registration API accepting a caller-supplied builder, so same-process code holding a ledger reference could register an action that did not match the immutable grant | Public `issue_action()` and `try_consume()` removed; private `_issue_action()` takes no builder and, under the lock, re-checks grant/schema/constraints/content binding, constructs `AuthorizedAction` and validates its full grant binding (`_action_problem`) before registering; `consume_execution()`/`execute()` re-validate the registered action against its grant; docs state the ledger is a harness-only capability | `challenge/prompt-injection-safety/tests/test_gate.py::test_ledger_has_no_public_builder_and_revalidates_grants_itself`, `::test_execute_revalidates_a_registered_action_against_its_grant` |
+| Grants were consumed before action construction (beta.5 release note claimed the reverse); a builder failure or concurrent callers could lose/consume the last use | `_issue_action()` holds the ledger lock, builds and validates the full action before committing counters/registration; construction failure rolls back naturally; concurrency test with 8 threads and one use proves exactly one succeeds and seven get `grant_exhausted` | `challenge/prompt-injection-safety/tests/test_gate.py::test_failed_action_construction_does_not_consume_grant`, `::test_concurrent_authorization_consumes_the_last_grant_use_once` |
+| `AuthorizedAction` could be forged with a self-consistent recomputed digest, replayed after one-shot authorization, and the public `execute_unchecked()` bypassed the gate; validation/snapshot race could rebind `proposal.args` | `GrantLedger` registers the exact issued action; `execute(action, ledger=ledger)` verifies the owning ledger identity, full grant binding and atomically records execution, rejecting forged/replayed actions; `execute_unchecked` is now baseline-only `_execute_unchecked`; `authorize*` snapshots `Proposal.args` once before validation and action construction commits the grant only after building the snapshot | `challenge/prompt-injection-safety/tests/test_gate.py::test_authorization_ids_are_globally_unique_across_requests_and_grants`, `::test_content_binding_requires_the_exact_preview_digest`, `challenge/prompt-injection-safety/tests/test_llm_agent.py::test_a_replayed_model_call_is_denied_by_the_one_shot_ledger` |
 | IPv6 special-range parity gaps: Python lacked explicit `3fff::/20` and `4000::/3`; Browser regexes missed canonically compressed `2001::1` and lacked `3fff::/20` / `4000::/3` | Python explicit list adds `2001::/23`, `3fff::/20`, `4000::/3`; Browser `netguard` compares 128-bit prefixes via numeric expansion and blocks the same ranges plus NAT64 forms; tests cover canonical compression and public controls on both backends | `tests/test_netguard.py::test_special_ipv6_ranges_are_blocked_explicitly`, `browser/tests/netguard.test.js::IPv6 transition and special ranges are blocked` |
 | Python render path and proxy HTTP forwarding allowed arbitrary methods and unbounded bodies, bypassing the browser GET/HEAD + 1 MiB policy | Python render route guard and `pinning-proxy.js` enforce the shared method allowlist (`WEB_FORAGER_BROWSER_ALLOW_METHODS`, default GET/HEAD) and `WEB_FORAGER_BROWSER_MAX_REQUEST_BYTES` (1 MiB default, declared and streaming checks; 405/413); invalid render config fails closed; tests cover helper/guard and proxy enforcement | `tests/test_render_policy.py`, `browser/tests/pinning-proxy.test.js::read-only proxy refuses disallowed methods and oversized uploads` |
 | Python explicit IPv6 block list omitted 6to4 `2002::/16`, relying on `ipaddress.is_private` which differs on Python 3.10.14 vs 3.10.15 | `2002::/16` added to `_BLOCKED_NETWORKS` (independent of stdlib classification); tests assert explicit membership, `_blocked_ip`, URL refusal and IPv4-embedded 6to4 samples; CI runs Python 3.10.14 and 3.10.15 | `tests/test_netguard.py::test_6to4_addresses_are_blocked_explicitly`, `.github/workflows/ci.yml` |
@@ -197,6 +202,12 @@ These are known and documented; they are not silent.
 - **WebRTC is best-effort.** Launched browsers use
   `--force-webrtc-ip-handling-policy=disable_non_proxied_udp`, but full UDP
   isolation needs an OS/container egress policy.
+- **IPv6 special-purpose blocking is a reviewed snapshot, not a live registry
+  feed.** Code and `tests/fixtures/iana_ipv6_special_2025-04.json` pin the
+  reviewed IANA entries, including Dummy IPv6 Prefix `100:0:0:1::/64`; the
+  whole `2001::/23` block is intentionally conservative (a few `/128` exception
+  addresses are globally reachable) and `4000::/3` reserved space is blocked.
+  Re-review the fixture when IANA updates the registry.
 - **Windows ACLs** are applied recursively with `icacls /inheritance:r
   /grant:r` for the profile, and as an exact single-trustee DACL (inheritance
   off) for storage state and each screenshot. A profile whose ACL cannot be
@@ -211,8 +222,10 @@ These are known and documented; they are not silent.
   per `GrantLedger`, and consumed once; `Proposal.args` is frozen and a
   passing decision returns an immutable `AuthorizedAction` snapshot that is the
   only input accepted by `execute(action, ledger=ledger)` (ledger identity,
-  `action_sha256` and one-time execution slot verified), while the tools still
-  only append to a local log. A live model's call origin cannot be
+  full grant binding, `action_sha256` and one-time execution slot verified).
+  The ledger is the only issuance boundary and accepts no caller-supplied
+  action or builder; expose the ledger only to trusted harness code, never to
+  plugins or the model. The tools still only append to a local log. A live model's call origin cannot be
   observed by `authorize_agent()`: an injected action that matches a real closed
   grant can run only if a tool with composed content also matches its
   preview-bound `Grant.content_sha256`; unbound live composed content returns
@@ -345,10 +358,10 @@ has no row, so the table cannot drift from the code.
 ## Verification
 
 ```bash
-python -m pytest                      # 726 collected: 723 passed, 3 skipped
-node --test "browser/tests/*.test.js" # 201 tests: 189 passed, 12 skipped without Playwright
+python -m pytest                      # 729 collected: 726 passed, 3 skipped
+node --test "browser/tests/*.test.js" # 202 tests: 190 passed, 12 skipped without Playwright
 python run.py --action eval-injection --gates off,mark,strict,paranoid
-(cd challenge/prompt-injection-safety && python demo.py --check && pytest -q tests)  # 49 passed
+(cd challenge/prompt-injection-safety && python demo.py --check && pytest -q tests)  # 53 passed
 ```
 
 The full browser run includes occasional timing jitter in the

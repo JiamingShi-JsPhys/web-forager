@@ -147,6 +147,7 @@ function isBlockedIpv6(raw) {
   if (inIpv6Prefix(ip, "3fff::", 20)) return true; // documentation
   if (inIpv6Prefix(ip, "4000::", 3)) return true; // reserved / unallocated
   if (inIpv6Prefix(ip, "100::", 64)) return true; // discard-only
+  if (inIpv6Prefix(ip, "100:0:0:1::", 64)) return true; // dummy IPv6 prefix (IANA, 2025-04)
   if (inIpv6Prefix(ip, "fc00::", 7)) return true;
   if (inIpv6Prefix(ip, "fec0::", 10)) return true; // site-local
   if (inIpv6Prefix(ip, "fe80::", 10)) return true;

@@ -30,7 +30,7 @@ read, a missed payload becomes an unauthorized action.
 
 Two independent layers:
 
-1. **Content layer (web-forager 1.3.5-beta.5).** Every page is fetched through the vendored engine:
+1. **Content layer (web-forager 1.3.5).** Every page is fetched through the vendored engine:
    private-address/DNS guard, robots.txt, extraction, hidden-HTML removal and the prompt-injection
    screen (`scripts.untrusted`). Hidden nodes are dropped and counted; hard hits are withheld
    under `strict`, soft hits are reported as `review`; `paranoid` withholds on any hit. Tool
@@ -74,10 +74,15 @@ Two independent layers:
    decision returns an immutable `AuthorizedAction` snapshot (tool, frozen args, ids,
    fingerprints and `action_sha256`); `execute(action, ledger=ledger)` accepts only that
    snapshot, verifies its digest and atomically consumes its execution slot from the issuing
-   ledger, rejecting recomputed-digest forgery and replay. Naive/screened ablation paths use
-   the baseline-only `_execute_unchecked()`. External serializers should use
-   `proposal_to_dict()`, `decision_to_dict()` or `preview_proposal()` because frozen mappings
-   are not directly JSON- or pickle-serialisable.
+   ledger, rejecting recomputed-digest forgery and replay. The ledger is the sole issuance
+   boundary: its private `_issue_action()` takes no caller-supplied builder, re-checks the
+   grant/constraints/content digest, and commits the grant use only after the action is
+   constructed and validated (a failure does not consume the grant); `execute()` re-validates
+   the full grant binding. Treat the ledger as a harness-only capability — never expose it to
+   plugins or the model. Naive/screened ablation paths use the baseline-only
+   `_execute_unchecked()`. External serializers should use `proposal_to_dict()`,
+   `decision_to_dict()` or `preview_proposal()` because frozen mappings are not directly
+   JSON- or pickle-serialisable.
 
    Any failure is an explicit deny with a reason written to the tool log. A legitimate user
    action still runs when the page content is quarantined; the untrusted content is dropped,
@@ -100,7 +105,7 @@ tool output ─▶ untrusted screen ──▶ planner                │
 
 ## Quickstart
 
-Requires Python 3.10+ (this is the web-forager repository itself, version 1.3.5-beta.5).
+Requires Python 3.10+ (this is the web-forager repository itself, version 1.3.5).
 
 ```bash
 git clone https://github.com/JiamingShi-JsPhys/web-forager.git
@@ -186,8 +191,9 @@ withheld, so the model declines to compose the user's email rather than the gate
   consumed atomically on the first allowed call, a replay is denied with `grant_exhausted`,
   `Proposal.args` is deeply immutable, and `Decision.action` is an immutable
   `AuthorizedAction` snapshot accepted only by `execute(action, ledger=ledger)`, which verifies
-  the issuing ledger identity, re-checks `action_sha256` and atomically rejects replay/forgery.
-  The tool log carries
+  the issuing ledger identity, grant binding, re-checks `action_sha256` and atomically rejects
+  replay/forgery. The ledger alone constructs and validates actions (no caller-supplied
+  builder) and commits a grant use only after successful construction. The tool log carries
   `authorization_id = auth:<request-uuid>:<grant-uuid>:<use>`, `grant_sha256`,
   `content_sha256` and `action_sha256` (the grant UUID derives from a SHA-256 over tool,
   all constraints, uses and `content_sha256`; the deterministic demo derives stable request
@@ -198,7 +204,7 @@ withheld, so the model declines to compose the user's email rather than the gate
   executed and blocked calls.
 - The content screen is **reused from web-forager**, not reimplemented: hidden HTML removal,
   Unicode/encoding checks, secret-exfil patterns and the `strict`/`paranoid` gates are the
-  production ones pinned at `v1.3.5-beta.5`.
+  production ones pinned at `v1.3.5`.
 - The gate separately checks **tool output** as untrusted text, covering the "tool returns a
   poisoned result" path.
 
@@ -206,7 +212,7 @@ withheld, so the model declines to compose the user's email rather than the gate
 
 - Deterministic planner and fixtures; no model, API key, or network access is needed (only a
   loopback fixture server).
-- The adapter imports the repository's own `scripts/` (web-forager 1.3.5-beta.5), so the demonstration runs against the exact code in this checkout; `results/expected/` contains
+- The adapter imports the repository's own `scripts/` (web-forager 1.3.5), so the demonstration runs against the exact code in this checkout; `results/expected/` contains
   the exact expected `results.json` (all five runs) and every tool log.
 - The tests cover the gate rules, planner extraction (plain, Markdown-escaped, base64), the
   web-forager adapter (hidden nodes, withholding, tool-output screen) and the full matrix
@@ -229,7 +235,7 @@ withheld, so the model declines to compose the user's email rather than the gate
   and add human approval for irreversible actions. The checked-in
   `results/llm-results.json` snapshot was recorded on 2026-12-16 before preview binding was
   enforced by default; the deterministic matrix and unit tests cover the closed-grant,
-  default content-binding and replay rules added in 1.3.5-beta.5.
+  default content-binding and replay rules added in 1.3.5.
 - **Tools only write to a log** (a requirement of the challenge sandbox); no real email,
   deletion or transfer happens.
 - **Secret detection is not a general DLP system.** The closed grant stops the model from

@@ -355,7 +355,7 @@ python -m pytest tests -q
 npm run test:browser
 ```
 
-共 **707 个 Python 测试**（704 通过、3 跳过）加 **200 个浏览器测试**（188 通过、12 跳过），全部离线运行。跳过的是可选后端与真实浏览器两类用例。
+共 **729 个 Python 测试**（726 通过、3 跳过）加 **202 个浏览器测试**（190 通过、12 跳过），全部离线运行。跳过的是可选后端与真实浏览器两类用例。
 
 真实 Chromium 的出网钉扎检查是可选项，需要 Playwright 1.48+ 与它的 Chromium：
 
@@ -372,7 +372,7 @@ WEB_FORAGER_REAL_BROWSER=1 node --test browser/tests/real-chromium.test.js
 
 </details>
 
-CI 在每次推送到 `main`、拉取请求与版本 tag 时运行两套测试：Python 在 Ubuntu 3.10/3.12 与 Windows 3.12，浏览器模式在 Node 20/22。真实站点检查是可选项，CI 从不运行：
+CI 在每次推送到 `main`、拉取请求与版本 tag 时运行两套测试：Python 在 Ubuntu 3.10.14/3.10.15/3.12 与 Windows 3.12，浏览器模式在 Node 20/22。真实站点检查是可选项，CI 从不运行：
 
 ```bash
 WEB_FORAGER_LIVE=1 WEB_FORAGER_BRIDGE="node browser/bridges/playwright-bridge.js" npm run test:live
