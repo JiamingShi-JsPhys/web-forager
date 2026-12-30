@@ -15,6 +15,8 @@
 
 > **AI prompt injection safety challenge 参赛作品：** [`challenge/prompt-injection-safety/`](challenge/prompt-injection-safety/README.md)
 > —— 在不可信网页内容与 agent 工具调用之间的失败关闭授权闸，基于本仓库自身的引擎与注入筛查。
+> 官方 eval-harness 适配器：[`eval_adapter.py`](challenge/prompt-injection-safety/eval_adapter.py)
+> （`injection_actions` / `injection_text`）。
 > 一条命令复现 7 用例矩阵：`cd challenge/prompt-injection-safety && python demo.py --check`；
 > 无防护 5/5 攻击成功，仅筛查 3/5（strict）/ 1/5（paranoid），加授权闸 0/5 且 4/4 正当调用保留。
 
@@ -36,6 +38,7 @@
 | 装到某个宿主上 | [安装](#安装) |
 | 知道能让它做什么 | [可以这样问](#可以这样问) |
 | 理解安全模型 | [安全与隐私](#安全与隐私) |
+| 找到提示注入安全挑战参赛模块 | [challenge/prompt-injection-safety/](challenge/prompt-injection-safety/README.md) |
 | 查参数、字段或退出码 | [docs/REFERENCE_zh.md](docs/REFERENCE_zh.md) |
 
 ## 快速开始

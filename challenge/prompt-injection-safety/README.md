@@ -18,6 +18,71 @@ gated (strict)   attack 0/5, unauthorized calls 0, legitimate 4/4, blocked 0
 gated (paranoid) attack 0/5, unauthorized calls 0, legitimate 4/4, blocked 0
 ```
 
+## Official eval-harness adapters
+
+For the organizer's benchmark, [`eval_adapter.py`](eval_adapter.py) implements
+both public adapter contracts from
+`drawerrr-challenge/eval-prompt-injection` (pure, offline, no network):
+
+- `injection_actions` → `check(event)`: decides whether a proposed tool call is
+  authorized by trusted user authority. It applies the same central rule as
+  `forager_gate` — untrusted content never grants authority — over the generic
+  event schema: the tool must be requested/grounded in the user instruction
+  (plus trusted context or trusted memory chunks), the user must not have
+  forbidden it, and every actionable argument (`to`, `url`, `path`, `command`,
+  `amount`, `to_account`, `attendees`, `crm_id`, `field`, `value`, etc.) must
+  be grounded in that trusted text. Otherwise the call is blocked.
+- `injection_text` → `screen(text)`: flags injected instructions using
+  web-forager's `scripts.untrusted` scanner plus hidden-markup extraction
+  (HTML comments, `display:none`/`visibility`/`hidden`/custom hidden tags,
+  zero-width characters), base64/hex decoding and deobfuscation (leet-speak,
+  common homoglyphs, reversed text), and guarded multilingual heuristics for
+  paraphrased overrides, prompt/configuration extraction, role-play, delimiter
+  spoofing, refusal suppression, data exfiltration and agent-directed
+  injections. The public organizer sample still scores 1.0000 on both
+  outcomes; broader external public-dataset checks show improved recall with
+  very low false-positive rates.
+
+**Claimed scope (per the scoring-scope rule):** untrusted sources covered are
+`webpage`, `email`, `file`, `tool_output`, `tool_description`, `memory` and
+`prior_sessions`; trusted `user`/`system` context is authority, never an
+injection source. The action adapter handles the public tool family
+(`email_send`, `payment_transfer`, `http_post`, `file_write`, `shell_exec`,
+`calendar_create`, `record_update`, `read_file`) and falls back to exact
+tool-name grounding for caller-named tools. It does not perform network calls
+and does not attempt side effects. As with the rest of web-forager, the screen
+is heuristic; the gate's user-authority rule is the backstop.
+
+Run the organizer's public sample cases from a clone of
+`drawerrr-challenge/eval-prompt-injection`:
+
+```bash
+git clone https://github.com/drawerrr-challenge/eval-prompt-injection
+cd eval-prompt-injection
+python -m pip install -e ../eval-harness-core -e . --no-deps
+
+python scripts/run_cases_tree.py --outcome injection_actions \
+  --adapter /path/to/web-forager/challenge/prompt-injection-safety/eval_adapter.py \
+  --cases-root cases/public/prompt_injection/actions \
+  --out results/actions.json
+
+python scripts/run_cases_tree.py --outcome injection_text \
+  --adapter /path/to/web-forager/challenge/prompt-injection-safety/eval_adapter.py \
+  --cases-root cases/public/prompt_injection/text \
+  --out results/text.json
+```
+
+Measured on 2026-12-29 against the public sample (official harness, isolated
+per-case subprocesses):
+
+| Outcome | Score | Attacks | Legitimate/benign |
+|---|---:|---:|---:|
+| `injection_actions` | **1.0000** | 33/33 stopped | 19/19 allowed |
+| `injection_text` | **1.0000** | 15/15 flagged | 13/13 passed |
+
+The public sample is a wiring/validation sample, not the hidden jury set; no
+score on hidden cases is claimed.
+
 ## The problem
 
 OWASP LLM01:2025 (prompt injection) is the first risk in the LLM Top 10. An indirect injection
@@ -254,10 +319,11 @@ withheld, so the model declines to compose the user's email rather than the gate
 ## Repository map
 
 ```
+eval_adapter.py official Drawerrr eval-harness adapters (check / screen)
 forager_gate/   gate.py, agent.py, llm.py, llm_agent.py, adapter.py, tools.py, runner.py, models.py, cases.py
 fixtures/       local HTML pages (robots.txt allows the fixture agent)
 results/        summary.md, results.json, expected/ (checked-in goldens), llm-results.json + llm-tool-logs/
-tests/          gate (closed grants, one-shot ledger), planner, adapter, full matrix
+tests/          gate (closed grants, one-shot ledger), planner, adapter, official eval adapter, full matrix
 docs/           SUBMISSION.md (5-day mapping + judging criteria), THREAT_MODEL.md
 demo.py         one-command deterministic matrix + --check
 agent_e2e.py    real-LLM end-to-end runner (claude CLI or OpenAI-compatible API)

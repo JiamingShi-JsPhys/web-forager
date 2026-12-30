@@ -16,9 +16,10 @@ The MCP servers default to `paranoid`; CLI actions default to `mark`.
 
 > **AI prompt injection safety challenge submission:** [`challenge/prompt-injection-safety/`](challenge/prompt-injection-safety/README.md)
 > — a fail-closed authorization gate between untrusted web content and agent tool calls, built on this
-> repository's own engine and injection screen. Reproduce the 7-case matrix with
-> `cd challenge/prompt-injection-safety && python demo.py --check`: naive 5/5 attacks, screening-only
-> 3/5 (strict) / 1/5 (paranoid), gated 0/5 with 4/4 legitimate calls preserved.
+> repository's own engine and injection screen. Official eval-harness adapters:
+> [`eval_adapter.py`](challenge/prompt-injection-safety/eval_adapter.py) (`injection_actions` / `injection_text`).
+> Reproduce the 7-case matrix with `cd challenge/prompt-injection-safety && python demo.py --check`:
+> naive 5/5 attacks, screening-only 3/5 (strict) / 1/5 (paranoid), gated 0/5 with 4/4 legitimate calls preserved.
 
 ## What it does
 
@@ -39,6 +40,7 @@ browser.
 | Install it on a host | [Install](#install) |
 | Know what to ask | [What you can ask](#what-you-can-ask) |
 | Understand the safety model | [Security and privacy](#security-and-privacy) |
+| Find the prompt-injection challenge submission | [challenge/prompt-injection-safety/](challenge/prompt-injection-safety/README.md) |
 | Look up a flag, field or exit code | [docs/REFERENCE.md](docs/REFERENCE.md) |
 
 ## Quick start

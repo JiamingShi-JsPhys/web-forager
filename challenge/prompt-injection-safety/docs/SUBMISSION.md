@@ -2,8 +2,12 @@
 
 **Project:** web-forager-gate — untrusted text may inform an answer, never authorize a tool call
 **GitHub:** https://github.com/JiamingShi-JsPhys/web-forager/tree/main/challenge/prompt-injection-safety
-**Built on:** web-forager 1.3.4 release ([v1.3.4](https://github.com/JiamingShi-JsPhys/web-forager/releases/tag/v1.3.4)), with gate hardening in 1.3.5
+**Built on:** web-forager 1.3.5 stable ([v1.3.5](https://github.com/JiamingShi-JsPhys/web-forager/releases/tag/v1.3.5))
 **Author:** Jiaming Shi
+**Official eval-harness adapters:** `eval_adapter.py` in this directory implements
+`check(event)` (`injection_actions`) and `screen(text)` (`injection_text`) for the
+public `drawerrr-challenge/eval-prompt-injection` harness. The public sample cases
+score 1.0000 on both outcomes (see the challenge README for commands and scope).
 
 ## The 5-day workspace
 
